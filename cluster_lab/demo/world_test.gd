@@ -44,7 +44,7 @@ func start():
 
 func _process(_delta):
 	frame+=1
-	if frame<=43:
+	if frame<=49:
 		RenderingServer.call_on_render_thread(draw_frame.bind(frame))
 
 func draw_frame(i: int):
@@ -71,7 +71,7 @@ func draw_frame(i: int):
 		if i in [35,36]:
 			gpu.set_lights([{"type":1,"direction":Vector3.DOWN,"power":Color(2,2,2),"angular_size":0.0 if i==35 else 7.0},
 				{"type":1,"direction":Vector3(0.4,-1,0.1),"power":Color(0.6,0.4,0.3)}])
-		if i>=39:
+		if i>=39 and i<44:
 			camera.origin.x+=2.1
 	if i==42:
 		# Only the fourth map has power. Exercise the high byte and noncontiguous light IDs.
@@ -80,17 +80,48 @@ func draw_frame(i: int):
 			lights.append({"type":0,"power":Color.BLACK})
 			lights.append({"type":1,"direction":Vector3(0.1*j,-1,0),"power":Color.WHITE if j==3 else Color.BLACK})
 		gpu.set_lights(lights)
-	var out := gpu.render(camera,60,0.4,Vector3.ZERO,Color.BLACK,2 if (i>30 and i<=36) or i>=42 else 1)
+	if i==44:
+		gpu.set_lights([{"type":0,"power":Color(38,38,0),"position":Vector3(0,4,0),"range":14.0,"virtual_shadow":true},
+			{"type":2,"power":Color(0,40,40),"position":Vector3(0,5,0),"direction":Vector3.DOWN,"cos_angle":0.7,"range":12.0,"virtual_shadow":true}])
+	if i==46:
+		gpu.set_offset(blocker,Vector3(7,0,0))
+	if i>=48:
+		camera=Transform3D(Basis.IDENTITY,Vector3(0,17 if i==48 else 64,4)).looking_at(Vector3.ZERO)
+	var out := gpu.render(camera,60,0.4,Vector3.ZERO,Color.BLACK,2 if (i>30 and i<=36) or (i>=42 and i<=47) else 1)
+	if i>=48:
+		var stats := gpu.counters()
+		print("distant frame=",i," gathers per level=",stats.slice(59,62))
+		ok=ok and stats[60 if i==48 else 61]>0
+		if i==49:
+			finish.call_deferred(ok)
+		return
+	if i>=44:
+		var stats := gpu.counters()
+		var pixels := RenderingServer.get_rendering_device().texture_get_data(out,0)
+		# Red and blue isolate the point and spot contributions.
+		var sample := Image.create_from_data(SIZE.x,SIZE.y,false,Image.FORMAT_RGBA8,pixels).get_pixel(240,135)
+		var green := sample.g
+		ok=ok and (sample.r>0.6)==(i>=46) and (sample.b>0.6)==(i>=46)
+		print("local frame=",i," omni=",stats[62]," spot=",stats[63]," cached=",stats[51]," green=",green)
+		ok=ok and stats[62]>0 and stats[63]>0
+		if i==45:
+			shadow=green
+			ok=ok and stats[51]>0
+		if i==46:
+			ok=ok and stats[51]>0 and stats[52]>0
+		if i==47:
+			ok=ok and green>shadow+0.2
+		return
 	if i>=42:
 		var stats := gpu.counters()
 		print("frame=",i," fourth light samples=",stats[56]," requested=",stats[42]," fallback=",stats[44])
 		ok=ok and stats[56]>0 and stats[56]==stats[43] and stats[42]>1024 and stats[44]>0
 		if i==43:
-			finish.call_deferred(ok and stats[51]>0)
+			ok=ok and stats[51]>0
 		return
 	if i>=35:
 		var stats := gpu.counters()
-		print("frame=",i," secondary=",stats[56]," penumbra=",stats[57]," updated=",stats[53]," retained=",stats[54]," gathered=",stats[55])
+		print("frame=",i," secondary=",stats[56]," penumbra=",stats[57]," updated=",stats[53]," retained=",stats[54]," gathered=",stats[55]," levels=",stats.slice(59,62))
 		ok=ok and stats[56]>0 and (stats[57]>0)==(i>=36)
 		if i in [35,36]:
 			var pixels := RenderingServer.get_rendering_device().texture_get_data(out,0)
@@ -99,13 +130,13 @@ func draw_frame(i: int):
 			else:
 				ok=ok and cached_view!=pixels and stats[51]>0
 		if i>=37:
-			ok=ok and stats[53]+stats[54]==2048 and stats[55]>0
+			ok=ok and stats[53]+stats[54]==6144 and stats[55]>0
 			if i==37:
-				ok=ok and stats[53]==2048
+				ok=ok and stats[53]==6144
 			elif i==39:
-				ok=ok and stats[53]>256 and stats[54]>0
+				ok=ok and stats[53]>768 and stats[54]>0
 			else:
-				ok=ok and stats[53]==256
+				ok=ok and stats[53]==768
 		return
 	if i>30:
 		if i in [32,34]:

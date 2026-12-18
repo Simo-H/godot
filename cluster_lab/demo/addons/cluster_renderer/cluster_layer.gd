@@ -8,6 +8,32 @@ extends Node3D
 @export var share_shadows := false
 @export var batch_rigid_meshes := false
 @export var virtual_sun_shadows := false
+## Include point and spot lights from Extra Lights in the shared four-map pool.
+@export var virtual_local_shadows := false
+var _ray_materials := {}
+var _pose_copies := {}
+
+## Register opaque materials for ray-only surfaces before deferred preparation.
+func set_ray_material(source: MeshInstance3D, surface: int, material: Material) -> bool:
+	if _gpu or not source or not source.mesh or surface<0 or surface>=source.mesh.get_surface_count() or not material:
+		return false
+	if not source in ray_sources:
+		ray_sources.append(source)
+	if not _ray_materials.has(source):
+		_ray_materials[source]={}
+	_ray_materials[source][surface]=material
+	return true
+
+## World transforms for a batch sharing the source's live skin and morph pose.
+func set_pose_copies(source: MeshInstance3D, poses: Array[Transform3D]) -> bool:
+	if _gpu or not source or not source.mesh or poses.is_empty():
+		return false
+	for pose in poses:
+		if not pose.is_finite() or is_zero_approx(pose.basis.determinant()):
+			return false
+	_pose_copies[source]=poses.duplicate()
+	return true
+
 @export var adaptive_probes := false
 ## Enable a persistent volume alongside adaptive screen probes.
 @export var world_radiance := false
@@ -153,7 +179,7 @@ func _prepare():
 	if not is_inside_tree():
 		return
 	_gpu = ClassDB.instantiate("ClusterRendererRD")
-	var features := 7 | (8 if virtual_sun_shadows else 0) | (16 if adaptive_probes or world_radiance else 0) | (32 if world_radiance else 0)
+	var features := 7 | (8 if virtual_sun_shadows or virtual_local_shadows else 0) | (16 if adaptive_probes or world_radiance else 0) | (32 if world_radiance else 0)
 	_gpu.set_features(features)
 	_gpu.set_budget(raster_budget)
 	_gpu.set_out_of_core(out_of_core)
@@ -191,10 +217,11 @@ func _prepare():
 			if binds.is_empty():
 				continue
 		var proxy_only := ray_sources.has(node)
+		var overrides: Dictionary=_ray_materials.get(node,{})
 		var graphs := {}
 		var supported := mesh.get_surface_count()>0
 		for s in mesh.get_surface_count():
-			var m: Material = node.get_active_material(s)
+			var m: Material = overrides.get(s,node.get_active_material(s))
 			var format := (mesh as ArrayMesh).surface_get_format(s) if mesh is ArrayMesh else 0
 			if (mesh is ArrayMesh and mesh.surface_get_primitive_type(s)!=Mesh.PRIMITIVE_TRIANGLES) or (format & (Mesh.ARRAY_FORMAT_CUSTOM0 | Mesh.ARRAY_FORMAT_CUSTOM1 | Mesh.ARRAY_FORMAT_CUSTOM2 | Mesh.ARRAY_FORMAT_CUSTOM3 | Mesh.ARRAY_FLAG_USE_2D_VERTICES)):
 				supported = false
@@ -235,7 +262,7 @@ func _prepare():
 			channels[Mesh.ARRAY_BONES] = null
 			channels[Mesh.ARRAY_WEIGHTS] = null
 			subset.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,channels)
-			var m := node.get_active_material(s) as BaseMaterial3D
+			var m := overrides.get(s,node.get_active_material(s)) as BaseMaterial3D
 			if proxy_only and not m and not graphs.has(s) and node.get_active_material(s) is ShaderMaterial:
 				m=ray_material_override
 			var glow := Color.BLACK
@@ -304,6 +331,16 @@ func _prepare():
 		_instances.append([node,node.global_transform,node.layers,ids,morph,skinned,rig,skin,binds,proxy_only,node.cast_shadow])
 		_last_poses.append(Transform3D.IDENTITY)
 	_gpu.set_features(features)
+	for entry in _instances:
+		if not _pose_copies.has(entry[0]) or not (entry[4] or entry[5]):
+			continue
+		var relative := []
+		for pose in _pose_copies[entry[0]]:
+			relative.append(pose*entry[1].affine_inverse())
+		for id in entry[3]:
+			if _gpu.add_instances(id,relative)<0:
+				push_warning("Animated instance budget exceeded.")
+				return
 	for batch in batches.values():
 		if batch.copies.is_empty():
 			continue
@@ -426,7 +463,7 @@ func _process(_delta):
 		var type := 1 if l is DirectionalLight3D else (2 if l is SpotLight3D else 0)
 		var extent: float = l.omni_range if type==0 else (l.spot_range if type==2 else 0.0)
 		lights.append({"position":l.global_position, "power":l.light_color.srgb_to_linear()*l.light_energy*light_multiplier,
-			"type":type,"angular_size":l.light_angular_distance if type==1 else 0.0,"direction":-l.global_basis.z,"range":extent,"cos_angle":cos(deg_to_rad(l.spot_angle)) if type==2 else 0.0})
+			"type":type,"virtual_shadow":virtual_sun_shadows if type==1 else virtual_local_shadows,"angular_size":l.light_angular_distance if type==1 else 0.0,"direction":-l.global_basis.z,"range":extent,"cos_angle":cos(deg_to_rad(l.spot_angle)) if type==2 else 0.0})
 		if lights.size()==32:
 			break
 	var fov := rad_to_deg(2.0*atan(1.0/absf(camera.get_camera_projection().y.y)))

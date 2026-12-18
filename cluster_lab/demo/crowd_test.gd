@@ -1,0 +1,69 @@
+extends Node
+
+# The original sphere only participates in rays. Every visible sphere is a copy.
+var gpu := ClusterRendererRD.new()
+var active := false
+var passed := true
+var frame := 0
+
+
+func _ready():
+	gpu.set_out_of_core(true)
+	gpu.set_features(79)
+	var sphere := SphereMesh.new()
+	sphere.radial_segments=96
+	sphere.rings=48
+	var count: int = sphere.surface_get_arrays(0)[Mesh.ARRAY_VERTEX].size()
+	var ids := PackedInt32Array()
+	var weights := PackedFloat32Array()
+	ids.resize(4*count)
+	weights.resize(4*count)
+	for i in count:
+		weights[4*i]=1.0
+	var center := Transform3D(Basis.IDENTITY,Vector3.ZERO)
+	passed=gpu.add_mesh(sphere,center,Color.RED,Color.RED,1)==0 and gpu.set_skin(0,ids,weights,1)
+	gpu.set_ray_only(0,true)
+	gpu.set_features(7)
+	var transforms := []
+	for j in 9:
+		for k in 15:
+			transforms.append(Transform3D(Basis.IDENTITY,Vector3(k-7,j-4,0)*2))
+	passed=passed and gpu.add_instances(0,transforms)==1
+	RenderingServer.call_on_render_thread(start)
+
+func start():
+	active=gpu.initialize(Vector2i(320,180))
+	if not active:
+		finish.call_deferred(false)
+		return
+	gpu.set_lights([{"type":1,"direction":Vector3.DOWN,"power":Color(2,2,2)}])
+
+func _process(_delta):
+	frame+=1
+	if frame<=15:
+		RenderingServer.call_on_render_thread(draw.bind(frame))
+
+func draw(i: int):
+	if not active:
+		return
+	var x := 1.0 if i>5 and i<=10 else 0.0
+	passed=gpu.set_pose(0,[Transform3D(Basis.IDENTITY,Vector3(0,x,0))]) and passed
+	var camera := Transform3D(Basis.IDENTITY,Vector3(0,0,4)).looking_at(Vector3.ZERO)
+	var out := gpu.render(camera,60,0.4,Vector3.ZERO,Color.BLACK,1)
+	if i not in [5,6,11,15]:
+		return
+	var c := gpu.counters()
+	var pixels := RenderingServer.get_rendering_device().texture_get_data(out,0)
+	var color := Image.create_from_data(320,180,false,Image.FORMAT_RGBA8,pixels).get_pixel(160,90)
+	print("frame=",i," center=",color," skinned=",c[58]," visible=",c[65]," copies=",c[66]," BLAS=",c[50])
+	passed=passed and c[58]==9408 and c[50]==1 and c[66]==135 and c[65]>0 and c[65]<135
+	passed=passed and (color.r>0.6)==(i!=6)
+	if i==15:
+		finish.call_deferred(passed)
+
+func finish(success: bool):
+	print("CROWD PASS" if success else "CROWD FAIL")
+	get_tree().quit(0 if success else 1)
+
+func _exit_tree():
+	RenderingServer.call_on_render_thread(gpu.release)

@@ -77,6 +77,8 @@ class ClusterRendererRD : public RefCounted {
 	RID shadow_table, shadow_pool, probes, shadow_changes, world_probes;
 	Vector<AABB> caster_bounds;
 	Vector3 shadow_eye, shadow_direction[4];
+	F4 shadow_positions[4] = {};
+	uint32_t animated_copies = 0;
 	Vector<F4> posed_bounds;
 	uint32_t previous_suns = 0;
 	bool world_valid = false;
