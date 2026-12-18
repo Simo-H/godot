@@ -256,6 +256,28 @@ layout(location=0) out vec4 surface;
 void main() { surface = vec4(position,float(triangle+1u)); }
 )glsl";
 
+// Append only blocks containing changed actors. Keep indirect
+// arguments separate from the storage buffer read by the skin shader.
+static const char *schedule = R"glsl(
+layout(local_size_x=64) in;
+layout(std430,binding=0) readonly buffer Rays { Triangle ray[]; };
+layout(std430,binding=1) readonly buffer Updates { uint dirty[]; };
+layout(std430,binding=2) buffer Arguments { uint count; };
+layout(std430,binding=3) writeonly buffer Queue { uint jobs[]; };
+shared uint needed;
+void main() {
+	uint i=gl_GlobalInvocationID.x;
+	if(gl_LocalInvocationIndex==0u) needed=0u;
+	barrier();
+	if(i<v.surfaces && dirty[uint(ray[i].p[0].w)]!=0u) atomicOr(needed,1u);
+	barrier();
+	if(gl_LocalInvocationIndex==0u && needed!=0u) {
+		uint slot=atomicAdd(count,1u);
+		jobs[slot]=gl_WorkGroupID.x;
+	}
+}
+)glsl";
+
 static const char *skin = R"glsl(
 layout(local_size_x=64) in;
 layout(std430,binding=0) readonly buffer BindPages { Triangle page[]; };
@@ -268,6 +290,8 @@ struct Influence { uvec4 indices[2]; vec4 weights[2]; };
 layout(std430,binding=6) readonly buffer Weights { Influence influence[]; };
 layout(std430,binding=7) readonly buffer Palette { mat4 bone[]; };
 layout(std430,binding=8) readonly buffer Shapes { vec4 shapes[]; };
+layout(std430,binding=9) readonly buffer MorphWeights { float weights_by_actor[]; };
+layout(std430,binding=10) readonly buffer Queue { uint jobs[]; };
 Triangle deform(Triangle t) {
 	uint morph=uint(mat[uint(t.p[0].w)].offset.w);
 	uint base=mat[uint(t.p[0].w)].maps[1].w;
@@ -279,7 +303,7 @@ Triangle deform(Triangle t) {
 			uvec2 desc=uvec2(shapes[morph-1u].xy);
 			for(uint h=0u;h<desc.y;h++) {
 				uint block=morph+h*(2u*desc.x+1u);
-				float w=shapes[block].x;
+				float w=weights_by_actor[64u*uint(t.p[0].w)+h];
 				if(w!=0.) {
 					uint idx=block+1u+2u*uint(t.n[j].w);
 					t.p[j].xyz+=w*shapes[idx].xyz;
@@ -296,7 +320,11 @@ Triangle deform(Triangle t) {
 }
 void main() {
 	uint i=gl_GlobalInvocationID.x;
-	if(i<v.clusters) posed[i]=deform(page[i]);
+	if(v.mode==0u) {
+		if(i<v.clusters) posed[i]=deform(page[i]);
+		return;
+	}
+	i=jobs[gl_WorkGroupID.x]*64u+gl_LocalInvocationIndex;
 	if(i<v.surfaces) {
 		Triangle t=deform(ray[i]);
 		surfaces[i]=t;
@@ -647,12 +675,34 @@ uint card_index(Triangle s,vec2 bary) {
 	uvec2 xy=uvec2(clamp(uv*float(side),vec2(0),vec2(float(side-1u))));
 	return uint(s.uv[1].z)+xy.y*side+xy.x;
 }
+layout(std430,binding=23) readonly buffer Coverage { float mask_data[]; };
 uint hit_instance=0u;
 int query_hit(vec3 o, vec3 d, float tmax, out float distance_to_hit) {
 	rayQueryEXT q;
 	distance_to_hit=0.0;
-	rayQueryInitializeEXT(q, scene, gl_RayFlagsOpaqueEXT, 255, o, 0.002, d, tmax);
-	while(rayQueryProceedEXT(q)) {}
+	rayQueryInitializeEXT(q, scene, gl_RayFlagsNoneEXT, 255, o, 0.002, d, tmax);
+	while(rayQueryProceedEXT(q)) {
+		if(rayQueryGetIntersectionTypeEXT(q,false)!=gl_RayQueryCandidateIntersectionTriangleEXT) continue;
+		uint actor=rayQueryGetIntersectionInstanceIdEXT(q,false);
+		uint index=rayQueryGetIntersectionPrimitiveIndexEXT(q,false)+rayQueryGetIntersectionInstanceCustomIndexEXT(q,false);
+		uint addr=uint(mask_data[actor]);
+		float opacity=mask_data[addr], threshold=mask_data[addr+1u];
+		uvec2 size=uvec2(mask_data[addr+2u],mask_data[addr+3u]);
+		if(size.x!=0u) {
+			Triangle t=tri[index];
+			vec2 b=rayQueryGetIntersectionBarycentricsEXT(q,false);
+			vec2 uv=t.uv[0].xy*(1.-b.x-b.y)+t.uv[0].zw*b.x+t.uv[1].xy*b.y;
+			uvec2 pixel=min(uvec2(fract(uv)*vec2(size)),size-1u);
+			opacity*=mask_data[addr+4u+pixel.y*size.x+pixel.x];
+		}
+		if(threshold==0.) {
+			uint seed=(gl_GlobalInvocationID.x+4099u*gl_GlobalInvocationID.y+v.frame*65537u+index*17u+actor*1031u);
+			seed=(seed^(seed>>16u))*0x7feb352du;
+			seed=(seed^(seed>>15u))*0x846ca68bu;
+			threshold=float(1u+(seed>>8u))/16777216.;
+		}
+		if(opacity>=threshold) rayQueryConfirmIntersectionEXT(q);
+	}
 	if(rayQueryGetIntersectionTypeEXT(q,true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
 		distance_to_hit=rayQueryGetIntersectionTEXT(q,true);
 		hit_instance=rayQueryGetIntersectionInstanceIdEXT(q,true);
@@ -702,6 +752,10 @@ R"glsl(
 // Use the same basis and texel-snapped origin for requests, fills and lookups.
 // High 16 bits of the virtual key select one of eight maps.
 const uint tiles_per_frame=/*POOL_SIZE*/;
+// Scratch follows the two page tables. Keep the first pool-sized list
+// per light, then interleave by request rank so no bank starves.
+const uint bank_counts=2u*524288u;
+const uint bank_keys=bank_counts+8u;
 const uint depth_offset=tiles_per_frame*2u;
 const uint pool_stride=tiles_per_frame*258u;
 uint bank=0u;
@@ -757,11 +811,9 @@ void request_shadow(vec3 p) {
 		key=page_of(ivec2(local_uv(delta)),0u);
 	}
 	if(atomicCompSwap(directory[table_base()+key],0u,0xffffffffu)==0u) {
-		uint idx=atomicAdd(counts[33],1u);
-		if(idx<tiles_per_frame) {
-			physical[pool_base()+idx]=key;
-			atomicExchange(directory[table_base()+key],idx+1u);
-		}
+		atomicAdd(counts[33],1u);
+		uint rank=atomicAdd(directory[bank_counts+bank],1u);
+		if(rank<tiles_per_frame) directory[bank_keys+bank*tiles_per_frame+rank]=key;
 	}
 }
 uint previous_page(uint key) {
@@ -1063,6 +1115,18 @@ void main() {
 	uint slot=(v.frame&1u)*uint(v.power.w);
 	uint prev=uint(v.power.w)-slot;
 	if(v.mode==9u || v.mode==10u) { update_world(i,slot); return; }
+	if(v.mode==11u) {
+		uint light=i/tiles_per_frame, rank=i%tiles_per_frame;
+		if(rank>=directory[bank_counts+light]) return;
+		uint idx=0u;
+		for(uint j=0u;j<8u;j++) idx+=min(directory[bank_counts+j],rank+uint(j<light));
+		if(idx<tiles_per_frame) {
+			uint key=directory[bank_keys+i];
+			physical[pool_base()+idx]=key;
+			directory[table_base()+key]=idx+1u;
+		}
+		return;
+	}
 	if(v.mode==8u) {
 		if(i<min(tiles_per_frame,counts[33])) {
 			uint src=previous_page(physical[pool_base()+i]);

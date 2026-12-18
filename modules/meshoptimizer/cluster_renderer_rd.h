@@ -103,7 +103,13 @@ class ClusterRendererRD : public RefCounted {
 	bool history_valid = false;
 	Vector<F4> morphs;
 	Vector<float> morph_radius;
-	RID morph_buffer;
+	RID morph_buffer, animation_queue, dirty_buffer;
+	Pass schedule;
+	Vector<float> actor_weights;
+	Vector<uint32_t> dirty;
+	Vector<float> coverage;
+	HashMap<int, int> coverage_info;
+	int displaced = 0;
 	Vector<int> mip_levels;
 	uint32_t mip_uploads = 0, highest_mip = 0;
 	RID bind_pages, bind_rays, palette;
@@ -156,6 +162,7 @@ protected:
 	static void _bind_methods();
 
 public:
+	bool set_ray_geometry(int p_id, const Ref<Image> &p_alpha, float p_opacity, float p_cutoff, const Ref<Image> &p_height, float p_scale);
 	bool set_ray_shader(int p_id, const String &p_body);
 	bool set_shadow_capacity(int p_pages);
 	void set_ray_only(int p_id, bool p_enabled);

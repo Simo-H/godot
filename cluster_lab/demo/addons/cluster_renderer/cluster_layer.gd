@@ -21,6 +21,12 @@ var _ray_materials := {}
 var _pose_copies := {}
 var _independent := {}
 var _palettes := {}
+var _copy_weights := {}
+var _tracked := {}
+var _light_history := {}
+var _refresh_pending := false
+var _retiring := false
+var _explicit_lights: Array[Light3D] = []
 var _ray_shaders := {}
 
 ## Trusted GLSL statements for reflection hits and surface radiance.
@@ -38,6 +44,16 @@ func set_independent_copies(source: MeshInstance3D, poses: Array[Transform3D]) -
 		return false
 	_independent[source]=[]
 	_palettes[source]={}
+	_copy_weights[source]={}
+	return true
+
+func set_copy_morph_weights(source: MeshInstance3D, copy: int, weights: PackedFloat32Array) -> bool:
+	if not _copy_weights.has(source) or copy<0 or copy>=_pose_copies[source].size() or weights.size()!=source.get_blend_shape_count():
+		return false
+	for weight in weights:
+		if not is_finite(weight):
+			return false
+	_copy_weights[source][copy]=weights.duplicate()
 	return true
 
 func set_copy_palette(source: MeshInstance3D, copy: int, matrices: Array[Transform3D]) -> bool:
@@ -72,6 +88,7 @@ func set_pose_copies(source: MeshInstance3D, poses: Array[Transform3D]) -> bool:
 			return false
 	_independent.erase(source)
 	_palettes.erase(source)
+	_copy_weights.erase(source)
 	_pose_copies[source]=poses.duplicate()
 	return true
 
@@ -209,7 +226,86 @@ func _ready():
 	set_process(false)
 	if not ClassDB.class_exists("ClusterRendererRD") or RenderingServer.get_rendering_device() == null:
 		return
+	if automatic_scene:
+		_explicit_lights.assign(extra_lights)
+		get_tree().node_added.connect(_added)
+		get_tree().node_removed.connect(_removed)
 	_prepare.call_deferred()
+
+func _added(node: Node):
+	if not _gpu or node==_quad or not (node is MeshInstance3D or node is Light3D) or node.is_in_group("cluster_exclude"):
+		return
+	if node.get_viewport()!=get_viewport():
+		return
+	if node is MeshInstance3D:
+		if geometry_root and not geometry_root.is_ancestor_of(node):
+			return
+		if static_bodies_only and not node.get_parent() is StaticBody3D:
+			return
+	refresh_scene()
+
+func _removed(node: Node):
+	if _tracked.has(node.get_instance_id()):
+		refresh_scene()
+
+## Coalesce tree edits. Release after all preceding render calls finish.
+func refresh_scene():
+	if _refresh_pending or _retiring or not _gpu or not is_inside_tree():
+		return
+	_refresh_pending=true
+	_begin_refresh.call_deferred()
+
+func _begin_refresh():
+	if not is_inside_tree():
+		return
+	_retiring=true
+	set_process(false)
+	_show_cluster(false)
+	_detach()
+	RenderingServer.call_on_render_thread(_retire)
+
+func _retire():
+	_color.texture_rd_rid=RID()
+	_depth.texture_rd_rid=RID()
+	_gpu.release()
+	_resume_scene.call_deferred()
+
+func _resume_scene():
+	if not is_inside_tree():
+		return
+	if is_instance_valid(_quad):
+		_quad.queue_free()
+	_color=Texture2DRD.new()
+	_depth=Texture2DRD.new()
+	_instances.clear()
+	_last_poses.clear()
+	_tracked.clear()
+	_light_history.clear()
+	_graphs.clear()
+	_images.clear()
+	last_stats=PackedInt32Array()
+	for source in _independent:
+		_independent[source].clear()
+	if automatic_scene:
+		extra_lights.clear()
+		for light in _explicit_lights:
+			if is_instance_valid(light):
+				extra_lights.append(light)
+	discovered_meshes=0
+	discovered_lights=0
+	_bound=false
+	_started=false
+	_refresh_pending=false
+	_retiring=false
+	_prepare()
+
+func _read_map(texture: Texture2D) -> Image:
+	if not texture:
+		return null
+	var image := texture.get_image()
+	if image and image.is_compressed() and image.decompress()!=OK:
+		return null
+	return image
 
 func _map(id: int, channel: int, texture: Texture2D):
 	var image := texture.get_image()
@@ -237,7 +333,7 @@ func _prepare():
 		if root is MeshInstance3D:
 			descendants.push_front(root)
 		for node in descendants:
-			if node.get_viewport()!=get_viewport() or node.is_in_group("cluster_exclude") or not node.is_visible_in_tree():
+			if node==_quad or node.get_viewport()!=get_viewport() or node.is_in_group("cluster_exclude") or not node.is_visible_in_tree():
 				continue
 			if static_bodies_only and not node.get_parent() is StaticBody3D:
 				continue
@@ -257,10 +353,14 @@ func _prepare():
 	for proxy in ray_sources:
 		if not candidates.has(proxy):
 			candidates.append(proxy)
+	for light in extra_lights:
+		if is_instance_valid(light):
+			_tracked[light.get_instance_id()]=true
 	var batches := {}
 	for node in candidates:
 		if not is_instance_valid(node) or not node.is_visible_in_tree() or node.mesh == null:
 			continue
+		_tracked[node.get_instance_id()]=true
 		var mesh: Mesh = node.mesh
 		var morph: bool = node.get_blend_shape_count() > 0
 		var skinned: bool = node.skin != null or (mesh is ArrayMesh and mesh.get_surface_count()>0 and (mesh.surface_get_format(0)&Mesh.ARRAY_FORMAT_BONES)!=0)
@@ -301,8 +401,10 @@ func _prepare():
 					graphs[s]=graph
 				elif not (proxy_only and ray_material_override):
 					supported=false
-			elif m and (not m is BaseMaterial3D or m.transparency != BaseMaterial3D.TRANSPARENCY_DISABLED):
-				supported = false
+			elif m and not m is BaseMaterial3D:
+				supported=false
+			elif m and (m.transparency!=BaseMaterial3D.TRANSPARENCY_DISABLED or m.has_meta("cluster_ray_height")):
+				proxy_only=true
 		if not supported:
 			continue
 		var batch_key := []
@@ -319,7 +421,7 @@ func _prepare():
 			if not batch_key.is_empty() and batches.has(batch_key):
 				batches[batch_key].copies.append([node,scale_basis])
 				continue
-		_gpu.set_features(features | (64 if full_animated_rays and (skinned or morph) else 0))
+		_gpu.set_features(features | (64 if proxy_only or (full_animated_rays and (skinned or morph)) else 0))
 		var ids := []
 		for s in mesh.get_surface_count():
 			var subset := ArrayMesh.new()
@@ -382,6 +484,15 @@ func _prepare():
 					return
 			if proxy_only:
 				_gpu.set_ray_only(id,true)
+				if m and (m.transparency!=BaseMaterial3D.TRANSPARENCY_DISABLED or m.has_meta("cluster_ray_height")):
+					var transparent := m.transparency!=BaseMaterial3D.TRANSPARENCY_DISABLED
+					var alpha := _read_map(m.albedo_texture) if transparent else null
+					var cutoff := m.alpha_scissor_threshold if m.transparency==BaseMaterial3D.TRANSPARENCY_ALPHA_SCISSOR else 0.0
+					var height := _read_map(m.get_meta("cluster_ray_height")) if m.has_meta("cluster_ray_height") else null
+					if (transparent and m.albedo_texture and not alpha) or (m.has_meta("cluster_ray_height") and not height):
+						return
+					if not _gpu.set_ray_geometry(id,alpha,m.albedo_color.a if transparent else 1.0,cutoff,height,m.get_meta("cluster_ray_scale",1.0)):
+						return
 			ids.append(id)
 			if m:
 				var orm := m is ORMMaterial3D and m.orm_texture != null
@@ -534,18 +645,26 @@ func _process(_delta):
 				for first_id in _independent[n]:
 					for copy in _pose_copies[n].size():
 						var custom: Array=_palettes[n].get(copy,palette)
-						animations.append([first_id+copy,custom if custom.size()==palette.size() else palette,PackedFloat32Array()])
+						animations.append([first_id+copy,custom if custom.size()==palette.size() else palette,_copy_weights[n].get(copy,weights)])
 	var updates := []
 	for id in _graphs:
 		_graphs[id].poll(id,updates)
 	var lights := []
 	for l in extra_lights:
-		if not is_instance_valid(l) or not l.is_visible_in_tree() or l==key_light:
+		if not is_instance_valid(l) or not l.is_visible_in_tree() or l==key_light or is_zero_approx(l.light_energy):
 			continue
 		var type := 1 if l is DirectionalLight3D else (2 if l is SpotLight3D else 0)
 		var extent: float = l.omni_range if type==0 else (l.spot_range if type==2 else 0.0)
+		# Moving lights invalidate the shared page pool. Trace them directly
+		# until the transform has been stationary for four frames.
+		var paged := virtual_sun_shadows if type==1 else virtual_local_shadows
+		if paged:
+			var previous: Array=_light_history.get(l,[l.global_transform,4])
+			var stable := mini(4,previous[1]+1) if previous[0].is_equal_approx(l.global_transform) else 0
+			_light_history[l]=[l.global_transform,stable]
+			paged=stable==4
 		lights.append({"position":l.global_position, "power":l.light_color.srgb_to_linear()*l.light_energy*light_multiplier,
-			"type":type,"virtual_shadow":virtual_sun_shadows if type==1 else virtual_local_shadows,"angular_size":l.light_angular_distance if type==1 else 0.0,"direction":-l.global_basis.z,"range":extent,"cos_angle":cos(deg_to_rad(l.spot_angle)) if type==2 else 0.0})
+			"type":type,"virtual_shadow":paged,"angular_size":l.light_angular_distance if type==1 else 0.0,"direction":-l.global_basis.z,"range":extent,"cos_angle":cos(deg_to_rad(l.spot_angle)) if type==2 else 0.0})
 		if lights.size()==32:
 			break
 	var fov := rad_to_deg(2.0*atan(1.0/absf(camera.get_camera_projection().y.y)))
@@ -587,7 +706,7 @@ func _capture_stats(stats: PackedInt32Array):
 	last_stats=stats
 
 func _bind():
-	if not is_inside_tree():
+	if _retiring or not is_inside_tree():
 		return
 	_quad.material_override.set_shader_parameter("cluster_color",_color)
 	_quad.material_override.set_shader_parameter("cluster_z",_depth)
@@ -608,6 +727,11 @@ func _detach():
 		_compositor=null
 
 func _exit_tree():
+	if get_tree().node_added.is_connected(_added):
+		get_tree().node_added.disconnect(_added)
+		get_tree().node_removed.disconnect(_removed)
+	if _retiring:
+		return
 	_detach()
 	_show_cluster(false)
 	_color.texture_rd_rid = RID()

@@ -22,6 +22,11 @@ func _ready():
 		weights[4*i]=1.0
 	var center := Transform3D(Basis.IDENTITY,Vector3.ZERO)
 	passed=gpu.add_mesh(sphere,center,Color.RED,Color.RED,1)==0 and gpu.set_skin(0,ids,weights,1)
+	var delta := PackedVector3Array()
+	delta.resize(count)
+	var normals := delta.duplicate()
+	delta.fill(Vector3.UP)
+	passed=passed and gpu.set_morphs(0,[delta],[normals])
 	gpu.set_ray_only(0,true)
 	gpu.set_features(7)
 	var transforms := []
@@ -52,13 +57,17 @@ func draw(i: int):
 		return
 	var x := 1.0 if i>5 and i<=10 else 0.0
 	passed=gpu.set_pose(0,[Transform3D(Basis.IDENTITY,Vector3(0,x,0))]) and passed
-	passed=gpu.set_pose(67,[Transform3D(Basis.IDENTITY,Vector3(0,1.0-x,0))]) and passed
-	passed=gpu.set_pose(69,[Transform3D(Basis.IDENTITY,Vector3(0,-1,0))]) and passed
+	passed=gpu.set_morph_weights(67,PackedFloat32Array([1.0-x])) and passed
+	passed=gpu.set_pose(67,[Transform3D.IDENTITY]) and passed
+	passed=gpu.set_morph_weights(69,PackedFloat32Array([-0.5])) and passed
+	passed=gpu.set_pose(69,[Transform3D(Basis.IDENTITY,Vector3(0,-0.5,0))]) and passed
 	var camera := Transform3D(Basis.IDENTITY,Vector3(0,0,4)).looking_at(Vector3.ZERO)
 	var out := gpu.render(camera,60,0.4,Vector3.ZERO,Color.BLACK,1)
 	if i not in [5,6,11,15]:
 		return
 	var c := gpu.counters()
+	print("scheduled blocks=",c[70])
+	passed=passed and (c[70]>0)==(i==6 or i==11) and c[70]<400
 	var pixels := RenderingServer.get_rendering_device().texture_get_data(out,0)
 	var image := Image.create_from_data(320,180,false,Image.FORMAT_RGBA8,pixels)
 	var color := image.get_pixel(160,90)
