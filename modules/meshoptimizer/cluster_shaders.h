@@ -442,6 +442,8 @@ layout(std430,binding=19) buffer ShadowTiles { uint physical[]; };
 struct Probe { vec4 point; vec4 normal; vec4 radiance; };
 layout(std430,binding=20) buffer ProbeField { Probe field[]; };
 layout(std430,binding=21) readonly buffer ShadowChanges { vec4 changes[]; };
+struct WorldProbe { vec4 anchor; vec4 lobe[6]; };
+layout(std430,binding=22) buffer RadianceVolume { WorldProbe volume[]; };
 Triangle surface_at(uint idx) {
 	if(idx<v.pool_size) return raster_tri[idx];
 	uvec2 ref=refs[idx-v.pool_size];
@@ -684,8 +686,11 @@ float distribution(float nh,float rough) {
 R"glsl(
 // Orthographic sun map, four 2048 square clip levels, 16 square physical pages.
 // Use the same basis and texel-snapped origin for requests, fills and lookups.
+// High 16 bits of the virtual key select one of four directional maps.
+uint bank=0u;
+uint sun_id() { return (v.sun>>(8u*bank))&255u; }
 mat3 sun_axes() {
-	vec3 z=-lights[v.sun].direction.xyz;
+	vec3 z=-lights[sun_id()].direction.xyz;
 	vec3 x=normalize(cross(abs(z.y)<0.95?vec3(0,1,0):vec3(1,0,0),z));
 	return mat3(x,cross(z,x),z);
 }
@@ -697,9 +702,9 @@ vec3 grid_origin(vec3 eye,float scale) {
 	vec3 o=transpose(sun_axes())*eye;
 	return vec3(floor(o.xy*scale/16.),round(o.z/32.)*32.);
 }
-uint table_base() { return (v.frame&1u)*65536u; }
+uint table_base() { return (v.frame&1u)*262144u; }
 uint pool_base() { return (v.frame&1u)*264192u; }
-uint page_of(ivec2 tex,uint level) { return level*16384u+uint(tex.y/16)*128u+uint(tex.x/16); }
+uint page_of(ivec2 tex,uint level) { return bank*65536u+level*16384u+uint(tex.y/16)*128u+uint(tex.x/16); }
 void request_shadow(vec3 p) {
 	uint level=shadow_level(p);
 	float scale=float(32u>>level);
@@ -717,7 +722,8 @@ void request_shadow(vec3 p) {
 }
 uint previous_page(uint key) {
 	if(changes[0].w<0.) return 0u;
-	uint level=key/16384u;
+	bank=key>>16u;
+	uint level=(key/16384u)%4u;
 	float scale=float(32u>>level);
 	vec3 origin=grid_origin(v.eye.xyz,scale);
 	vec3 old=grid_origin(changes[0].xyz,scale);
@@ -725,7 +731,7 @@ uint previous_page(uint key) {
 	vec2 page=vec2(key%128u,(key/128u)%128u)+origin.xy;
 	vec2 prior=page-old.xy;
 	if(any(lessThan(prior,vec2(0))) || any(greaterThanEqual(prior,vec2(128)))) return 0u;
-	uint slot=directory[65536u-table_base()+level*16384u+uint(prior.y)*128u+uint(prior.x)];
+	uint slot=directory[262144u-table_base()+bank*65536u+level*16384u+uint(prior.y)*128u+uint(prior.x)];
 	if(slot==0u || slot>1024u) return 0u;
 	vec2 center=(page-63.5)*16./scale;
 	for(int j=1;j<=int(changes[0].w);j++) {
@@ -744,8 +750,9 @@ void fill_shadow(uint i) {
 		return;
 	}
 	uint key=physical[base+page];
+	bank=key>>16u;
 	mat3 axes=sun_axes();
-	float scale=float(32u>>(key/16384u));
+	float scale=float(32u>>((key/16384u)%4u));
 	vec3 origin=grid_origin(v.eye.xyz,scale);
 	vec2 xy=(vec2(key%128u,(key/128u)%128u)+origin.xy-64.)*16.+vec2(i%16u,(i/16u)%16u)+0.5;
 	vec3 start=axes*vec3(xy/scale,origin.z+256.);
@@ -753,8 +760,45 @@ void fill_shadow(uint i) {
 	int id=query_hit(start,-axes[2],512.,distance_to_hit);
 	physical[base+2048u+i]=floatBitsToUint(id<0?-1.e20:origin.z+256.-distance_to_hit);
 }
+bool read_depth(ivec2 tex,uint level,out float z) {
+	if(any(lessThan(tex,ivec2(0))) || any(greaterThanEqual(tex,ivec2(2048)))) return false;
+	uint slot=directory[table_base()+page_of(tex,level)]-1u;
+	if(slot>=1024u) return false;
+	z=uintBitsToFloat(physical[pool_base()+2048u+slot*256u+uint(tex.y%16)*16u+uint(tex.x%16)]);
+	return true;
+}
+// Estimate the penumbra from the average blocker separation in light space.
+float penumbra(vec2 uv,vec3 s,vec3 normal,float scale,uint level,float tangent) {
+	float separation=0.,hits=0.;
+	vec2 slope=-normal.xy/(scale*max(normal.z,0.1));
+	for(int j=0;j<9;j++) {
+		ivec2 tex=ivec2(round(uv))+ivec2(j%3-1,j/3-1)*3;
+		float z;
+		if(!read_depth(tex,level,z)) continue;
+		float delta=z-s.z-dot(slope,vec2(tex)-uv);
+		if(delta>0.015) { separation+=delta; hits+=1.; }
+	}
+	float radius=min(10.,scale*tangent*separation/max(hits,1.));
+	if(radius<0.75) return -1.;
+	float covered=0.,valid=0.;
+	for(int j=0;j<16;j++) {
+		float a=float(j)*2.399963;
+		ivec2 tex=ivec2(round(uv+radius*sqrt((float(j)+0.5)/16.)*vec2(cos(a),sin(a))));
+		float z;
+		if(!read_depth(tex,level,z)) continue;
+		valid+=1.;
+		if(z>s.z+dot(slope,vec2(tex)-uv)+0.012) covered+=1.;
+	}
+	if(valid<4.) return -1.;
+	atomicAdd(counts[46],1u);
+	return covered/valid;
+}
 float shadowed(int light,vec3 p,vec3 n,vec3 d,float dist) {
-	if(v.sun!=0u && uint(light)==v.sun) {
+	if(v.sun!=0u && light>0 && lights[light].power.w==1.) {
+		for(bank=0u;bank<4u;bank++) {
+			if(sun_id()==0u || sun_id()==uint(light)) break;
+		}
+		if(bank>=4u || sun_id()==0u) return trace_ray(p+n*0.008,d,dist-0.005)>=0?1.:0.;
 		uint level=shadow_level(p);
 		float scale=float(32u>>level);
 		vec3 origin=grid_origin(v.eye.xyz,scale);
@@ -766,6 +810,14 @@ float shadowed(int light,vec3 p,vec3 n,vec3 d,float dist) {
 			vec2 f=fract(uv);
 			float weight=0.,blocked=0.;
 			vec3 normal=transpose(sun_axes())*n;
+			if(lights[light].direction.w>0.) {
+				float soft=penumbra(uv,s,normal,scale,level,lights[light].direction.w);
+				if(soft>=0.) {
+					atomicAdd(counts[34],1u);
+					if(bank>0u) atomicAdd(counts[45],1u);
+					return soft;
+				}
+			}
 			for(int k=0;k<4;k++) {
 				ivec2 off=ivec2(k&1,k>>1);
 				ivec2 tex=ivec2(floor(uv))+off;
@@ -780,6 +832,7 @@ float shadowed(int light,vec3 p,vec3 n,vec3 d,float dist) {
 			}
 			if(weight>0.) {
 				atomicAdd(counts[34],1u);
+				if(bank>0u) atomicAdd(counts[45],1u);
 				return blocked/weight;
 			}
 		}
@@ -834,10 +887,68 @@ vec3 hemisphere(vec3 n,float seed) {
 vec3 lookup(int hit,uint slot) {
 	return hit<0 ? vec3(0.07,0.09,0.14) : cache[slot+card_index(tri[hit],hit_bary)].rgb;
 }
+)glsl"
+R"glsl(
+// Toroidal 16 x 8 x 16 grid. The absolute anchor distinguishes wrapped cells.
+uint cell_slot(ivec3 cell) {
+	uvec3 c=uvec3(cell)&uvec3(15,7,15);
+	return c.x+16u*c.y+128u*c.z;
+}
+void update_world(uint i,uint slot) {
+	ivec3 cell=ivec3(floor(v.eye.xyz*0.5))+ivec3(i%16u,(i/16u)%8u,i/128u)-ivec3(8,4,8);
+	uint id=cell_slot(cell);
+	vec3 anchor=vec3(cell)*2.+1.;
+	bool keep=false;
+	if(v.mode==9u) keep=all(equal(volume[id].anchor.xyz,anchor));
+	if(keep && ((id^(id>>4u)^(id>>7u))&7u)!=(v.frame&7u)) {
+		atomicAdd(counts[43],1u);
+		return;
+	}
+	volume[id].anchor=vec4(anchor,1.);
+	for(int k=0;k<6;k++) {
+		vec3 axis=vec3(0);
+		axis[k/2]=(k&1)==0?1.:-1.;
+		vec3 energy=vec3(0);
+		for(int j=0;j<6;j++) {
+			vec3 dir=hemisphere(axis,float(j)*1.37+float((id+v.frame*17u)%4096u));
+			energy+=lookup(trace_ray(anchor,dir,1000.),slot);
+		}
+		energy=min(energy/6.,vec3(16.));
+		if(keep) energy=mix(volume[id].lobe[k].rgb,energy,0.45);
+		volume[id].lobe[k]=vec4(energy,1.);
+	}
+	atomicAdd(counts[42],1u);
+}
+vec3 world_gather(vec3 p,vec3 n,vec3 local) {
+	vec3 grid=(p-1.)*0.5;
+	ivec3 base=ivec3(floor(grid));
+	vec3 f=fract(grid);
+	vec3 result=vec3(0);
+	float total=0.;
+	for(int k=0;k<8;k++) {
+		ivec3 off=ivec3(k&1,(k>>1)&1,k>>2);
+		uint id=cell_slot(base+off);
+		vec3 anchor=vec3(base+off)*2.+1.;
+		if(any(notEqual(volume[id].anchor.xyz,anchor))) continue;
+		vec3 delta=anchor-p;
+		float len=length(delta);
+		if(dot(n,delta)<0.015 || len<0.04) continue;
+		vec3 w=mix(1.-f,f,vec3(off));
+		float weight=w.x*w.y*w.z;
+		if(weight<0.001 || trace_ray(p+n*0.008,delta/len,len-0.015)>=0) continue;
+		for(int j=0;j<3;j++)
+			result+=volume[id].lobe[2*j+(n[j]<0.?1:0)].rgb*n[j]*n[j]*weight;
+		total+=weight;
+	}
+	if(total<0.01) return local;
+	atomicAdd(counts[44],1u);
+	return mix(local,result/total,min(0.45,total));
+}
 void main() {
 	uint i=gl_GlobalInvocationID.x;
 	uint slot=(v.frame&1u)*uint(v.power.w);
 	uint prev=uint(v.power.w)-slot;
+	if(v.mode==9u || v.mode==10u) { update_world(i,slot); return; }
 	if(v.mode==8u) {
 		if(i<min(1024u,counts[33])) {
 			uint src=previous_page(physical[pool_base()+i]);
@@ -851,7 +962,10 @@ void main() {
 		ivec2 dims=imageSize(visibility);
 		if(i<uint(dims.x*dims.y)) {
 			vec4 g=imageLoad(visibility,ivec2(i%uint(dims.x),i/uint(dims.x)));
-			if(g.w>0.) request_shadow(g.xyz);
+			if(g.w>0.) for(bank=0u;bank<4u;bank++) {
+				if(sun_id()==0u) break;
+				request_shadow(g.xyz);
+			}
 		}
 		return;
 	}
@@ -921,7 +1035,9 @@ void main() {
 		}
 		field[i].point=vec4(g.xyz,tol);
 		field[i].normal=vec4(n,1.);
-		field[i].radiance=vec4(energy/float(rays),1.);
+		vec3 irradiance=energy/float(rays);
+		if((uint(v.light.w)&32u)!=0u) irradiance=world_gather(g.xyz,n,irradiance);
+		field[i].radiance=vec4(irradiance,1.);
 		atomicAdd(counts[36],1u);
 		atomicAdd(counts[37],uint(rays));
 		if(rays>8) atomicAdd(counts[38],1u);

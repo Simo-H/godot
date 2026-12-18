@@ -72,11 +72,14 @@ class ClusterRendererRD : public RefCounted {
 	void update_tiles();
 	Pass skin, temporal, composite;
 	Vector<int> clone_pages;
-	Vector<uint8_t> ray_only;
+	Vector<uint8_t> ray_only, full_detail;
 	uint32_t extra_triangles = 0, sun_index = 0;
-	RID shadow_table, shadow_pool, probes, shadow_changes;
+	RID shadow_table, shadow_pool, probes, shadow_changes, world_probes;
 	Vector<AABB> caster_bounds;
-	Vector3 shadow_eye, shadow_direction;
+	Vector3 shadow_eye, shadow_direction[4];
+	Vector<F4> posed_bounds;
+	uint32_t previous_suns = 0;
+	bool world_valid = false;
 	bool shadow_valid = false;
 	F4 shadow_updates[65];
 	uint32_t dirty_count = 0;
@@ -166,7 +169,7 @@ public:
 	void set_map(int p_id, int p_channel, const Ref<Image> &p_image);
 	void set_texture(int p_id, const Ref<Image> &p_image);
 	void set_budget(int p_triangles);
-	void set_features(int p_mask) { feature_mask = p_mask & 31; }
+	void set_features(int p_mask) { feature_mask = p_mask & 127; }
 	RID get_depth() const { return ready ? depth_out : RID(); }
 	void set_material(int p_id, Color p_color, Color p_emission, float p_roughness);
 	void set_offset(int p_id, Vector3 p_offset);

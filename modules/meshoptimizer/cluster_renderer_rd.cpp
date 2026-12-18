@@ -50,6 +50,7 @@ int ClusterRendererRD::add_mesh(const Ref<Mesh> &p_mesh, const Transform3D &p_tr
 	}
 	const int material = materials.size();
 	starts.push_back(leaves.size());
+	full_detail.push_back((feature_mask & 64) != 0);
 	ray_only.push_back(0);
 	transforms.push_back(Transform3D());
 	original.push_back(p_transform);
@@ -120,12 +121,12 @@ int ClusterRendererRD::add_mesh(const Ref<Mesh> &p_mesh, const Transform3D &p_tr
 				memdelete(mesh);
 				ERR_FAIL_V_MSG(-1, "Unable to write the cluster archive. Discard this renderer.");
 			}
-			// Retain a fixed cut at depth two for off-screen ray visibility.
+			// Animated ray sources can retain all leaves while raster pages stream.
 			int depth = 0;
 			for (int p = page.parent; p >= 0; p = pages[p].parent) {
 				depth++;
 			}
-			if (depth == 2 || (leaf && depth < 2)) {
+			if (full_detail[material] ? leaf : (depth == 2 || (leaf && depth < 2))) {
 				leaves.append_array(staging);
 			}
 		}
@@ -307,6 +308,7 @@ void ClusterRendererRD::set_map(int p_id, int p_channel, const Ref<Image> &p_ima
 void ClusterRendererRD::set_lights(const Array &p_lights) {
 	ERR_FAIL_COND(!ready || p_lights.size() > 32);
 	sun_index = 0;
+	int suns = 0;
 	lights.write[0].position.w = p_lights.size();
 	for (int i = 0; i < p_lights.size(); i++) {
 		Dictionary d = p_lights[i];
@@ -315,10 +317,14 @@ void ClusterRendererRD::set_lights(const Array &p_lights) {
 		Light &l = lights.write[i + 1];
 		l.position = F4(d.get("position", Vector3()), float(d.get("range", 0.0)));
 		l.power = F4(Vector3(energy.r, energy.g, energy.b), int(d.get("type", 0)));
-		if (!sun_index && l.power.w == 1 && !dir.is_zero_approx()) {
-			sun_index = i + 1;
+		if (suns < 4 && l.power.w == 1 && !dir.is_zero_approx()) {
+			sun_index |= uint32_t(i + 1) << (8 * suns++);
 		}
-		l.direction = F4(dir.normalized(), float(d.get("cos_angle", 0.5f)));
+		float extent = float(d.get("cos_angle", 0.5f));
+		if (l.power.w == 1) {
+			extent = Math::tan(Math::deg_to_rad(CLAMP(float(d.get("angular_size", 0.0f)), 0.0f, 15.0f) * 0.5f));
+		}
+		l.direction = F4(dir.normalized(), extent);
 	}
 	RD::get_singleton()->buffer_update(light_buffer, 0, (1 + p_lights.size()) * sizeof(Light), lights.ptr());
 }
@@ -427,7 +433,7 @@ bool ClusterRendererRD::initialize(Vector2i p_resolution) {
 	triangles = keep(rd->storage_buffer_create(leaves.size() * sizeof(Triangle), leaves.to_byte_array()));
 	metadata = keep(rd->storage_buffer_create((table.size() + clone_pages.size()) * sizeof(Cluster)));
 	material_buffer = keep(rd->storage_buffer_create(materials.size() * sizeof(MaterialData), materials.to_byte_array()));
-	commands = keep(rd->storage_buffer_create(168, {}, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT));
+	commands = keep(rd->storage_buffer_create(192, {}, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT));
 	visible = keep(rd->storage_buffer_create((capacity + extra_triangles) * sizeof(uint32_t)));
 	cache = keep(rd->storage_buffer_create(card_texels * 2 * sizeof(F4)));
 	raster_pages = keep(rd->storage_buffer_create(capacity * sizeof(Triangle)));
@@ -554,8 +560,10 @@ bool ClusterRendererRD::initialize(Vector2i p_resolution) {
 	RID history_light = keep(rd->storage_buffer_create(width * height * 32));
 	RID spec_history = keep(rd->storage_buffer_create(width * height * 32));
 	RID old_points = keep(rd->storage_buffer_create((capacity + extra_triangles) * 3 * sizeof(F4)));
+	posed_bounds.resize(starts.size());
+	world_probes = keep(rd->storage_buffer_create(2048 * 7 * sizeof(F4)));
 	shadow_changes = keep(rd->storage_buffer_create(sizeof(shadow_updates)));
-	shadow_table = keep(rd->storage_buffer_create(2 * 65536 * 4));
+	shadow_table = keep(rd->storage_buffer_create(2 * 262144 * 4));
 	shadow_pool = keep(rd->storage_buffer_create(2 * 1024 * 258 * 4));
 	probes = keep(rd->storage_buffer_create(((width + 7) / 8) * ((height + 7) / 8) * 48));
 	ready = framebuffer.is_valid() &&
@@ -564,7 +572,7 @@ bool ClusterRendererRD::initialize(Vector2i p_resolution) {
 			setup_pass(raster, ClusterShaders::vertex, { raster_pages, visible, material_buffer, aliases }, ClusterShaders::fragment) &&
 			setup_pass(reduce, ClusterShaders::reduce, { gbuffer, pyramid }) &&
 			setup_pass(tiny, ClusterShaders::micro, { raster_pages, material_buffer, micro_ids, commands, winners, gbuffer, depth_out }) &&
-			setup_pass(lighting, ClusterShaders::trace, { triangles, material_buffer, cache, world, gbuffer, output, commands, indirect, raster_pages, albedo, light_buffer, tile_table, tile_requests, code_buffer, motion, spec_history, hdr, aliases, shadow_table, shadow_pool, probes, shadow_changes });
+			setup_pass(lighting, ClusterShaders::trace, { triangles, material_buffer, cache, world, gbuffer, output, commands, indirect, raster_pages, albedo, light_buffer, tile_table, tile_requests, code_buffer, motion, spec_history, hdr, aliases, shadow_table, shadow_pool, probes, shadow_changes, world_probes });
 	return ready;
 }
 
@@ -767,7 +775,7 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 	ERR_FAIL_COND_V(!ready || p_fov <= 0 || p_fov >= 179, RID());
 	RD *rd = RD::get_singleton();
 	stream();
-	uint32_t args[42] = {};
+	uint32_t args[48] = {};
 	args[24] = disk_reads;
 	args[25] = leaves.size();
 	args[26] = input_faces;
@@ -791,6 +799,7 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 		compute(skin, pose, MAX(resident, pose.surfaces));
 		for (int i = 0; i < instances.size(); i++) {
 			if (bone_count[i]) {
+				args[47] += (i + 1 < starts.size() ? starts[i + 1] : uint32_t(leaves.size())) - starts[i];
 				ERR_FAIL_COND_V(rd->blas_build(instances[i].blas) != OK, RID());
 			}
 		}
@@ -839,14 +848,50 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 	view.mode = 2;
 	compute(tiny, view, width * height);
 	if (view.sun) {
-		const F4 &sun = lights[view.sun].direction;
-		Vector3 direction(sun.x, sun.y, sun.z);
-		bool reuse = shadow_valid && bones.is_empty() && direction == shadow_direction;
+		bool reuse = shadow_valid && previous_suns == view.sun;
+		previous_suns = view.sun;
+		for (int i = 0; i < 4; i++) {
+			uint32_t index = (view.sun >> (8 * i)) & 255;
+			if (!index) {
+				break;
+			}
+			const F4 &sun = lights[index].direction;
+			Vector3 direction(sun.x, sun.y, sun.z);
+			reuse = reuse && direction == shadow_direction[i];
+			shadow_direction[i] = direction;
+		}
+		// Normalized skin weights keep all vertices inside the union's AABB.
+		// Invalidate that envelope in the previous and current poses.
+		for (int i = 0; i < starts.size() && !bones.is_empty(); i++) {
+			if (!bone_count[i]) {
+				continue;
+			}
+			AABB box;
+			for (int j = 0; j < bone_count[i]; j++) {
+				const Bone &bone = bones[bone_base[i] + j];
+				Transform3D pose;
+				for (int k = 0; k < 3; k++) {
+					const F4 &axis = bone.columns[k];
+					pose.basis.set_column(k, Vector3(axis.x, axis.y, axis.z));
+				}
+				const F4 &offset = bone.columns[3];
+				pose.origin = Vector3(offset.x, offset.y, offset.z);
+				AABB part = (transforms[i] * pose).xform(caster_bounds[i].grow(morph_radius[i]));
+				box = j ? box.merge(part) : part;
+			}
+			F4 next(box.get_center(), box.size.length() * 0.5f);
+			if (reuse && dirty_count <= 62) {
+				shadow_updates[++dirty_count] = posed_bounds[i];
+				shadow_updates[++dirty_count] = next;
+			} else {
+				reuse = false;
+			}
+			posed_bounds.write[i] = next;
+		}
 		shadow_updates[0] = F4(shadow_eye, reuse ? float(dirty_count) : -1.0f);
 		rd->buffer_update(shadow_changes, 0, (1 + dirty_count) * sizeof(F4), shadow_updates);
-		shadow_direction = direction;
 		shadow_eye = p_camera.origin;
-		rd->buffer_clear(shadow_table, (view.frame & 1) * 65536 * 4, 65536 * 4);
+		rd->buffer_clear(shadow_table, (view.frame & 1) * 262144 * 4, 262144 * 4);
 		view.mode = 5;
 		compute(lighting, view, width * height);
 		view.mode = 8;
@@ -858,6 +903,13 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 	dirty_count = 0;
 	view.mode = 0;
 	compute(lighting, view, leaves.size());
+	if (p_mode != 2 && (feature_mask & 48) == 48) {
+		view.mode = world_valid ? 9 : 10;
+		compute(lighting, view, 2048);
+		world_valid = true;
+	} else {
+		world_valid = false;
+	}
 	if (p_mode != 2) {
 		if (feature_mask & 16) {
 			view.mode = 7;
@@ -898,9 +950,9 @@ PackedInt32Array ClusterRendererRD::counters() {
 	ERR_FAIL_COND_V(!ready, PackedInt32Array());
 	PackedByteArray bytes = RD::get_singleton()->buffer_get_data(commands);
 	PackedInt32Array stats;
-	ERR_FAIL_COND_V(bytes.size() != 168, stats);
-	stats.resize(53);
-	memcpy(stats.ptrw() + 51, bytes.ptr() + 160, 8);
+	ERR_FAIL_COND_V(bytes.size() != 192, stats);
+	stats.resize(59);
+	memcpy(stats.ptrw() + 51, bytes.ptr() + 160, 32);
 	memcpy(stats.ptrw() + 41, bytes.ptr() + 128, 32);
 	stats.write[49] = clone_pages.size();
 	stats.write[50] = starts.size();
@@ -944,6 +996,7 @@ void ClusterRendererRD::release() {
 	uploads = evictions = 0;
 	instances.clear();
 	caster_bounds.clear();
+	world_valid = false;
 	shadow_valid = false;
 	dirty_count = 0;
 	moved = false;
@@ -970,7 +1023,7 @@ bool ClusterRendererRD::save_archive(const String &p_path) {
 	file->store_buffer(vertex_counts.to_byte_array());
 	file->store_buffer(pages.to_byte_array());
 	for (int i = 0; i < materials.size(); i++) {
-		file->store_32(bone_count[i]);
+		file->store_32(bone_count[i] | (full_detail[i] ? 0x80000000u : 0u));
 		if (bone_count[i]) {
 			int start = materials[i].maps[1][3] - 1;
 			for (int j = 0; j < vertex_counts[i]; j++) {
@@ -1030,11 +1083,14 @@ bool ClusterRendererRD::load_archive(const String &p_path) {
 		return false;
 	}
 	Vector<int> counts;
+	Vector<uint8_t> detail;
 	Vector<PackedInt32Array> indices;
 	Vector<PackedFloat32Array> weights;
 	int total_vertices = 0;
 	for (int i = 0; i < n; i++) {
 		uint32_t num = file->get_32();
+		detail.push_back(num >> 31);
+		num &= 0x7fffffffu;
 		if (num > 4096 || sizes[i] <= 0 || (num && sizes[i] > 2000000 - total_vertices) || !bases[i].is_finite() || Math::is_zero_approx(bases[i].basis.determinant())) {
 			return false;
 		}
@@ -1102,7 +1158,7 @@ bool ClusterRendererRD::load_archive(const String &p_path) {
 		for (int j = p.parent; j >= 0 && depth <= 2; j = index[j].parent) {
 			depth++;
 		}
-		bool ray = depth == 2 || (!p.left && depth < 2);
+		bool ray = detail[p.material] ? !p.left : (depth == 2 || (!p.left && depth < 2));
 		if (!depth) {
 			offsets.push_back(rays.size());
 			roots += p.count;
@@ -1141,6 +1197,7 @@ bool ClusterRendererRD::load_archive(const String &p_path) {
 	pages = index;
 	leaves = rays;
 	starts = offsets;
+	full_detail = detail;
 	input_faces = faces;
 	disk = loaded = true;
 	for (int i = 0; i < n; i++) {

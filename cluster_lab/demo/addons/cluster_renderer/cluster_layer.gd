@@ -9,6 +9,12 @@ extends Node3D
 @export var batch_rigid_meshes := false
 @export var virtual_sun_shadows := false
 @export var adaptive_probes := false
+## Enable a persistent volume alongside adaptive screen probes.
+@export var world_radiance := false
+## Keep all animated triangles for rays even when raster pages stream.
+@export var full_animated_rays := false
+## Opaque ray material for unsupported ShaderMaterial sources. Visible shading is unchanged.
+@export var ray_material_override: StandardMaterial3D
 ## Synchronous diagnostics for tests. Leave off during gameplay.
 @export var inspect_frame := false
 var last_stats := PackedInt32Array()
@@ -147,7 +153,8 @@ func _prepare():
 	if not is_inside_tree():
 		return
 	_gpu = ClassDB.instantiate("ClusterRendererRD")
-	_gpu.set_features(7 | (8 if virtual_sun_shadows else 0) | (16 if adaptive_probes else 0))
+	var features := 7 | (8 if virtual_sun_shadows else 0) | (16 if adaptive_probes or world_radiance else 0) | (32 if world_radiance else 0)
+	_gpu.set_features(features)
 	_gpu.set_budget(raster_budget)
 	_gpu.set_out_of_core(out_of_core)
 	var candidates := targets.duplicate()
@@ -183,6 +190,7 @@ func _prepare():
 				binds.append(index)
 			if binds.is_empty():
 				continue
+		var proxy_only := ray_sources.has(node)
 		var graphs := {}
 		var supported := mesh.get_surface_count()>0
 		for s in mesh.get_surface_count():
@@ -197,13 +205,12 @@ func _prepare():
 				graph.slots=virtual_texture_slots if virtual_texture_slots>0 else 128
 				if graph.compile(m):
 					graphs[s]=graph
-				else:
+				elif not (proxy_only and ray_material_override):
 					supported=false
 			elif m and (not m is BaseMaterial3D or m.transparency != BaseMaterial3D.TRANSPARENCY_DISABLED):
 				supported = false
 		if not supported:
 			continue
-		var proxy_only := ray_sources.has(node)
 		var batch_key := []
 		var scale_basis := Transform3D.IDENTITY
 		if batch_rigid_meshes and not skinned and not morph and not proxy_only and mesh.get_surface_count()==1 and graphs.is_empty():
@@ -218,6 +225,7 @@ func _prepare():
 			if not batch_key.is_empty() and batches.has(batch_key):
 				batches[batch_key].copies.append([node,scale_basis])
 				continue
+		_gpu.set_features(features | (64 if full_animated_rays and (skinned or morph) else 0))
 		var ids := []
 		for s in mesh.get_surface_count():
 			var subset := ArrayMesh.new()
@@ -228,6 +236,8 @@ func _prepare():
 			channels[Mesh.ARRAY_WEIGHTS] = null
 			subset.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,channels)
 			var m := node.get_active_material(s) as BaseMaterial3D
+			if proxy_only and not m and not graphs.has(s) and node.get_active_material(s) is ShaderMaterial:
+				m=ray_material_override
 			var glow := Color.BLACK
 			if m and m.emission_enabled:
 				glow = m.emission.srgb_to_linear()*m.emission_energy_multiplier
@@ -293,6 +303,7 @@ func _prepare():
 			batches[batch_key]={"id":ids[0],"copies":[],"basis":node.global_transform*scale_basis}
 		_instances.append([node,node.global_transform,node.layers,ids,morph,skinned,rig,skin,binds,proxy_only,node.cast_shadow])
 		_last_poses.append(Transform3D.IDENTITY)
+	_gpu.set_features(features)
 	for batch in batches.values():
 		if batch.copies.is_empty():
 			continue
@@ -415,7 +426,7 @@ func _process(_delta):
 		var type := 1 if l is DirectionalLight3D else (2 if l is SpotLight3D else 0)
 		var extent: float = l.omni_range if type==0 else (l.spot_range if type==2 else 0.0)
 		lights.append({"position":l.global_position, "power":l.light_color.srgb_to_linear()*l.light_energy*light_multiplier,
-			"type":type,"direction":-l.global_basis.z,"range":extent,"cos_angle":cos(deg_to_rad(l.spot_angle)) if type==2 else 0.0})
+			"type":type,"angular_size":l.light_angular_distance if type==1 else 0.0,"direction":-l.global_basis.z,"range":extent,"cos_angle":cos(deg_to_rad(l.spot_angle)) if type==2 else 0.0})
 		if lights.size()==32:
 			break
 	var fov := rad_to_deg(2.0*atan(1.0/absf(camera.get_camera_projection().y.y)))

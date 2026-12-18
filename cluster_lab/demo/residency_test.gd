@@ -15,6 +15,7 @@ func cook(path: String) -> bool:
 	mesh.radial_segments = 96
 	mesh.rings = 48
 	for i in 2:
+		gpu.set_features(71 if i==0 else 7)
 		if gpu.add_mesh(mesh,Transform3D.IDENTITY,Color.WHITE,Color.BLACK,1)!=i:
 			return false
 	var n: int = mesh.surface_get_arrays(0)[Mesh.ARRAY_VERTEX].size()
@@ -90,7 +91,8 @@ func draw_frame(i: int):
 		low=minf(low,channel)
 		high=maxf(high,channel)
 	print("frame=",i," reads=",c[24]," triangles=",c[0]/3," evictions=",c[22]," tile uploads=",c[28]," replaced=",c[29]," bones=",c[30]," nodes=",c[31]," center=",sample," contrast=",high-low)
-	ok = ok and c[30]==2 and c[31]==4 and c[20]<=c[23]
+	print("Animated ray triangles=",c[58])
+	ok = ok and c[58]==9408 and c[30]==2 and c[31]==4 and c[20]<=c[23]
 	if i==1:
 		cold=high-low
 		start_count=c[0]
