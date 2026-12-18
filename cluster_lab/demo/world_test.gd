@@ -3,6 +3,7 @@ const SIZE := Vector2i(480,270)
 var gpu := ClusterRendererRD.new()
 var frame := 0
 var running := false
+var small_pool := OS.get_cmdline_user_args().has("--small-pool")
 var ok := true
 var blocker := -1
 var first := -1
@@ -31,7 +32,9 @@ func _ready():
 				point.x+=80
 			poses.append(Transform3D(Basis.IDENTITY,point))
 	first=gpu.add_instances(prototype,poses)
-	ok=first==3
+	ok=first==3 and not gpu.set_shadow_capacity(3000)
+	if small_pool:
+		ok=ok and gpu.set_shadow_capacity(1024)
 	gpu.set_features(31)
 	RenderingServer.call_on_render_thread(start)
 
@@ -74,11 +77,11 @@ func draw_frame(i: int):
 		if i>=39 and i<44:
 			camera.origin.x+=2.1
 	if i==42:
-		# Only the fourth map has power. Exercise the high byte and noncontiguous light IDs.
+		# Only the eighth map has power. Exercise noncontiguous light IDs.
 		var lights := []
-		for j in 4:
+		for j in 8:
 			lights.append({"type":0,"power":Color.BLACK})
-			lights.append({"type":1,"direction":Vector3(0.1*j,-1,0),"power":Color.WHITE if j==3 else Color.BLACK})
+			lights.append({"type":1,"direction":Vector3(0.1*j,-1,0),"power":Color.WHITE if j==7 else Color.BLACK})
 		gpu.set_lights(lights)
 	if i==44:
 		gpu.set_lights([{"type":0,"power":Color(38,38,0),"position":Vector3(0,4,0),"range":14.0,"virtual_shadow":true},
@@ -114,8 +117,12 @@ func draw_frame(i: int):
 		return
 	if i>=42:
 		var stats := gpu.counters()
-		print("frame=",i," fourth light samples=",stats[56]," requested=",stats[42]," fallback=",stats[44])
-		ok=ok and stats[56]>0 and stats[56]==stats[43] and stats[42]>1024 and stats[44]>0
+		print("frame=",i," eighth light samples=",stats[56]," requested=",stats[42]," fallback=",stats[44])
+		ok=ok and stats[56]>0 and stats[56]==stats[43] and stats[42]>2048 and stats[51]+stats[52]==mini(stats[68],stats[42])
+		if small_pool:
+			ok=ok and stats[68]==1024 and stats[44]>1000
+		else:
+			ok=ok and stats[68]==4096 and stats[44]<1000
 		if i==43:
 			ok=ok and stats[51]>0
 		return
@@ -157,7 +164,7 @@ func draw_frame(i: int):
 	var center := image.get_pixel(240,135)
 	print("frame=",i," instances=",c[49]," BLAS=",c[50]," visible=",c[41]," pages=",c[42]," samples=",c[43]," fallback=",c[44]," probes=",c[45]," rays=",c[46]," refined=",c[47]," reused=",c[48]," cached=",c[51]," traced=",c[52]," center=",center)
 	ok=ok and c[49]==10000 and c[50]==3 and c[41]>0 and c[41]<10000 and c[42]>0 and c[43]>0 and c[45]>0 and c[47]>0 and c[48]>0
-	ok=ok and c[51]+c[52]==mini(1024,c[42])
+	ok=ok and c[51]+c[52]==mini(c[68],c[42])
 	if i in [1,17,22]:
 		ok=ok and c[51]==0
 	if i in [10,20,30]:

@@ -23,7 +23,10 @@ public partial class Main : TextureRect
             new Godot.Collections.Dictionary { {"op", "constant"}, {"value", new Color(0.24f,0,0)} },
             new Godot.Collections.Dictionary { {"op", "roughness"}, {"a", 3} }
         };
-        if (!gpu.SetGraph(body, graph)) { GetTree().Quit(2); return; }
+        gpu.SetFeatures(15);
+        if (!gpu.SetShadowCapacity(4096) ||
+            !gpu.SetRayShader(body, "if (reflection) radiance += material.color.rgb * 0.08;") ||
+            !gpu.SetGraph(body, graph)) { GetTree().Quit(2); return; }
         var ground = new BoxMesh { Size = new Vector3(10,0.2f,10) };
         gpu.AddMesh(ground,new Transform3D(Basis.Identity,new Vector3(0,-1.4f,0)),new Color(0.48f,0.5f,0.58f),Colors.Black,0.38f);
         RenderingServer.CallOnRenderThread(Callable.From(Start));

@@ -27,7 +27,11 @@ func _ready():
 	var transforms := []
 	for j in 9:
 		for k in 15:
-			transforms.append(Transform3D(Basis.IDENTITY,Vector3(k-7,j-4,0)*2))
+			var pose := Transform3D(Basis.IDENTITY,Vector3(k-7,j-4,0)*2)
+			if j==4 and k in [6,8]:
+				transforms.append({"transform":pose})
+			else:
+				transforms.append(pose)
 	passed=passed and gpu.add_instances(0,transforms)==1
 	RenderingServer.call_on_render_thread(start)
 
@@ -48,15 +52,20 @@ func draw(i: int):
 		return
 	var x := 1.0 if i>5 and i<=10 else 0.0
 	passed=gpu.set_pose(0,[Transform3D(Basis.IDENTITY,Vector3(0,x,0))]) and passed
+	passed=gpu.set_pose(67,[Transform3D(Basis.IDENTITY,Vector3(0,1.0-x,0))]) and passed
+	passed=gpu.set_pose(69,[Transform3D(Basis.IDENTITY,Vector3(0,-1,0))]) and passed
 	var camera := Transform3D(Basis.IDENTITY,Vector3(0,0,4)).looking_at(Vector3.ZERO)
 	var out := gpu.render(camera,60,0.4,Vector3.ZERO,Color.BLACK,1)
 	if i not in [5,6,11,15]:
 		return
 	var c := gpu.counters()
 	var pixels := RenderingServer.get_rendering_device().texture_get_data(out,0)
-	var color := Image.create_from_data(320,180,false,Image.FORMAT_RGBA8,pixels).get_pixel(160,90)
+	var image := Image.create_from_data(320,180,false,Image.FORMAT_RGBA8,pixels)
+	var color := image.get_pixel(160,90)
+	print("independent samples=",image.get_pixel(82,90)," ",image.get_pixel(238,129))
+	passed=passed and (image.get_pixel(82,90).r>0.6)==(i==6) and image.get_pixel(238,129).r>0.6
 	print("frame=",i," center=",color," skinned=",c[58]," visible=",c[65]," copies=",c[66]," BLAS=",c[50])
-	passed=passed and c[58]==9408 and c[50]==1 and c[66]==135 and c[65]>0 and c[65]<135
+	passed=passed and c[58]==28224 and c[50]==3 and c[67]==2 and c[66]==135 and c[65]>0 and c[65]<135
 	passed=passed and (color.r>0.6)==(i!=6)
 	if i==15:
 		finish.call_deferred(passed)

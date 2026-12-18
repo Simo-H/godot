@@ -121,7 +121,7 @@ void main() {
 	uint lane=gl_LocalInvocationID.x;
 	Page page=pages[id];
 	Material instance_data=obj[page.material];
-	if(id>=v.base_pages && instance_data.maps[1].w!=0u) page.sphere=pages[page.right].sphere;
+	if(id>=v.base_pages && page.right!=0xffffffffu && instance_data.maps[1].w!=0u) page.sphere=pages[page.right].sphere;
 	if(instance_data.axis[1].w<0.) return;
 	if(lane==0u) {
 		draw_page=0u;
@@ -271,6 +271,7 @@ layout(std430,binding=8) readonly buffer Shapes { vec4 shapes[]; };
 Triangle deform(Triangle t) {
 	uint morph=uint(mat[uint(t.p[0].w)].offset.w);
 	uint base=mat[uint(t.p[0].w)].maps[1].w;
+	uint delta=uint(max(0.,-mat[uint(t.p[0].w)].axis[2].w));
 	if(base!=0u) for(int j=0;j<3;j++) {
 		Influence inf=influence[base-1u+uint(t.n[j].w)];
 		mat4 blend=mat4(0);
@@ -286,7 +287,7 @@ Triangle deform(Triangle t) {
 				}
 			}
 		}
-		for(int l=0;l<2;l++) for(int k=0;k<4;k++) blend+=inf.weights[l][k]*bone[inf.indices[l][k]];
+		for(int l=0;l<2;l++) for(int k=0;k<4;k++) blend+=inf.weights[l][k]*bone[inf.indices[l][k]+delta];
 		t.p[j].xyz=(blend*vec4(t.p[j].xyz,1)).xyz;
 		mat3 b=mat3(blend);
 		if(abs(determinant(b))>1e-8) t.n[j].xyz=normalize(transpose(inverse(b))*t.n[j].xyz);
@@ -699,9 +700,15 @@ float distribution(float nh,float rough) {
 R"glsl(
 // Orthographic sun map, four 2048 square clip levels, 16 square physical pages.
 // Use the same basis and texel-snapped origin for requests, fills and lookups.
-// High 16 bits of the virtual key select one of four maps.
+// High 16 bits of the virtual key select one of eight maps.
+const uint tiles_per_frame=/*POOL_SIZE*/;
+const uint depth_offset=tiles_per_frame*2u;
+const uint pool_stride=tiles_per_frame*258u;
 uint bank=0u;
-uint sun_id() { return (v.sun>>(8u*bank))&255u; }
+uint sun_id() {
+	if(bank<4u) return (v.sun>>(8u*bank))&255u;
+	return uint(lights[0].direction[bank-4u]);
+}
 mat3 sun_axes() {
 	vec3 z=-lights[sun_id()].direction.xyz;
 	vec3 x=normalize(cross(abs(z.y)<0.95?vec3(0,1,0):vec3(1,0,0),z));
@@ -715,8 +722,8 @@ vec3 grid_origin(vec3 eye,float scale) {
 	vec3 o=transpose(sun_axes())*eye;
 	return vec3(floor(o.xy*scale/16.),round(o.z/32.)*32.);
 }
-uint table_base() { return (v.frame&1u)*262144u; }
-uint pool_base() { return (v.frame&1u)*264192u; }
+uint table_base() { return (v.frame&1u)*524288u; }
+uint pool_base() { return (v.frame&1u)*pool_stride; }
 uint page_of(ivec2 tex,uint level) { return bank*65536u+level*16384u+uint(tex.y/16)*128u+uint(tex.x/16); }
 // Local maps store radial distance on a folded octahedron. Both hemispheres
 // fit in a single 512-square map. Spotlights request only the cone interior.
@@ -751,7 +758,7 @@ void request_shadow(vec3 p) {
 	}
 	if(atomicCompSwap(directory[table_base()+key],0u,0xffffffffu)==0u) {
 		uint idx=atomicAdd(counts[33],1u);
-		if(idx<1024u) {
+		if(idx<tiles_per_frame) {
 			physical[pool_base()+idx]=key;
 			atomicExchange(directory[table_base()+key],idx+1u);
 		}
@@ -761,8 +768,8 @@ uint previous_page(uint key) {
 	if(changes[0].w<0.) return 0u;
 	bank=key>>16u;
 	if(lights[sun_id()].power.w!=1.) {
-		uint old_slot=directory[262144u-table_base()+key];
-		if(old_slot==0u || old_slot>1024u) return 0u;
+		uint old_slot=directory[524288u-table_base()+key];
+		if(old_slot==0u || old_slot>tiles_per_frame) return 0u;
 		// Octahedral decode has slope <= 3 including normalization. Bound
 		// the half-diagonal of a 16x16 tile by 3*sqrt(2)*8/256 radians.
 		vec2 pixel=vec2(key%128u,(key/128u)%128u)*16.+8.;
@@ -782,8 +789,8 @@ uint previous_page(uint key) {
 	vec2 page=vec2(key%128u,(key/128u)%128u)+origin.xy;
 	vec2 prior=page-old.xy;
 	if(any(lessThan(prior,vec2(0))) || any(greaterThanEqual(prior,vec2(128)))) return 0u;
-	uint slot=directory[262144u-table_base()+bank*65536u+level*16384u+uint(prior.y)*128u+uint(prior.x)];
-	if(slot==0u || slot>1024u) return 0u;
+	uint slot=directory[524288u-table_base()+bank*65536u+level*16384u+uint(prior.y)*128u+uint(prior.x)];
+	if(slot==0u || slot>tiles_per_frame) return 0u;
 	vec2 center=(page-63.5)*16./scale;
 	for(int j=1;j<=int(changes[0].w);j++) {
 		vec2 caster=(transpose(sun_axes())*changes[j].xyz).xy;
@@ -793,11 +800,11 @@ uint previous_page(uint key) {
 }
 void fill_shadow(uint i) {
 	uint page=i/256u;
-	if(page>=min(1024u,counts[33])) return;
+	if(page>=min(tiles_per_frame,counts[33])) return;
 	uint base=pool_base();
-	uint src=physical[base+1024u+page];
+	uint src=physical[base+tiles_per_frame+page];
 	if(src!=0u) {
-		physical[base+2048u+i]=physical[264192u-base+2048u+(src-1u)*256u+i%256u];
+		physical[base+depth_offset+i]=physical[pool_stride-base+depth_offset+(src-1u)*256u+i%256u];
 		return;
 	}
 	uint key=physical[base+page];
@@ -807,7 +814,7 @@ void fill_shadow(uint i) {
 		vec2 pixel=vec2(key%128u,(key/128u)%128u)*16.+vec2(i%16u,(i/16u)%16u)+0.5;
 		float depth;
 		int hit=query_hit(l.position.xyz,local_dir(pixel),100000.,depth);
-		physical[base+2048u+i]=floatBitsToUint(hit<0?1.e20:depth);
+		physical[base+depth_offset+i]=floatBitsToUint(hit<0?1.e20:depth);
 		return;
 	}
 	mat3 axes=sun_axes();
@@ -817,13 +824,13 @@ void fill_shadow(uint i) {
 	vec3 start=axes*vec3(xy/scale,origin.z+256.);
 	float distance_to_hit;
 	int id=query_hit(start,-axes[2],512.,distance_to_hit);
-	physical[base+2048u+i]=floatBitsToUint(id<0?-1.e20:origin.z+256.-distance_to_hit);
+	physical[base+depth_offset+i]=floatBitsToUint(id<0?-1.e20:origin.z+256.-distance_to_hit);
 }
 bool read_depth(ivec2 tex,uint level,out float z) {
 	if(any(lessThan(tex,ivec2(0))) || any(greaterThanEqual(tex,ivec2(2048)))) return false;
 	uint slot=directory[table_base()+page_of(tex,level)]-1u;
-	if(slot>=1024u) return false;
-	z=uintBitsToFloat(physical[pool_base()+2048u+slot*256u+uint(tex.y%16)*16u+uint(tex.x%16)]);
+	if(slot>=tiles_per_frame) return false;
+	z=uintBitsToFloat(physical[pool_base()+depth_offset+slot*256u+uint(tex.y%16)*16u+uint(tex.x%16)]);
 	return true;
 }
 // Estimate the penumbra from the average blocker separation in light space.
@@ -854,10 +861,10 @@ float penumbra(vec2 uv,vec3 s,vec3 normal,float scale,uint level,float tangent) 
 }
 float shadowed(int light,vec3 p,vec3 n,vec3 d,float dist) {
 	if(v.sun!=0u && light>0) {
-		for(bank=0u;bank<4u;bank++) {
+		for(bank=0u;bank<8u;bank++) {
 			if(sun_id()==0u || sun_id()==uint(light)) break;
 		}
-		if(bank>=4u || sun_id()==0u) return trace_ray(p+n*0.008,d,dist-0.005)>=0?1.:0.;
+		if(bank>=8u || sun_id()==0u) return trace_ray(p+n*0.008,d,dist-0.005)>=0?1.:0.;
 		if(lights[light].power.w!=1.) {
 			vec2 uv=local_uv(-d)-0.5;
 			vec2 f=fract(uv);
@@ -907,9 +914,9 @@ float shadowed(int light,vec3 p,vec3 n,vec3 d,float dist) {
 				ivec2 tex=ivec2(floor(uv))+off;
 				if(any(lessThan(tex,ivec2(0))) || any(greaterThanEqual(tex,ivec2(2048)))) continue;
 				uint slot=directory[table_base()+page_of(tex,level)]-1u;
-				if(slot>=1024u) continue;
+				if(slot>=tiles_per_frame) continue;
 				vec2 w=mix(1.-f,f,vec2(off));
-				uint idx=pool_base()+2048u+slot*256u+uint(tex.y%16)*16u+uint(tex.x%16);
+				uint idx=pool_base()+depth_offset+slot*256u+uint(tex.y%16)*16u+uint(tex.x%16);
 				float z=s.z-dot(normal.xy,vec2(off)-f)/(scale*max(normal.z,0.1));
 				weight+=w.x*w.y;
 				if(uintBitsToFloat(physical[idx])>z+0.012) blocked+=w.x*w.y;
@@ -967,6 +974,15 @@ vec3 hemisphere(vec3 n,float seed) {
 	float t=fract(seed*0.61803399)*6.283185;
 	float u=fract(seed*0.75487767);
 	return (x*cos(t)+cross(n,x)*sin(t))*sqrt(u)+n*sqrt(1.0-u);
+}
+// Inline trusted project hit programs into the ray query compute pipeline.
+vec3 shade_hit(uint object_id,Triangle surface,Material material,vec2 bary,vec3 position,vec3 normal,vec3 outgoing,vec3 radiance,bool reflection) {
+	vec2 uv=surface.uv[0].xy*(1.-bary.x-bary.y)+surface.uv[0].zw*bary.x+surface.uv[1].xy*bary.y;
+	switch(object_id) {
+		/*RAY_CASES*/
+		default: break;
+	}
+	return clamp(radiance,vec3(0.),vec3(65504.));
 }
 vec3 lookup(int hit,uint slot) {
 	return hit<0 ? vec3(0.07,0.09,0.14) : cache[slot+card_index(tri[hit],hit_bary)].rgb;
@@ -1048,9 +1064,9 @@ void main() {
 	uint prev=uint(v.power.w)-slot;
 	if(v.mode==9u || v.mode==10u) { update_world(i,slot); return; }
 	if(v.mode==8u) {
-		if(i<min(1024u,counts[33])) {
+		if(i<min(tiles_per_frame,counts[33])) {
 			uint src=previous_page(physical[pool_base()+i]);
-			physical[pool_base()+1024u+i]=src;
+			physical[pool_base()+tiles_per_frame+i]=src;
 			atomicAdd(counts[src==0u?41:40],1u);
 		}
 		return;
@@ -1060,7 +1076,7 @@ void main() {
 		ivec2 dims=imageSize(visibility);
 		if(i<uint(dims.x*dims.y)) {
 			vec4 g=imageLoad(visibility,ivec2(i%uint(dims.x),i/uint(dims.x)));
-			if(g.w>0.) for(bank=0u;bank<4u;bank++) {
+			if(g.w>0.) for(bank=0u;bank<8u;bank++) {
 				if(sun_id()==0u) break;
 				request_shadow(g.xyz);
 			}
@@ -1085,6 +1101,7 @@ void main() {
 		Material m=textured(mat[uint(s.p[0].w)],s,b);
 		n=mapped_normal(m,s,p,n);
 		vec3 radiance=direct_light(p,n,m,vec3(0));
+		radiance=shade_hit(uint(s.p[0].w),s,m,b,p,n,n,radiance,false);
 		if(v.frame>0u) {
 			vec3 bounce=vec3(0);
 			for(int j=0;j<8;j++) {
@@ -1220,6 +1237,7 @@ void main() {
 			vec3 hit_n=mapped_normal(hit_material,hit_surface,hit_p,normal_at(hit_surface,hit_p));
 			if(dot(hit_n,direction)>0.0) hit_n=-hit_n;
 			vec3 hit_light=direct_light(hit_p,hit_n,hit_material,-direction);
+			hit_light=shade_hit(mirror_instance,hit_surface,hit_material,coordinates(hit_surface,hit_p),hit_p,hit_n,-direction,hit_light,true);
 			spec=mix(hit_light,spec,0.06);
 		}
 		if((uint(v.light.w)&4u)!=0u) {

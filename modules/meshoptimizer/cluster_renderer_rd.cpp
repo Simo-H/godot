@@ -6,6 +6,8 @@
 #include "virtual_mesh_3d.h"
 
 void ClusterRendererRD::_bind_methods() {
+	ClassDB::bind_method(D_METHOD("set_ray_shader", "id", "body"), &ClusterRendererRD::set_ray_shader);
+	ClassDB::bind_method(D_METHOD("set_shadow_capacity", "pages"), &ClusterRendererRD::set_shadow_capacity);
 	ClassDB::bind_method(D_METHOD("set_ray_only", "id", "enabled"), &ClusterRendererRD::set_ray_only);
 	ClassDB::bind_method(D_METHOD("add_instances", "source", "transforms"), &ClusterRendererRD::add_instances);
 	ClassDB::bind_method(D_METHOD("set_graph_value", "id", "node", "value"), &ClusterRendererRD::set_graph_value);
@@ -212,6 +214,10 @@ void ClusterRendererRD::set_instance_transform(int p_id, Transform3D p_transform
 	for (int i = 0; i < 3; i++) {
 		m.axes[i] = F4(p_transform.basis.get_column(i), scale);
 	}
+	if (p_id >= starts.size() && bone_count[p_id]) {
+		int source = pages[clone_pages[p_id - starts.size()]].material;
+		m.axes[2].w = -float(bone_base[p_id] - bone_base[source]);
+	}
 	if (ray_only[p_id]) {
 		m.axes[1].w = -1;
 	}
@@ -252,7 +258,7 @@ void ClusterRendererRD::deform(int p_id, const PackedVector3Array &p_positions, 
 	}
 	rd->buffer_update(metadata, 0, table.size() * sizeof(Cluster), table.ptr());
 	uint32_t start = starts[p_id];
-	uint32_t count = (p_id + 1 < starts.size() ? starts[p_id + 1] : uint32_t(leaves.size())) - start;
+	uint32_t count = source_count(p_id);
 	rd->buffer_update(bind_rays.is_valid() ? bind_rays : triangles, start * sizeof(Triangle), count * sizeof(Triangle), leaves.ptr() + start);
 	Vector<F4> points;
 	points.resize(count * 3);
@@ -305,10 +311,33 @@ void ClusterRendererRD::set_map(int p_id, int p_channel, const Ref<Image> &p_ima
 	memcpy(pixels.ptrw() + map[0], image->get_data().ptr(), n * 4);
 }
 
+bool ClusterRendererRD::set_ray_shader(int p_id, const String &p_body) {
+	ERR_FAIL_INDEX_V(p_id, materials.size(), false);
+	if (!resources.is_empty() || p_body.length() > 16384) {
+		return false;
+	}
+	if (p_body.is_empty()) {
+		ray_shaders.erase(p_id);
+	} else {
+		ray_shaders.insert(p_id, p_body);
+	}
+	return true;
+}
+
+bool ClusterRendererRD::set_shadow_capacity(int p_pages) {
+	if (!resources.is_empty() || p_pages < 256 || p_pages > 8192 || (p_pages & (p_pages - 1))) {
+		return false;
+	}
+	shadow_capacity = p_pages;
+	return true;
+}
+
 void ClusterRendererRD::set_lights(const Array &p_lights) {
 	ERR_FAIL_COND(!ready || p_lights.size() > 32);
 	sun_index = 0;
 	int suns = 0;
+	memset(map_ids, 0, sizeof(map_ids));
+	lights.write[0].direction = F4{};
 	lights.write[0].position.w = p_lights.size();
 	for (int i = 0; i < p_lights.size(); i++) {
 		Dictionary d = p_lights[i];
@@ -318,8 +347,20 @@ void ClusterRendererRD::set_lights(const Array &p_lights) {
 		l.position = F4(d.get("position", Vector3()), float(d.get("range", 0.0)));
 		l.power = F4(Vector3(energy.r, energy.g, energy.b), int(d.get("type", 0)));
 		bool local = l.power.w != 1 && bool(d.get("virtual_shadow", false)) && l.position.w > 0;
-		if (suns < 4 && (local || (l.power.w == 1 && bool(d.get("virtual_shadow", true)) && !dir.is_zero_approx()))) {
-			sun_index |= uint32_t(i + 1) << (8 * suns++);
+		if (suns < 8 && (local || (l.power.w == 1 && bool(d.get("virtual_shadow", true)) && !dir.is_zero_approx()))) {
+			map_ids[suns] = i + 1;
+			if (suns < 4) {
+				sun_index |= uint32_t(i + 1) << (8 * suns);
+			} else {
+				F4 &ids = lights.write[0].direction;
+				switch (suns) {
+					case 4: ids.x = i + 1; break;
+					case 5: ids.y = i + 1; break;
+					case 6: ids.z = i + 1; break;
+					case 7: ids.w = i + 1; break;
+				}
+			}
+			suns++;
 		}
 		float extent = float(d.get("cos_angle", 0.5f));
 		if (l.power.w == 1) {
@@ -345,6 +386,16 @@ bool ClusterRendererRD::setup_pass(Pass &p_pass, const char *p_code, const Vecto
 		stage.shader_stage = p_fragment ? (i ? RD::SHADER_STAGE_FRAGMENT : RD::SHADER_STAGE_VERTEX) : RD::SHADER_STAGE_COMPUTE;
 		String error;
 		String code = String(ClusterShaders::common) + (i ? p_fragment : p_code);
+		if (&p_pass == &lighting) {
+			String snippets;
+			for (int id = 0; id < materials.size(); id++) {
+				if (ray_shaders.has(id)) {
+					snippets += "case " + itos(id) + "u: {\n" + ray_shaders[id] + "\n break; }\n";
+				}
+			}
+			code = code.replace("/*POOL_SIZE*/", itos(shadow_capacity) + "u");
+			code = code.replace("/*RAY_CASES*/", snippets);
+		}
 		stage.spirv = rd->shader_compile_spirv_from_source(stage.shader_stage, code, RD::SHADER_LANGUAGE_GLSL, &error);
 		ERR_FAIL_COND_V_MSG(stage.spirv.is_empty(), false, error);
 		stages.push_back(stage);
@@ -469,10 +520,10 @@ bool ClusterRendererRD::initialize(Vector2i p_resolution) {
 		if (animated) {
 			// Draw directly from the already posed BLAS triangle stream.
 			uint32_t source = page.material;
-			page.first = starts[source];
-			page.count = (source + 1 < starts.size() ? starts[source + 1] : uint32_t(leaves.size())) - page.first;
+			page.first = copy_first[i];
+			page.count = source_count(source);
 			page.left = 0;
-			page.right = clone_pages[i];
+			page.right = bone_count[starts.size() + i] ? UINT32_MAX : uint32_t(clone_pages[i]);
 		}
 		page.material = starts.size() + i;
 		page.source = capacity + refs.size() / 2;
@@ -482,6 +533,7 @@ bool ClusterRendererRD::initialize(Vector2i p_resolution) {
 		}
 		clones.push_back(page);
 	}
+	copy_bounds = clones;
 	if (!clones.is_empty()) {
 		rd->buffer_update(metadata, table.size() * sizeof(Cluster), clones.size() * sizeof(Cluster), clones.ptr());
 	}
@@ -507,7 +559,7 @@ bool ClusterRendererRD::initialize(Vector2i p_resolution) {
 		instance.id = starts[i];
 		instance.transform = transforms[i];
 		geom.vertex_offset = starts[i] * 3 * sizeof(F4);
-		geom.vertex_count = 3 * ((i + 1 < starts.size() ? starts[i + 1] : leaves.size()) - starts[i]);
+		geom.vertex_count = 3 * source_count(i);
 		AABB box;
 		for (uint32_t j = 0; j < geom.vertex_count; j++) {
 			const F4 &point = points[starts[i] * 3 + j];
@@ -523,7 +575,15 @@ bool ClusterRendererRD::initialize(Vector2i p_resolution) {
 		instances.push_back(instance);
 	}
 	for (int i = 0; i < clone_pages.size(); i++) {
-		auto instance = instances[table[clone_pages[i]].material];
+		int source = table[clone_pages[i]].material;
+		auto instance = instances[source];
+		if (bone_count[starts.size() + i]) {
+			instance.id = copy_first[i];
+			geom.vertex_offset = copy_first[i] * 3 * sizeof(F4);
+			geom.vertex_count = 3 * source_count(source);
+			instance.blas = keep(rd->blas_create(Span<RD::AccelerationStructureGeometry>(&geom, 1), RD::ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT));
+			ERR_FAIL_COND_V(instance.blas.is_null() || rd->blas_build(instance.blas) != OK, false);
+		}
 		instance.transform = transforms[starts.size() + i];
 		instances.push_back(instance);
 	}
@@ -573,8 +633,8 @@ bool ClusterRendererRD::initialize(Vector2i p_resolution) {
 	posed_bounds.resize(materials.size());
 	world_probes = keep(rd->storage_buffer_create(3 * 2048 * 7 * sizeof(F4)));
 	shadow_changes = keep(rd->storage_buffer_create(sizeof(shadow_updates)));
-	shadow_table = keep(rd->storage_buffer_create(2 * 262144 * 4));
-	shadow_pool = keep(rd->storage_buffer_create(2 * 1024 * 258 * 4));
+	shadow_table = keep(rd->storage_buffer_create(2 * 524288 * 4));
+	shadow_pool = keep(rd->storage_buffer_create(2 * shadow_capacity * 258 * 4));
 	probes = keep(rd->storage_buffer_create(((width + 7) / 8) * ((height + 7) / 8) * 48));
 	ready = framebuffer.is_valid() &&
 			setup_pass(temporal, ClusterShaders::temporal, { gbuffer, indirect, history_pos, history_light, raster_pages, commands, material_buffer, old_points, motion, aliases, triangles }) &&
@@ -810,7 +870,7 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 		compute(skin, pose, MAX(resident, pose.surfaces));
 		for (int i = 0; i < instances.size(); i++) {
 			if (bone_count[i]) {
-				args[47] += (i + 1 < starts.size() ? starts[i + 1] : uint32_t(leaves.size())) - starts[i];
+				args[47] += source_count(i < starts.size() ? i : int(table[clone_pages[i - starts.size()]].material));
 				ERR_FAIL_COND_V(rd->blas_build(instances[i].blas) != OK, RID());
 			}
 		}
@@ -861,8 +921,10 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 	if (view.sun) {
 		bool reuse = shadow_valid && previous_suns == view.sun && animated_copies <= 32;
 		previous_suns = view.sun;
-		for (int i = 0; i < 4; i++) {
-			uint32_t index = (view.sun >> (8 * i)) & 255;
+		reuse = reuse && memcmp(last_maps, map_ids, sizeof(map_ids)) == 0;
+		memcpy(last_maps, map_ids, sizeof(map_ids));
+		for (int i = 0; i < 8; i++) {
+			uint32_t index = map_ids[i];
 			if (!index) {
 				break;
 			}
@@ -883,9 +945,10 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 			if (!bone_count[source]) {
 				continue;
 			}
+			int actor = bone_count[i] ? i : source;
 			AABB box;
-			for (int j = 0; j < bone_count[source]; j++) {
-				const Bone &bone = bones[bone_base[source] + j];
+			for (int j = 0; j < bone_count[actor]; j++) {
+				const Bone &bone = bones[bone_base[actor] + j];
 				Transform3D pose;
 				for (int k = 0; k < 3; k++) {
 					const F4 &axis = bone.columns[k];
@@ -908,13 +971,13 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 		shadow_updates[0] = F4(shadow_eye, reuse ? float(dirty_count) : -1.0f);
 		rd->buffer_update(shadow_changes, 0, (1 + dirty_count) * sizeof(F4), shadow_updates);
 		shadow_eye = p_camera.origin;
-		rd->buffer_clear(shadow_table, (view.frame & 1) * 262144 * 4, 262144 * 4);
+		rd->buffer_clear(shadow_table, (view.frame & 1) * 524288 * 4, 524288 * 4);
 		view.mode = 5;
 		compute(lighting, view, width * height);
 		view.mode = 8;
-		compute(lighting, view, 1024);
+		compute(lighting, view, shadow_capacity);
 		view.mode = 6;
-		compute(lighting, view, 1024 * 256);
+		compute(lighting, view, shadow_capacity * 256);
 	}
 	shadow_valid = view.sun != 0;
 	dirty_count = 0;
@@ -968,11 +1031,14 @@ PackedInt32Array ClusterRendererRD::counters() {
 	PackedByteArray bytes = RD::get_singleton()->buffer_get_data(commands);
 	PackedInt32Array stats;
 	ERR_FAIL_COND_V(bytes.size() != 224, stats);
-	stats.resize(67);
+	stats.resize(70);
+	stats.write[67] = independent_count;
+	stats.write[68] = shadow_capacity;
+	stats.write[69] = ray_shaders.size();
 	memcpy(stats.ptrw() + 51, bytes.ptr() + 160, 64);
 	memcpy(stats.ptrw() + 41, bytes.ptr() + 128, 32);
 	stats.write[49] = clone_pages.size();
-	stats.write[50] = starts.size();
+	stats.write[50] = starts.size() + independent_count;
 	stats.write[36] = map_uploads[0];
 	stats.write[37] = map_uploads[1];
 	stats.write[38] = draws;
@@ -1284,21 +1350,22 @@ bool ClusterRendererRD::set_skin(int p_id, const PackedInt32Array &p_indices, co
 }
 
 bool ClusterRendererRD::set_pose(int p_id, const Array &p_pose) {
-	ERR_FAIL_INDEX_V(p_id, starts.size(), false);
+	ERR_FAIL_INDEX_V(p_id, materials.size(), false);
+	int source = p_id < starts.size() ? p_id : int(pages[clone_pages[p_id - starts.size()]].material);
 	if (!ready || !bone_count[p_id] || p_pose.size() != bone_count[p_id]) {
 		return false;
 	}
 	int start = bone_base[p_id];
-	Transform3D inv = original[p_id].affine_inverse();
+	Transform3D inv = original[source].affine_inverse();
 	for (int i = 0; i < p_pose.size(); i++) {
 		if (p_pose[i].get_type() != Variant::TRANSFORM3D || !Transform3D(p_pose[i]).is_finite()) {
 			return false;
 		}
 	}
 	float expansion = 0;
-	float radius = morph_radius.is_empty() ? 0.0f : morph_radius[p_id];
+	float radius = morph_radius.is_empty() ? 0.0f : morph_radius[source];
 	for (int i = 0; i < p_pose.size(); i++) {
-		Transform3D t = original[p_id] * Transform3D(p_pose[i]) * inv;
+		Transform3D t = original[source] * Transform3D(p_pose[i]) * inv;
 		Bone &bone = bones.write[start + i];
 		for (int j = 0; j < 3; j++) {
 			bone.columns[j] = F4(t.basis.get_column(j), 0);
@@ -1307,7 +1374,7 @@ bool ClusterRendererRD::set_pose(int p_id, const Array &p_pose) {
 		// Bound the displacement of the entire bind sphere for every bone.
 		// Normalized, non-negative blending stays inside this envelope.
 		for (const Cluster &p : pages) {
-			if (p.material == p_id && p.parent < 0) {
+			if (p.material == source && p.parent < 0) {
 				Vector3 center(p.sphere.x, p.sphere.y, p.sphere.z);
 				float stretch = 0;
 				for (int j = 0; j < 3; j++) {
@@ -1318,13 +1385,20 @@ bool ClusterRendererRD::set_pose(int p_id, const Array &p_pose) {
 			}
 		}
 	}
-	for (int i = 0; i < pages.size(); i++) {
-		if (pages[i].material == p_id) {
-			table.write[i].sphere.w = pages[i].sphere.w + expansion;
-		}
-	}
 	RD *rd = RD::get_singleton();
-	rd->buffer_update(metadata, 0, table.size() * sizeof(Cluster), table.ptr());
+	if (p_id >= starts.size()) {
+		int copy = p_id - starts.size();
+		Cluster &bounds = copy_bounds.write[copy];
+		bounds.sphere.w = pages[clone_pages[copy]].sphere.w + expansion;
+		rd->buffer_update(metadata, (table.size() + copy) * sizeof(Cluster), sizeof(Cluster), &bounds);
+	} else {
+		for (int i = 0; i < pages.size(); i++) {
+			if (pages[i].material == p_id) {
+				table.write[i].sphere.w = pages[i].sphere.w + expansion;
+			}
+		}
+		rd->buffer_update(metadata, 0, table.size() * sizeof(Cluster), table.ptr());
+	}
 	rd->buffer_update(palette, start * sizeof(Bone), p_pose.size() * sizeof(Bone), bones.ptr() + start);
 	return true;
 }
@@ -1688,29 +1762,67 @@ int ClusterRendererRD::add_instances(int p_source, const Array &p_transforms) {
 	if (root < 0 || (pages[root].left && !animated)) {
 		return -1;
 	}
-	uint32_t count = animated ? (p_source + 1 < starts.size() ? starts[p_source + 1] : uint32_t(leaves.size())) - starts[p_source] : pages[root].count;
+	uint32_t count = animated ? source_count(p_source) : pages[root].count;
 	if (extra_triangles + uint64_t(count) * p_transforms.size() > 2000000) {
 		return -1;
 	}
+	int unique = 0;
+	Vector<Transform3D> poses;
 	for (int i = 0; i < p_transforms.size(); i++) {
-		if (p_transforms[i].get_type() != Variant::TRANSFORM3D) {
+		Variant item = p_transforms[i];
+		if (item.get_type() == Variant::DICTIONARY) {
+			if (!animated) {
+				return -1;
+			}
+			item = Dictionary(item).get("transform", Variant());
+			unique++;
+		}
+		if (item.get_type() != Variant::TRANSFORM3D) {
 			return -1;
 		}
-		Transform3D t = p_transforms[i];
+		Transform3D t = item;
 		if (!t.is_finite() || Math::is_zero_approx(t.basis.determinant())) {
 			return -1;
 		}
+		poses.push_back(t);
+	}
+	if (unique && (leaves.size() + proxies.size() + uint64_t(unique) * count > 1000000 ||
+			bones.size() + uint64_t(unique) * bone_count[p_source] > 2000000)) {
+		return -1;
 	}
 	int first = materials.size();
 	MaterialData prototype = materials[p_source];
-	for (int i = 0; i < p_transforms.size(); i++) {
+	for (int i = 0; i < poses.size(); i++) {
+		int id = first + i;
+		bool independent = p_transforms[i].get_type() == Variant::DICTIONARY;
 		clone_pages.push_back(root);
 		materials.push_back(prototype);
 		ray_only.push_back(0);
 		transforms.push_back(Transform3D());
-		bone_count.push_back(0);
-		bone_base.push_back(0);
-		set_instance_transform(first + i, p_transforms[i]);
+		int length = independent ? bone_count[p_source] : 0;
+		bone_count.push_back(length);
+		bone_base.push_back(independent ? bones.size() : 0);
+		copy_first.push_back(independent ? uint32_t(leaves.size()) : starts[p_source]);
+		if (ray_shaders.has(p_source)) {
+			String body = ray_shaders[p_source];
+			ray_shaders.insert(id, body);
+		}
+		if (independent) {
+			for (int j = 0; j < length; j++) {
+				Bone bone = bones[bone_base[p_source] + j];
+				bones.push_back(bone);
+			}
+			for (uint32_t j = 0; j < count; j++) {
+				Triangle t = leaves[starts[p_source] + j];
+				for (F4 &point : t.position) {
+					point.w = id;
+				}
+				leaves.push_back(t);
+			}
+			pose_triangles += count;
+			independent_count++;
+		}
+		set_instance_transform(id, poses[i]);
 		extra_triangles += count;
 		animated_copies += animated ? 1 : 0;
 	}

@@ -12,9 +12,10 @@ try {
     }
     Invoke-ClusterCheck $runtime 'rt-test' 'RT PASS' @('--','--rt','--test')
     Invoke-ClusterCheck $editor 'rt-editor' 'RT PASS' @('--path','demo','--','--rt','--test')
-    foreach ($name in @('stream','scene','card','animation','rig','filter','graph','world','caster','mirror','crowd')) {
+    foreach ($name in @('stream','scene','card','animation','rig','filter','graph','world','caster','mirror','crowd','automatic')) {
         Invoke-ClusterCheck $editor "${name}_test" "$($name.ToUpperInvariant()) PASS" @('--path','demo',"res://${name}_test.tscn",'--','--test')
     }
+    Invoke-ClusterCheck $editor 'small_pool' 'WORLD PASS' @('--path','demo','res://world_test.tscn','--','--test','--small-pool')
     Invoke-ClusterCheck $editor 'scene_shared' 'SCENE PASS' @('--path','demo','res://scene_test.tscn','--','--test','--shared')
     Invoke-ClusterCheck $editor 'scene_fallback' 'SCENE PASS' @('--path','demo','res://scene_test.tscn','--','--test','--fallback')
     Invoke-ClusterCheck $editor 'streamed-ring' 'ANIMATION PASS' @('--path','demo','res://animation_test.tscn','--','--test','--streamed')

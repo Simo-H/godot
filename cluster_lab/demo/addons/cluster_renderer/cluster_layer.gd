@@ -2,16 +2,55 @@ extends Node3D
 ## Attach to a Node3D containing opaque MeshInstance3D children.
 ## Explicit targets may also be assigned from elsewhere in this viewport.
 @export var targets: Array[MeshInstance3D] = []
+## Discover meshes and lights at startup in this viewport. Exclude nodes with the cluster_exclude group.
+@export var automatic_scene := false
+@export var geometry_root: Node3D
+@export var static_bodies_only := false
+@export_enum("256:256","512:512","1024:1024","2048:2048","4096:4096","8192:8192") var shadow_pages := 4096
+var discovered_meshes := 0
+var discovered_lights := 0
 ## These stay visible in Forward+ and join the cluster ray scene.
 @export var ray_sources: Array[MeshInstance3D] = []
 ## Preserve original geometry in Godot's shadow pass while clustered.
 @export var share_shadows := false
 @export var batch_rigid_meshes := false
 @export var virtual_sun_shadows := false
-## Include point and spot lights from Extra Lights in the shared four-map pool.
+## Include point and spot lights from Extra Lights in the shared eight-map pool.
 @export var virtual_local_shadows := false
 var _ray_materials := {}
 var _pose_copies := {}
+var _independent := {}
+var _palettes := {}
+var _ray_shaders := {}
+
+## Trusted GLSL statements for reflection hits and surface radiance.
+func set_ray_shader(source: MeshInstance3D, surface: int, body: String) -> bool:
+	if _gpu or not source or not source.mesh or surface<0 or surface>=source.mesh.get_surface_count() or body.length()>16384:
+		return false
+	if not _ray_shaders.has(source):
+		_ray_shaders[source]={}
+	_ray_shaders[source][surface]=body
+	return true
+
+## Copies without an explicit palette follow the source until the first update.
+func set_independent_copies(source: MeshInstance3D, poses: Array[Transform3D]) -> bool:
+	if not set_pose_copies(source,poses):
+		return false
+	_independent[source]=[]
+	_palettes[source]={}
+	return true
+
+func set_copy_palette(source: MeshInstance3D, copy: int, matrices: Array[Transform3D]) -> bool:
+	if not _palettes.has(source) or copy<0 or copy>=_pose_copies[source].size() or matrices.is_empty():
+		return false
+	if source.skin and matrices.size()!=source.skin.get_bind_count():
+		return false
+	for matrix in matrices:
+		if not matrix.is_finite():
+			return false
+	_palettes[source][copy]=matrices.duplicate()
+	return true
+
 
 ## Register opaque materials for ray-only surfaces before deferred preparation.
 func set_ray_material(source: MeshInstance3D, surface: int, material: Material) -> bool:
@@ -31,6 +70,8 @@ func set_pose_copies(source: MeshInstance3D, poses: Array[Transform3D]) -> bool:
 	for pose in poses:
 		if not pose.is_finite() or is_zero_approx(pose.basis.determinant()):
 			return false
+	_independent.erase(source)
+	_palettes.erase(source)
 	_pose_copies[source]=poses.duplicate()
 	return true
 
@@ -181,10 +222,36 @@ func _prepare():
 	_gpu = ClassDB.instantiate("ClusterRendererRD")
 	var features := 7 | (8 if virtual_sun_shadows or virtual_local_shadows else 0) | (16 if adaptive_probes or world_radiance else 0) | (32 if world_radiance else 0)
 	_gpu.set_features(features)
+	if not _gpu.set_shadow_capacity(shadow_pages):
+		push_warning("Shadow capacity must be a power of two from 256 to 8192.")
+		return
 	_gpu.set_budget(raster_budget)
 	_gpu.set_out_of_core(out_of_core)
 	var candidates := targets.duplicate()
-	if candidates.is_empty():
+	if automatic_scene:
+		var scene := get_tree().current_scene
+		if not scene:
+			scene=get_parent()
+		var root: Node=geometry_root if geometry_root else scene
+		var descendants := root.find_children("*","MeshInstance3D",true,false)
+		if root is MeshInstance3D:
+			descendants.push_front(root)
+		for node in descendants:
+			if node.get_viewport()!=get_viewport() or node.is_in_group("cluster_exclude") or not node.is_visible_in_tree():
+				continue
+			if static_bodies_only and not node.get_parent() is StaticBody3D:
+				continue
+			if not candidates.has(node) and not ray_sources.has(node) and node.layers!=0 and node.cast_shadow!=GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY:
+				candidates.append(node)
+				discovered_meshes+=1
+		extra_lights=extra_lights.duplicate()
+		for light in scene.find_children("*","Light3D",true,false):
+			if extra_lights.size()>=32:
+				break
+			if light.get_viewport()==get_viewport() and not light.is_in_group("cluster_exclude") and light!=key_light and not extra_lights.has(light):
+				extra_lights.append(light)
+				discovered_lights+=1
+	elif candidates.is_empty():
 		for n in find_children("*","MeshInstance3D",true,false):
 			candidates.append(n)
 	for proxy in ray_sources:
@@ -310,6 +377,9 @@ func _prepare():
 					_graphs[id]=graphs[s]
 			if m and m.has_meta("cluster_graph") and not _gpu.set_graph(id,m.get_meta("cluster_graph")):
 				return
+			if _ray_shaders.has(node) and _ray_shaders[node].has(s):
+				if not _gpu.set_ray_shader(id,_ray_shaders[node][s]):
+					return
 			if proxy_only:
 				_gpu.set_ray_only(id,true)
 			ids.append(id)
@@ -336,9 +406,16 @@ func _prepare():
 			continue
 		var relative := []
 		for pose in _pose_copies[entry[0]]:
-			relative.append(pose*entry[1].affine_inverse())
+			var delta: Transform3D=pose*entry[1].affine_inverse()
+			if _independent.has(entry[0]):
+				relative.append({"transform":delta})
+			else:
+				relative.append(delta)
 		for id in entry[3]:
-			if _gpu.add_instances(id,relative)<0:
+			var first_id: int=_gpu.add_instances(id,relative)
+			if _independent.has(entry[0]):
+				_independent[entry[0]].append(first_id)
+			if first_id<0:
 				push_warning("Animated instance budget exceeded.")
 				return
 	for batch in batches.values():
@@ -453,6 +530,11 @@ func _process(_delta):
 				palette.append(Transform3D.IDENTITY)
 			for id in entry[3]:
 				animations.append([id,palette,weights])
+			if _independent.has(n):
+				for first_id in _independent[n]:
+					for copy in _pose_copies[n].size():
+						var custom: Array=_palettes[n].get(copy,palette)
+						animations.append([first_id+copy,custom if custom.size()==palette.size() else palette,PackedFloat32Array()])
 	var updates := []
 	for id in _graphs:
 		_graphs[id].poll(id,updates)

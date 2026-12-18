@@ -72,12 +72,22 @@ class ClusterRendererRD : public RefCounted {
 	void update_tiles();
 	Pass skin, temporal, composite;
 	Vector<int> clone_pages;
+	Vector<uint32_t> copy_first;
+	Vector<Cluster> copy_bounds;
+	uint32_t pose_triangles = 0, independent_count = 0;
+	uint32_t source_count(int p_id) const {
+		return (p_id + 1 < starts.size() ? starts[p_id + 1] : uint32_t(leaves.size()) - pose_triangles) - starts[p_id];
+	}
+	HashMap<int, String> ray_shaders;
+	uint32_t shadow_capacity = 4096;
+	uint32_t map_ids[8] = {};
+	uint32_t last_maps[8] = {};
 	Vector<uint8_t> ray_only, full_detail;
 	uint32_t extra_triangles = 0, sun_index = 0;
 	RID shadow_table, shadow_pool, probes, shadow_changes, world_probes;
 	Vector<AABB> caster_bounds;
-	Vector3 shadow_eye, shadow_direction[4];
-	F4 shadow_positions[4] = {};
+	Vector3 shadow_eye, shadow_direction[8];
+	F4 shadow_positions[8] = {};
 	uint32_t animated_copies = 0;
 	Vector<F4> posed_bounds;
 	uint32_t previous_suns = 0;
@@ -146,6 +156,8 @@ protected:
 	static void _bind_methods();
 
 public:
+	bool set_ray_shader(int p_id, const String &p_body);
+	bool set_shadow_capacity(int p_pages);
 	void set_ray_only(int p_id, bool p_enabled);
 	int add_instances(int p_source, const Array &p_transforms);
 	RID get_motion() const { return ready ? motion : RID(); }
