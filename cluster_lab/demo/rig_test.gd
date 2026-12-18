@@ -105,6 +105,10 @@ func _ready():
 		var visual := ShaderMaterial.new()
 		visual.shader=graph
 		puppet.material_override=visual
+		ok=ok and not layer.call("add_ray_segment",skeleton,"Unknown","Joint7",0.08)
+		ok=ok and layer.call("add_ray_segment",skeleton,"Joint0","Joint7",0.08)
+		ok=ok and layer.call("add_ray_segment",skeleton,"Joint7","",0.08)
+		layer.set("inspect_frame",true)
 
 func _process(_delta):
 	frame+=1
@@ -113,6 +117,15 @@ func _process(_delta):
 	var capture := get_viewport().get_texture().get_image()
 	var active: bool = layer.has_method("is_rendering") and layer.call("is_rendering")
 	ok=ok and active and puppet.layers==0 and morph.layers==0
+	if combined:
+		var sources: Array=layer.get("ray_sources")
+		var stats: PackedInt32Array=layer.get("last_stats")
+		var rise := 1.6 if frame==26 else 0.0
+		ok=ok and sources.size()==2 and stats.size()>=51 and stats[50]==4
+		if sources.size()==2:
+			ok=ok and sources[0].layers==0 and sources[1].layers==0
+			ok=ok and sources[0].global_position.is_equal_approx(skeleton.global_position+Vector3.UP*rise*0.5)
+			ok=ok and sources[1].global_position.is_equal_approx(skeleton.global_position+Vector3.UP*rise)
 	baseline=capture.get_pixel(40,40)
 	for x in [-1,1]:
 		var old := camera.unproject_position(Vector3(x,-0.8,0))

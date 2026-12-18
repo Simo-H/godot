@@ -441,6 +441,7 @@ layout(std430,binding=18) buffer ShadowPages { uint directory[]; };
 layout(std430,binding=19) buffer ShadowTiles { uint physical[]; };
 struct Probe { vec4 point; vec4 normal; vec4 radiance; };
 layout(std430,binding=20) buffer ProbeField { Probe field[]; };
+layout(std430,binding=21) readonly buffer ShadowChanges { vec4 changes[]; };
 Triangle surface_at(uint idx) {
 	if(idx<v.pool_size) return raster_tri[idx];
 	uvec2 ref=refs[idx-v.pool_size];
@@ -691,55 +692,100 @@ mat3 sun_axes() {
 uint shadow_level(vec3 p) {
 	return uint(clamp(floor(log2(max(1.,distance(p,v.eye.xyz)/4.))),0.,3.));
 }
-vec3 sun_point(vec3 p,float scale) {
-	mat3 inv=transpose(sun_axes());
-	return inv*p-vec3(floor((inv*v.eye.xyz).xy*scale)/scale,0);
+// Page-aligned origins keep the world lattice stable while the camera moves.
+vec3 grid_origin(vec3 eye,float scale) {
+	vec3 o=transpose(sun_axes())*eye;
+	return vec3(floor(o.xy*scale/16.),round(o.z/32.)*32.);
 }
+uint table_base() { return (v.frame&1u)*65536u; }
+uint pool_base() { return (v.frame&1u)*264192u; }
 uint page_of(ivec2 tex,uint level) { return level*16384u+uint(tex.y/16)*128u+uint(tex.x/16); }
 void request_shadow(vec3 p) {
 	uint level=shadow_level(p);
 	float scale=float(32u>>level);
-	ivec2 tex=ivec2(floor(sun_point(p,scale).xy*scale+1024.));
+	vec2 origin=grid_origin(v.eye.xyz,scale).xy;
+	ivec2 tex=ivec2(floor((transpose(sun_axes())*p).xy*scale-origin*16.+1024.));
 	if(any(lessThan(tex,ivec2(0))) || any(greaterThanEqual(tex,ivec2(2048)))) return;
 	uint key=page_of(tex,level);
-	if(atomicCompSwap(directory[key],0u,0xffffffffu)==0u) {
+	if(atomicCompSwap(directory[table_base()+key],0u,0xffffffffu)==0u) {
 		uint idx=atomicAdd(counts[33],1u);
 		if(idx<1024u) {
-			physical[idx]=key;
-			directory[key]=idx+1u;
+			physical[pool_base()+idx]=key;
+			atomicExchange(directory[table_base()+key],idx+1u);
 		}
 	}
+}
+uint previous_page(uint key) {
+	if(changes[0].w<0.) return 0u;
+	uint level=key/16384u;
+	float scale=float(32u>>level);
+	vec3 origin=grid_origin(v.eye.xyz,scale);
+	vec3 old=grid_origin(changes[0].xyz,scale);
+	if(old.z!=origin.z) return 0u;
+	vec2 page=vec2(key%128u,(key/128u)%128u)+origin.xy;
+	vec2 prior=page-old.xy;
+	if(any(lessThan(prior,vec2(0))) || any(greaterThanEqual(prior,vec2(128)))) return 0u;
+	uint slot=directory[65536u-table_base()+level*16384u+uint(prior.y)*128u+uint(prior.x)];
+	if(slot==0u || slot>1024u) return 0u;
+	vec2 center=(page-63.5)*16./scale;
+	for(int j=1;j<=int(changes[0].w);j++) {
+		vec2 caster=(transpose(sun_axes())*changes[j].xyz).xy;
+		if(all(lessThanEqual(abs(caster-center),vec2(changes[j].w+8./scale+0.001)))) return 0u;
+	}
+	return slot;
 }
 void fill_shadow(uint i) {
 	uint page=i/256u;
 	if(page>=min(1024u,counts[33])) return;
-	uint key=physical[page];
+	uint base=pool_base();
+	uint src=physical[base+1024u+page];
+	if(src!=0u) {
+		physical[base+2048u+i]=physical[264192u-base+2048u+(src-1u)*256u+i%256u];
+		return;
+	}
+	uint key=physical[base+page];
 	mat3 axes=sun_axes();
-	vec3 origin=transpose(axes)*v.eye.xyz;
 	float scale=float(32u>>(key/16384u));
-	vec2 xy=vec2(key%128u,(key/128u)%128u)*16.+vec2(i%16u,(i/16u)%16u)+0.5;
-	vec3 start=axes*vec3((xy-1024.+floor(origin.xy*scale))/scale,origin.z+256.);
+	vec3 origin=grid_origin(v.eye.xyz,scale);
+	vec2 xy=(vec2(key%128u,(key/128u)%128u)+origin.xy-64.)*16.+vec2(i%16u,(i/16u)%16u)+0.5;
+	vec3 start=axes*vec3(xy/scale,origin.z+256.);
 	float distance_to_hit;
 	int id=query_hit(start,-axes[2],512.,distance_to_hit);
-	physical[1024u+i]=floatBitsToUint(id<0?-1.e20:origin.z+256.-distance_to_hit);
+	physical[base+2048u+i]=floatBitsToUint(id<0?-1.e20:origin.z+256.-distance_to_hit);
 }
-bool shadowed(int light,vec3 p,vec3 n,vec3 d,float dist) {
+float shadowed(int light,vec3 p,vec3 n,vec3 d,float dist) {
 	if(v.sun!=0u && uint(light)==v.sun) {
 		uint level=shadow_level(p);
 		float scale=float(32u>>level);
-		vec3 s=sun_point(p,scale);
-		ivec2 tex=ivec2(floor(s.xy*scale+1024.));
-		if(all(greaterThanEqual(tex,ivec2(0))) && all(lessThan(tex,ivec2(2048))) && abs(dot(d,p-v.eye.xyz))<255.) {
-			uint slot=directory[page_of(tex,level)]-1u;
-			if(slot<1024u) {
+		vec3 origin=grid_origin(v.eye.xyz,scale);
+		vec3 s=transpose(sun_axes())*p;
+		vec2 pixel=s.xy*scale-origin.xy*16.+1024.;
+		if(all(greaterThanEqual(pixel,vec2(0))) && all(lessThan(pixel,vec2(2048))) && abs(s.z-origin.z)<255.) {
+			// Filter comparisons across virtual page boundaries, ignoring missing taps.
+			vec2 uv=pixel-0.5;
+			vec2 f=fract(uv);
+			float weight=0.,blocked=0.;
+			vec3 normal=transpose(sun_axes())*n;
+			for(int k=0;k<4;k++) {
+				ivec2 off=ivec2(k&1,k>>1);
+				ivec2 tex=ivec2(floor(uv))+off;
+				if(any(lessThan(tex,ivec2(0))) || any(greaterThanEqual(tex,ivec2(2048)))) continue;
+				uint slot=directory[table_base()+page_of(tex,level)]-1u;
+				if(slot>=1024u) continue;
+				vec2 w=mix(1.-f,f,vec2(off));
+				uint idx=pool_base()+2048u+slot*256u+uint(tex.y%16)*16u+uint(tex.x%16);
+				float z=s.z-dot(normal.xy,vec2(off)-f)/(scale*max(normal.z,0.1));
+				weight+=w.x*w.y;
+				if(uintBitsToFloat(physical[idx])>z+0.012) blocked+=w.x*w.y;
+			}
+			if(weight>0.) {
 				atomicAdd(counts[34],1u);
-				uint idx=1024u+slot*256u+uint(tex.y%16)*16u+uint(tex.x%16);
-				return uintBitsToFloat(physical[idx])>s.z+0.012+0.7/(scale*max(dot(n,d),0.1));
+				return blocked/weight;
 			}
 		}
 		atomicAdd(counts[35],1u);
 	}
-	return trace_ray(p+n*0.008,d,dist-0.005)>=0;
+	return trace_ray(p+n*0.008,d,dist-0.005)>=0?1.:0.;
 }
 vec3 direct_light(vec3 p,vec3 n,Material m,vec3 eye) {
 	vec3 base=m.color.rgb*(1.0-m.pbr.x);
@@ -761,7 +807,9 @@ vec3 direct_light(vec3 p,vec3 n,Material m,vec3 eye) {
 			att*=pow(max(0.0,1.0-q*q*q*q),2.0);
 		}
 		if(type==2) att*=smoothstep(l.direction.w,mix(l.direction.w,1.0,0.25),dot(-d,l.direction.xyz));
-		if(att==0.0 || shadowed(i,p,n,d,dist)) continue;
+		if(att==0.0) continue;
+		att*=1.-shadowed(i,p,n,d,dist);
+		if(att<=0.) continue;
 		vec3 brdf=base;
 		if(nv>0.001) {
 			vec3 h=normalize(d+eye);
@@ -790,6 +838,14 @@ void main() {
 	uint i=gl_GlobalInvocationID.x;
 	uint slot=(v.frame&1u)*uint(v.power.w);
 	uint prev=uint(v.power.w)-slot;
+	if(v.mode==8u) {
+		if(i<min(1024u,counts[33])) {
+			uint src=previous_page(physical[pool_base()+i]);
+			physical[pool_base()+1024u+i]=src;
+			atomicAdd(counts[src==0u?41:40],1u);
+		}
+		return;
+	}
 	if(v.mode==6u) { fill_shadow(i); return; }
 	if(v.mode==5u) {
 		ivec2 dims=imageSize(visibility);

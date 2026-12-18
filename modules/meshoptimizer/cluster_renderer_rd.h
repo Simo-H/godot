@@ -74,7 +74,12 @@ class ClusterRendererRD : public RefCounted {
 	Vector<int> clone_pages;
 	Vector<uint8_t> ray_only;
 	uint32_t extra_triangles = 0, sun_index = 0;
-	RID shadow_table, shadow_pool, probes;
+	RID shadow_table, shadow_pool, probes, shadow_changes;
+	Vector<AABB> caster_bounds;
+	Vector3 shadow_eye, shadow_direction;
+	bool shadow_valid = false;
+	F4 shadow_updates[65];
+	uint32_t dirty_count = 0;
 	RID motion, hdr, scene_fb, scene_color, scene_depth, scene_velocity;
 	uint32_t draws = 0, map_uploads[2] = {};
 	Vector<int> tile_channels;

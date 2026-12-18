@@ -62,6 +62,55 @@ var _bound := false
 var _images := {}
 var _graphs := {}
 var _last_poses: Array[Transform3D] = []
+var _segments := []
+
+## Register before deferred preparation. Radius is expressed in world units.
+## A blank end bone places a sphere at the start joint.
+func add_ray_segment(rig: Skeleton3D, start: StringName, end: StringName, radius: float, material: StandardMaterial3D = null) -> bool:
+	if _gpu or not is_inside_tree() or not is_instance_valid(rig) or not rig.is_inside_tree() or radius<=0.0 or not is_finite(radius):
+		return false
+	var a := rig.find_bone(start)
+	var b := a if end==&"" else rig.find_bone(end)
+	if a<0 or b<0:
+		return false
+	var capsule := CapsuleMesh.new()
+	capsule.radial_segments=8
+	capsule.rings=3
+	capsule.radius=radius
+	capsule.height=2.0*radius+_joint_position(rig,a).distance_to(_joint_position(rig,b))
+	capsule.material=material
+	var proxy := MeshInstance3D.new()
+	proxy.mesh=capsule
+	proxy.layers=0
+	proxy.cast_shadow=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	proxy.gi_mode=GeometryInstance3D.GI_MODE_DISABLED
+	proxy.top_level=true
+	add_child(proxy)
+	_segments.append([rig,a,b,proxy,capsule.height,radius])
+	ray_sources.append(proxy)
+	_update_segments()
+	return true
+
+func _joint_position(rig: Skeleton3D, index: int) -> Vector3:
+	return rig.global_transform*rig.get_bone_global_pose(index).origin
+
+func _update_segments() -> bool:
+	for segment in _segments:
+		if not is_instance_valid(segment[0]) or not is_instance_valid(segment[3]):
+			return false
+		var rig: Skeleton3D=segment[0]
+		var proxy: MeshInstance3D=segment[3]
+		if not rig.is_inside_tree() or maxi(segment[1],segment[2])>=rig.get_bone_count():
+			return false
+		var a := _joint_position(rig,segment[1])
+		var b := _joint_position(rig,segment[2])
+		var axis := b-a
+		var basis := Basis.IDENTITY
+		if axis.length_squared()>0.000001:
+			basis=Basis(Quaternion(Vector3.UP,axis.normalized()))
+		basis.y*=(axis.length()+2.0*float(segment[5]))/float(segment[4])
+		proxy.global_transform=Transform3D(basis,(a+b)*0.5)
+	return true
 
 const COMPOSE := """
 shader_type spatial;
@@ -324,6 +373,9 @@ func _process(_delta):
 	if not camera or camera.projection != Camera3D.PROJECTION_PERSPECTIVE:
 		_show_cluster(false)
 		return
+	if not _update_segments():
+		_show_cluster(false)
+		return
 	var poses: Array[Transform3D] = []
 	var animations := []
 	for entry in _instances:
@@ -331,7 +383,7 @@ func _process(_delta):
 			_show_cluster(false)
 			return
 		var n := entry[0] as MeshInstance3D
-		if not is_instance_valid(n) or not n.is_visible_in_tree() or is_zero_approx(n.global_basis.determinant()) or (camera.cull_mask & entry[2]) == 0:
+		if not is_instance_valid(n) or not n.is_visible_in_tree() or is_zero_approx(n.global_basis.determinant()) or ((camera.cull_mask & entry[2]) == 0 and not (entry[9] and entry[2]==0)):
 			_show_cluster(false)
 			return
 		poses.append(n.global_transform*entry[1].affine_inverse())

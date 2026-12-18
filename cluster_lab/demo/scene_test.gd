@@ -32,7 +32,7 @@ func _process(delta):
 		if shared:
 			var stats: PackedInt32Array=$Cluster.last_stats
 			hidden=$Cluster/Sphere.cast_shadow==GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY
-			passed=passed and $NormalBox.layers!=0 and stats.size()==51 and stats[50]==3 and stats[48]>0
+			passed=passed and $NormalBox.layers!=0 and stats.size()>=51 and stats[50]==3 and stats[48]>0
 		print("frame=",frame," native=",native," active=",active," center=",c)
 		if frame==12:
 			passed = passed and active and c.r>c.b
