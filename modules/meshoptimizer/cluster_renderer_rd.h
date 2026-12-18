@@ -1,0 +1,164 @@
+#pragma once
+
+#include "core/io/image.h"
+#include "core/io/file_access.h"
+#include "scene/resources/mesh.h"
+#include "servers/rendering/rendering_device.h"
+
+// Scene preparation runs before initialize(). All RD calls run on the render thread.
+class ClusterRendererRD : public RefCounted {
+	GDCLASS(ClusterRendererRD, RefCounted);
+	struct F4 {
+		float x, y, z, w;
+		F4() = default;
+		F4(Vector3 v, float a) : x(v.x), y(v.y), z(v.z), w(a) {}
+	};
+	struct Triangle {
+		F4 position[3], normal[3], uv[2];
+	};
+	struct Cluster {
+		F4 sphere;
+		uint32_t first, count;
+		int parent;
+		float error;
+		uint32_t material, left, right, source;
+	};
+	struct MaterialData {
+		F4 color, emission, offset;
+		uint32_t atlas, w, h, reserved;
+		F4 axes[3], pbr;
+		uint32_t maps[2][4];
+	};
+	struct Push {
+		F4 eye, right, up, forward, light, tint;
+		uint32_t clusters, surfaces, frame, mode;
+	};
+	struct Pass {
+		RID shader, pipeline, bindings;
+	};
+	struct DiskPage {
+		uint64_t offset = 0;
+		uint32_t length = 0;
+		PackedByteArray raw;
+	};
+	struct ReadJob {
+		int page;
+		uint64_t offset;
+		uint32_t length, bytes;
+		PackedByteArray result;
+	};
+	struct Light {
+		F4 position, power, direction;
+	};
+	struct Influence {
+		uint32_t index[8];
+		float weight[8];
+	};
+	struct Bone { F4 columns[4]; };
+	struct Op { uint32_t code, a, b, c; F4 value; };
+	struct Tile { uint32_t slot, fallback; };
+	Vector<Influence> influences;
+	Vector<Bone> bones;
+	Vector<int> bone_base, bone_count;
+	Vector<Op> program;
+	Vector<Tile> tiles;
+	Vector<int> owners;
+	Vector<uint32_t> age;
+	Ref<FileAccess> tile_file;
+	uint32_t tile_uploads = 0, tile_evictions = 0, tick = 0, pool = 0;
+	RID tile_table, tile_requests, code_buffer;
+	void texture_feedback(PackedByteArray p_bytes, int64_t p_generation);
+	void update_tiles();
+	Pass skin, temporal, composite;
+	RID motion, hdr, scene_fb, scene_color, scene_depth, scene_velocity;
+	uint32_t draws = 0, map_uploads[2] = {};
+	Vector<int> tile_channels;
+	bool add_virtual(int p_id, int p_channel, const Ref<Image> &p_image, int p_slots, F4 *r_descriptor = nullptr);
+	Push previous = {};
+	bool history_valid = false;
+	Vector<F4> morphs;
+	Vector<float> morph_radius;
+	RID morph_buffer;
+	Vector<int> mip_levels;
+	uint32_t mip_uploads = 0, highest_mip = 0;
+	RID bind_pages, bind_rays, palette;
+	bool loaded = false;
+	Vector<DiskPage> archive;
+	Vector<ReadJob> reads;
+	Ref<FileAccess> backing;
+	int64_t task = -1;
+	bool disk = false;
+	uint64_t archive_bytes = 0;
+	uint32_t disk_reads = 0, input_faces = 0;
+	static bool valid_triangle(const Triangle &p_triangle, uint32_t p_material, int p_vertices);
+	void read_batch();
+	void finish_reads();
+	bool store_page(const Triangle *p_source, uint32_t p_count, bool p_root);
+	Vector<Transform3D> transforms;
+	Vector<Vector<int>> remaps;
+	Vector<Transform3D> original;
+	Vector<int> vertex_counts;
+	RID light_buffer, rt_vertices;
+	Vector<Light> lights;
+	Vector<Triangle> leaves, proxies;
+	Vector<Cluster> pages;
+	Vector<MaterialData> materials;
+	Vector<uint32_t> starts;
+	Vector<RD::AccelerationStructureInstance> instances;
+	bool moved = false;
+	RID indirect;
+	Vector<RID> resources;
+	RID triangles, metadata, material_buffer, commands, visible, cache, world, gbuffer, framebuffer, output;
+	Pass select, raster, lighting, reduce, tiny;
+	RID raster_pages, requests, pyramid, micro_ids, winners, albedo, depth_out;
+	Vector<Cluster> table;
+	Vector<uint32_t> wanted;
+	Vector<uint32_t> pixels;
+	Vector<ObjectID> texture_ids;
+	Vector<Ref<Image>> images;
+	uint32_t budget = 100000, capacity = 0, generation = 0, feature_mask = 7;
+	uint32_t uploads = 0, evictions = 0, resident = 0;
+	void feedback(PackedByteArray p_bytes, int64_t p_generation);
+	void stream();
+	void draw(const Push &p_view, bool p_first);
+	uint32_t frame = 0, width = 0, height = 0, card_texels = 0;
+	bool ready = false;
+	RID keep(RID p_id);
+	bool setup_pass(Pass &p_pass, const char *p_code, const Vector<RID> &p_inputs, const char *p_fragment = nullptr);
+	void compute(const Pass &p_pass, const Push &p_push, uint32_t p_count);
+
+protected:
+	static void _bind_methods();
+
+public:
+	RID get_motion() const { return ready ? motion : RID(); }
+	bool composite_scene(RID p_color, RID p_depth, RID p_velocity, Vector2i p_size, float p_near, float p_far);
+	bool set_virtual_map(int p_id, int p_channel, const Ref<Image> &p_image, int p_slots);
+	bool set_morph_weights(int p_id, const PackedFloat32Array &p_weights);
+	bool set_morphs(int p_id, const Array &p_positions, const Array &p_normals);
+	bool set_graph_value(int p_id, int p_node, Color p_value);
+	bool set_graph(int p_id, const Array &p_nodes);
+	bool set_virtual_texture(int p_id, const Ref<Image> &p_image, int p_slots);
+	bool set_pose(int p_id, const Array &p_pose);
+	bool set_skin(int p_id, const PackedInt32Array &p_indices, const PackedFloat32Array &p_weights, int p_bones);
+	bool load_archive(const String &p_path);
+	bool save_archive(const String &p_path);
+	int add_mesh(const Ref<Mesh> &p_mesh, const Transform3D &p_transform, Color p_color, Color p_emission, float p_roughness);
+	bool initialize(Vector2i p_resolution);
+	~ClusterRendererRD() { finish_reads(); }
+	void set_out_of_core(bool p_enabled);
+	void set_instance_transform(int p_id, Transform3D p_transform);
+	void deform(int p_id, const PackedVector3Array &p_positions, const PackedVector3Array &p_normals);
+	void set_lights(const Array &p_lights);
+	void set_surface(int p_id, float p_metallic, float p_specular, float p_clearcoat, float p_normal_scale);
+	void set_map(int p_id, int p_channel, const Ref<Image> &p_image);
+	void set_texture(int p_id, const Ref<Image> &p_image);
+	void set_budget(int p_triangles);
+	void set_features(int p_mask) { feature_mask = p_mask & 7; }
+	RID get_depth() const { return ready ? depth_out : RID(); }
+	void set_material(int p_id, Color p_color, Color p_emission, float p_roughness);
+	void set_offset(int p_id, Vector3 p_offset);
+	RID render(Transform3D p_camera, float p_fov, float p_error, Vector3 p_light, Color p_power, int p_mode);
+	PackedInt32Array counters();
+	void release();
+};

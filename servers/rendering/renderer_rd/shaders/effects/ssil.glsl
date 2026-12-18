@@ -106,7 +106,7 @@ layout(push_constant, std430) uniform Params {
 	float radius;
 	float intensity;
 	int size_multiplier;
-	int pad;
+	bool hybrid_tracing;
 
 	float fade_out_mul;
 	float fade_out_add;
@@ -255,6 +255,63 @@ void SSILTap(const int p_quality_level, inout vec3 r_color_sum, inout float r_ob
 	SSIL_tap_inner(p_quality_level, r_color_sum, r_obscurance_sum, r_weight_sum, sampling_mirrored_uv, mip_level, p_pix_center_pos, p_pixel_normal, p_fallof_sq, p_weight_mod);
 }
 
+// Cosine-weighted diffuse rays. Alpha is the fraction of scene lighting
+// replaced by valid screen hits, matching Forward+'s premultiplied resolve.
+vec4 trace_diffuse(vec3 origin, vec3 n, vec2 pixel) {
+	if (origin.z >= params.z_far * 0.999 || origin.z <= 0.0) {
+		return vec4(0.0);
+	}
+	vec3 tangent = normalize(cross(abs(n.z) < 0.99 ? vec3(0, 0, 1) : vec3(1, 0, 0), n));
+	vec3 bitangent = cross(n, tangent);
+	float rotation = 6.2831853 * fract(52.982 * fract(dot(pixel, vec2(0.06711, 0.00584))));
+	int rays = 2 + 2 * params.quality;
+	vec4 sum = vec4(0.0);
+	float bias = max(0.01, abs(params.NDC_to_view_mul.x) * (params.is_orthogonal ? 1.0 : origin.z) / float(params.screen_size.x));
+	for (int i = 0; i < rays; i++) {
+		float u = (float(i) + 0.5) / float(rays);
+		float angle = rotation + float(i) * 2.399963;
+		vec3 dir = sqrt(u) * (cos(angle) * tangent + sin(angle) * bitangent) + sqrt(1.0 - u) * n;
+		for (int j = 1; j <= 10; j++) {
+			float t = float(j) * 0.1;
+			vec3 p = origin + bias * n + dir * params.radius * t * t;
+			if (p.z <= params.z_near) {
+				break;
+			}
+			vec2 uv = (p.xy / (params.is_orthogonal ? 1.0 : p.z) - params.NDC_to_view_add) / params.NDC_to_view_mul;
+			if (any(lessThan(uv, vec2(0))) || any(greaterThanEqual(uv, vec2(1)))) {
+				break;
+			}
+			float z = textureLod(source_depth_mipmaps, vec3(uv, params.pass), 0.0).x;
+			if (p.z < z) {
+				continue;
+			}
+			if (p.z - z > 2.0 * bias + params.radius * 0.2 * t) {
+				break;
+			}
+			vec3 hit_normal = load_normal(ivec2(uv * vec2(params.screen_size)));
+			float confidence = smoothstep(0.0, 0.25, -dot(dir, hit_normal));
+			// Reproject the actual hit using Vulkan reverse Z.
+			float depth = (params.z_far - z) / (params.z_far - params.z_near);
+			depth *= params.is_orthogonal ? 1.0 : params.z_near / max(z, params.z_near);
+			vec4 prev = projection_constants.reprojection * vec4(uv * 2.0 - 1.0, depth, 1.0);
+			if (prev.w <= 0.0 || prev.z < 0.0 || prev.z > prev.w) {
+				break;
+			}
+			vec2 history = prev.xy / prev.w * 0.5 + 0.5;
+			vec2 edge = min(history, 1.0 - history);
+			if (min(edge.x, edge.y) <= 0.0) {
+				break;
+			}
+			confidence *= smoothstep(0.0, 0.04, min(edge.x, edge.y));
+			vec3 radiance = textureLod(last_frame, history, 1.0 + 2.0 * t).rgb;
+			sum += confidence * vec4(clamp(radiance, vec3(0.0), vec3(16.0)), 1.0);
+			break;
+		}
+	}
+	float fade = clamp(origin.z * params.fade_out_mul + params.fade_out_add, 0.0, 1.0);
+	return sum * (fade * clamp(params.intensity / 3.14159265, 0.0, 1.0) / float(rays));
+}
+
 void generate_SSIL(out vec3 r_color, out vec4 r_edges, out float r_obscurance, out float r_weight, const vec2 p_pos, int p_quality_level, bool p_adaptive_base) {
 	vec2 pos_rounded = trunc(p_pos);
 	uvec2 upos = uvec2(pos_rounded);
@@ -280,6 +337,15 @@ void generate_SSIL(out vec3 r_color, out vec4 r_edges, out float r_obscurance, o
 	// Load this pixel's viewspace normal
 	uvec2 full_res_coord = upos * 2 * params.size_multiplier + params.pass_coord_offset.xy;
 	vec3 pixel_normal = load_normal(ivec2(full_res_coord));
+
+	if (params.hybrid_tracing) {
+		vec4 indirect = trace_diffuse(pix_center_pos, pixel_normal, pos_rounded);
+		r_color = indirect.rgb;
+		r_obscurance = indirect.a;
+		r_edges = calculate_edges(pix_z, pix_left_z, pix_right_z, pix_top_z, pix_bottom_z);
+		r_weight = 1.0;
+		return;
+	}
 
 	const vec2 pixel_size_at_center = NDC_to_view_space(normalized_screen_pos.xy + params.half_screen_pixel_size, pix_center_pos.z).xy - pix_center_pos.xy;
 

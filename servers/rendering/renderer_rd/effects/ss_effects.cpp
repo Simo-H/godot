@@ -814,6 +814,7 @@ void SSEffects::screen_space_indirect_lighting(Ref<RenderSceneBuffersRD> p_rende
 		ssil.gather_push_constant.z_far = p_projection.get_z_far();
 		ssil.gather_push_constant.is_orthogonal = p_projection.is_orthogonal();
 
+		ssil.gather_push_constant.hybrid_tracing = bool(GLOBAL_GET("rendering/environment/ssil/hybrid_tracing"));
 		ssil.gather_push_constant.radius = p_settings.radius;
 		float radius_near_limit = (p_settings.radius * 1.2f);
 		if (ssil_quality <= RSE::ENV_SSIL_QUALITY_LOW) {

@@ -1,0 +1,814 @@
+#pragma once
+
+namespace ClusterShaders {
+static const char *common = R"glsl(
+#version 460
+layout(push_constant, std430) uniform View {
+	vec4 eye;       // w = focal length in pixels
+	vec4 right;     // w = width
+	vec4 up;        // w = height
+	vec4 forward;   // w = allowed error in pixels
+	vec4 light;
+	vec4 power;
+	uint clusters, surfaces, frame, mode;
+} v;
+struct Triangle { vec4 p[3]; vec4 n[3]; vec4 uv[2]; };
+struct Material { vec4 color; vec4 emission; vec4 offset; uvec4 tex; vec4 axis[3]; vec4 pbr; uvec4 maps[2]; };
+mat3 basis_of(Material m) { return mat3(m.axis[0].xyz,m.axis[1].xyz,m.axis[2].xyz); }
+vec3 world_pos(Material m,vec3 p) { return basis_of(m)*p+m.offset.xyz; }
+Triangle transform_triangle(Material m,Triangle t) {
+	mat3 normal_matrix=transpose(inverse(basis_of(m)));
+	for(int j=0;j<3;j++) {
+		t.p[j].xyz=world_pos(m,t.p[j].xyz);
+		t.n[j].xyz=normal_matrix*t.n[j].xyz;
+	}
+	return t;
+}
+vec3 camera(vec3 world) {
+	vec3 d = world - v.eye.xyz;
+	return vec3(dot(v.right.xyz,d), -dot(v.up.xyz,d), dot(v.forward.xyz,d));
+}
+vec2 screen_size() { return vec2(v.right.w,v.up.w); }
+vec2 project_point(vec3 p) { return p.xy*v.eye.w/p.z+screen_size()*0.5; }
+uint tile_index(ivec2 xy,uint level) {
+	uint base=0;
+	ivec2 size=(ivec2(screen_size())+3)/4;
+	for(uint j=0u;j<level;j++) {
+		base+=uint(size.x*size.y);
+		size=(size+1)/2;
+	}
+	return base+uint(xy.x+xy.y*size.x);
+}
+)glsl";
+
+static const char *reduce = R"glsl(
+layout(local_size_x=64) in;
+layout(binding=0,rgba32f) uniform readonly image2D visibility;
+layout(std430,binding=1) buffer Hierarchy { float farthest[]; };
+void main() {
+	int side=4<<int(v.mode);
+	ivec2 size=imageSize(visibility);
+	ivec2 grid=(size+side-1)/side;
+	int i=int(gl_GlobalInvocationID.x);
+	if (i>=grid.x*grid.y) return;
+	ivec2 tile=ivec2(i%grid.x,i/grid.x);
+	float depth=0.0;
+	if(v.mode==0u) {
+		for(int y=0;y<4;y++) for(int x=0;x<4;x++) {
+			ivec2 p=tile*4+ivec2(x,y);
+			if(any(greaterThanEqual(p,size))) continue;
+			vec4 hit=imageLoad(visibility,p);
+			depth=max(depth,hit.w==0.0 ? 1e30 : camera(hit.xyz).z);
+		}
+	} else {
+		for(int y=0;y<2;y++) for(int x=0;x<2;x++) {
+			ivec2 p=tile*2+ivec2(x,y);
+			if(any(greaterThanEqual(p*(side/2),size))) continue;
+			depth=max(depth,farthest[tile_index(p,v.mode-1u)]);
+		}
+	}
+	farthest[tile_index(tile,v.mode)]=depth;
+}
+)glsl";
+
+static const char *cull = R"glsl(
+layout(local_size_x=64) in;
+struct Page { vec4 sphere; uint first, count; int parent; float error; uint material,left,right,source; };
+layout(std430,binding=0) readonly buffer Tree { Page pages[]; };
+layout(std430,binding=1) buffer Draw { uint args[]; };
+layout(std430,binding=2) writeonly buffer Visible { uint ids[]; };
+layout(std430,binding=3) readonly buffer Objects { Material obj[]; };
+layout(std430,binding=4) readonly buffer Geometry { Triangle tri[]; };
+layout(std430,binding=5) writeonly buffer Feedback { uint wants[]; };
+layout(std430,binding=6) readonly buffer Hierarchy { float farthest[]; };
+layout(std430,binding=7) writeonly buffer Micro { uint tiny[]; };
+bool refine(Page p) {
+	float scale=obj[p.material].axis[0].w;
+	float near_z=max(0.01,camera(world_pos(obj[p.material],p.sphere.xyz)).z-p.sphere.w*scale);
+	return p.left!=0u && p.error*scale*v.eye.w>near_z*v.forward.w;
+}
+bool available(Page p) {
+	return pages[p.left].first!=0xffffffffu && pages[p.right].first!=0xffffffffu;
+}
+bool hidden(vec3 center,float r) {
+	if ((uint(v.light.w)&1u)==0u || center.z-r<=0.05) return false;
+	vec2 pixel=project_point(center);
+	vec2 radius=(1.0+abs(center.xy)/center.z)*r*v.eye.w/(center.z-r)+1.0;
+	ivec2 a=ivec2(clamp(pixel-radius,vec2(0),screen_size()-1.0));
+	ivec2 b=ivec2(clamp(pixel+radius,vec2(0),screen_size()-1.0));
+	uint level=uint(clamp(floor(log2(max(radius.x,radius.y)/2.0)),0.0,4.0));
+	int side=4<<int(level);
+	for(int y=a.y/side;y<=b.y/side;y++) for(int x=a.x/side;x<=b.x/side;x++) {
+		if(farthest[tile_index(ivec2(x,y),level)]+0.002>=center.z-r) return false;
+	}
+	return true;
+}
+bool small(uint id,Material instance_data) {
+	vec2 lo=vec2(1e20),hi=-lo;
+	for(int j=0;j<3;j++) {
+		vec3 p=camera(world_pos(instance_data,tri[id].p[j].xyz));
+		if(p.z<=0.05) return false;
+		vec2 q=project_point(p);
+		lo=min(lo,q);
+		hi=max(hi,q);
+	}
+	return all(lessThanEqual(hi-lo,vec2(5.0)));
+}
+shared uint draw_page;
+void main() {
+	uint id=gl_WorkGroupID.x;
+	uint lane=gl_LocalInvocationID.x;
+	Page page=pages[id];
+	Material instance_data=obj[page.material];
+	if(lane==0u) {
+		draw_page=0u;
+		vec3 local=camera(world_pos(instance_data,page.sphere.xyz));
+		float r=page.sphere.w*instance_data.axis[0].w;
+		vec2 slope=screen_size()*(0.5/v.eye.w);
+		bool inside=local.z+r>=0.05 && all(lessThanEqual(abs(local.xy),local.z*slope+r*sqrt(1.0+slope*slope)));
+		bool big=r>0.36*local.z;
+		if(inside && ((v.mode==10u)==big)) {
+			bool needed=true;
+			for(int a=page.parent;a>=0;a=pages[a].parent) {
+				if(!refine(pages[a])) { needed=false; break; }
+			}
+			if(needed && !big && hidden(local,r)) {
+				atomicAdd(args[8],1u);
+				needed=false;
+			}
+			if(needed && refine(page)) {
+				wants[page.left]=1u;
+				wants[page.right]=1u;
+				if(!available(page)) atomicAdd(args[11],2u);
+				else needed=false;
+			}
+			if(needed && page.first!=0xffffffffu) {
+				atomicAdd(args[0],page.count*3u);
+				atomicAdd(args[4],1u);
+				draw_page=1u;
+			}
+		}
+	}
+	barrier();
+	if(draw_page==0u) return;
+	for(uint j=lane;j<page.count;j+=64u) {
+		uint t=page.first+j;
+		if((uint(v.light.w)&2u)!=0u && small(t,instance_data)) {
+			tiny[atomicAdd(args[9],1u)]=t;
+		} else {
+			ids[atomicAdd(args[v.mode==10u?12:16],3u)/3u]=t;
+		}
+	}
+}
+)glsl";
+
+static const char *micro = R"glsl(
+layout(local_size_x=64) in;
+layout(std430,binding=0) readonly buffer Geometry { Triangle tri[]; };
+layout(std430,binding=1) readonly buffer Objects { Material obj[]; };
+layout(std430,binding=2) readonly buffer Micro { uint tiny[]; };
+layout(std430,binding=3) buffer Draw { uint args[]; };
+layout(std430,binding=4) buffer Winners { uvec2 win[]; };
+layout(binding=5,rgba32f) uniform image2D visibility;
+layout(binding=6,r32f) uniform writeonly image2D linear_depth;
+float edge(vec2 a,vec2 b) { return a.x*b.y-a.y*b.x; }
+void main() {
+	uint i=gl_GlobalInvocationID.x;
+	ivec2 size=imageSize(visibility);
+	if(v.mode==2u) {
+		if(i>=uint(size.x*size.y)) return;
+		ivec2 px=ivec2(int(i)%size.x,int(i)/size.x);
+		vec4 old=imageLoad(visibility,px);
+		float z=old.w==0.0 ? 0.0 : camera(old.xyz).z;
+		if(win[i].y!=0u) {
+			float d=1.0/uintBitsToFloat(win[i].x);
+			if(z==0.0 || d<z) {
+				vec2 xy=(vec2(px)+0.5-screen_size()*0.5)*d/v.eye.w;
+				vec3 p=v.eye.xyz+v.forward.xyz*d+v.right.xyz*xy.x-v.up.xyz*xy.y;
+				imageStore(visibility,px,vec4(p,float(win[i].y)));
+				z=d;
+				atomicAdd(args[10],1u);
+			}
+		}
+		imageStore(linear_depth,px,vec4(z));
+		return;
+	}
+	if(i>=args[9]) return;
+	uint id=tiny[i];
+	Triangle t=tri[id];
+	Material m=obj[uint(t.p[0].w)];
+	vec3 a=camera(world_pos(m,t.p[0].xyz)), b=camera(world_pos(m,t.p[1].xyz)), c=camera(world_pos(m,t.p[2].xyz));
+	// Quantize to the Vulkan subpixel grid before testing triangle coverage.
+	vec2 A=round(project_point(a)*256.0)/256.0;
+	vec2 B=round(project_point(b)*256.0)/256.0;
+	vec2 C=round(project_point(c)*256.0)/256.0;
+	float area=edge(B-A,C-A);
+	if(area==0.0) return;
+	ivec2 lo=max(ivec2(ceil(min(A,min(B,C))-0.5)),ivec2(0));
+	ivec2 hi=min(ivec2(floor(max(A,max(B,C))-0.5)),size-1);
+	for(int y=lo.y;y<=hi.y;y++) for(int x=lo.x;x<=hi.x;x++) {
+		vec2 q=vec2(x,y)+0.5;
+		vec3 weights=vec3(edge(B-q,C-q),edge(C-q,A-q),edge(A-q,B-q))/area;
+		if(any(lessThan(weights,vec3(0)))) continue;
+		uint depth=floatBitsToUint(dot(weights,1.0/vec3(a.z,b.z,c.z)));
+		uint idx=uint(y*size.x+x);
+		if(v.mode==0u) atomicMax(win[idx].x,depth);
+		else if(win[idx].x==depth) atomicMax(win[idx].y,id+1u);
+	}
+}
+)glsl";
+
+static const char *vertex = R"glsl(
+layout(std430,binding=0) readonly buffer Geometry { Triangle tri[]; };
+layout(std430,binding=1) readonly buffer Visible { uint ids[]; };
+layout(std430,binding=2) readonly buffer Objects { Material obj[]; };
+layout(location=0) out vec3 position;
+layout(location=1) flat out uint triangle;
+void main() {
+	triangle = ids[gl_VertexIndex / 3];
+	position = world_pos(obj[uint(tri[triangle].p[0].w)],tri[triangle].p[gl_VertexIndex % 3].xyz);
+	vec3 p = camera(position);
+	gl_Position = vec4(2.0*v.eye.w*p.xy / vec2(v.right.w,v.up.w),0.05,p.z);
+}
+)glsl";
+
+static const char *fragment = R"glsl(
+layout(location=0) in vec3 position;
+layout(location=1) flat in uint triangle;
+layout(location=0) out vec4 surface;
+void main() { surface = vec4(position,float(triangle+1u)); }
+)glsl";
+
+static const char *skin = R"glsl(
+layout(local_size_x=64) in;
+layout(std430,binding=0) readonly buffer BindPages { Triangle page[]; };
+layout(std430,binding=1) readonly buffer BindRays { Triangle ray[]; };
+layout(std430,binding=2) writeonly buffer Pages { Triangle posed[]; };
+layout(std430,binding=3) writeonly buffer Rays { Triangle surfaces[]; };
+layout(std430,binding=4) writeonly buffer Vertices { vec4 points[]; };
+layout(std430,binding=5) readonly buffer Materials { Material mat[]; };
+struct Influence { uvec4 indices[2]; vec4 weights[2]; };
+layout(std430,binding=6) readonly buffer Weights { Influence influence[]; };
+layout(std430,binding=7) readonly buffer Palette { mat4 bone[]; };
+layout(std430,binding=8) readonly buffer Shapes { vec4 shapes[]; };
+Triangle deform(Triangle t) {
+	uint morph=uint(mat[uint(t.p[0].w)].offset.w);
+	uint base=mat[uint(t.p[0].w)].maps[1].w;
+	if(base!=0u) for(int j=0;j<3;j++) {
+		Influence inf=influence[base-1u+uint(t.n[j].w)];
+		mat4 blend=mat4(0);
+		if(morph!=0u) {
+			uvec2 desc=uvec2(shapes[morph-1u].xy);
+			for(uint h=0u;h<desc.y;h++) {
+				uint block=morph+h*(2u*desc.x+1u);
+				float w=shapes[block].x;
+				if(w!=0.) {
+					uint idx=block+1u+2u*uint(t.n[j].w);
+					t.p[j].xyz+=w*shapes[idx].xyz;
+					t.n[j].xyz+=w*shapes[idx+1u].xyz;
+				}
+			}
+		}
+		for(int l=0;l<2;l++) for(int k=0;k<4;k++) blend+=inf.weights[l][k]*bone[inf.indices[l][k]];
+		t.p[j].xyz=(blend*vec4(t.p[j].xyz,1)).xyz;
+		mat3 b=mat3(blend);
+		if(abs(determinant(b))>1e-8) t.n[j].xyz=normalize(transpose(inverse(b))*t.n[j].xyz);
+	}
+	return t;
+}
+void main() {
+	uint i=gl_GlobalInvocationID.x;
+	if(i<v.clusters) posed[i]=deform(page[i]);
+	if(i<v.surfaces) {
+		Triangle t=deform(ray[i]);
+		surfaces[i]=t;
+		for(uint j=0u;j<3u;j++) points[3u*i+j]=t.p[j];
+	}
+}
+)glsl";
+
+static const char *fullscreen = R"glsl(
+void main() {
+	vec2 corner=vec2((gl_VertexIndex<<1)&2,gl_VertexIndex&2);
+	gl_Position=vec4(corner*2.-1.,0.,1.);
+}
+)glsl";
+static const char *merge = R"glsl(
+layout(binding=0,rgba16f) uniform readonly image2D hdr;
+layout(binding=1,r32f) uniform readonly image2D linear_depth;
+layout(binding=2,rgba32f) uniform readonly image2D velocity;
+layout(location=0) out vec4 color;
+layout(location=1) out vec2 speed;
+void main() {
+	ivec2 p=ivec2(gl_FragCoord.xy*vec2(imageSize(hdr))/v.eye.xy);
+	float z=imageLoad(linear_depth,p).x;
+	if(z<v.eye.z || z>=v.eye.w) discard;
+	gl_FragDepth=v.eye.z*(v.eye.w-z)/(z*(v.eye.w-v.eye.z));
+	color=imageLoad(hdr,p);
+	speed=imageLoad(velocity,p).xy;
+}
+)glsl";
+
+// Reconstruct the previous pose at current barycentric coordinates.
+static const char *temporal = R"glsl(
+layout(local_size_x=64) in;
+layout(binding=0,rgba32f) uniform readonly image2D visibility;
+layout(binding=1,rgba16f) uniform image2D diffuse;
+layout(std430,binding=2) buffer Positions { vec4 position[]; };
+layout(std430,binding=3) buffer Samples { vec4 samples[]; };
+layout(std430,binding=4) readonly buffer Pages { Triangle pages[]; };
+layout(std430,binding=5) buffer Stats { uint counts[]; };
+layout(std430,binding=6) readonly buffer Objects { Material objects[]; };
+layout(std430,binding=7) buffer LastFrame { vec4 points[]; };
+layout(binding=8,rgba32f) uniform writeonly image2D velocity;
+void main() {
+	uint id=gl_GlobalInvocationID.x;
+	if(v.mode==3u) {
+		if(id>=v.clusters) return;
+		Triangle t=pages[id];
+		Material m=objects[uint(t.p[0].w)];
+		for(uint k=0u;k<3u;k++)
+			points[id*3u+k]=vec4(world_pos(m,t.p[k].xyz),uintBitsToFloat(uint(t.n[k].w)^(uint(t.p[0].w)*2654435761u)));
+		return;
+	}
+	ivec2 size=imageSize(visibility);
+	uint total=uint(size.x*size.y);
+	if(id>=total) return;
+	ivec2 p=ivec2(id%uint(size.x),id/uint(size.x));
+	uint dst=id+(v.frame&1u)*total;
+	if(v.mode==2u) {
+		imageStore(diffuse,p,samples[dst]);
+		return;
+	}
+	vec4 g=imageLoad(visibility,p);
+	imageStore(velocity,p,vec4(0));
+	if(v.mode==4u) return;
+	position[dst]=vec4(0);
+	samples[dst]=vec4(0);
+	if(g.w<0.5) return;
+	float key=pages[uint(g.w)-1u].p[0].w+1.;
+	position[dst]=vec4(g.xyz,key);
+	vec3 color=imageLoad(diffuse,p).rgb;
+	samples[dst]=vec4(color,1);
+	if(v.mode==0u) return;
+	uint index=uint(g.w)-1u;
+	Triangle t=pages[index];
+	Material m=objects[uint(key-1.)];
+	vec3 a=world_pos(m,t.p[0].xyz);
+	vec3 e=world_pos(m,t.p[1].xyz)-a, f=world_pos(m,t.p[2].xyz)-a;
+	vec3 normal=cross(e,f), rel=g.xyz-a;
+	vec2 b=vec2(dot(cross(rel,f),normal),dot(cross(e,rel),normal))/max(1e-24,dot(normal,normal));
+	vec3 weights=vec3(1.-b.x-b.y,b);
+	vec3 before=vec3(0);
+	if(index>=v.surfaces) return;
+	for(uint k=0u;k<3u;k++) {
+		vec4 prior=points[index*3u+k];
+		if(floatBitsToUint(prior.w)!=(uint(t.n[k].w)^(uint(key-1.)*2654435761u))) return;
+		before+=weights[k]*prior.xyz;
+	}
+	vec3 q=camera(before);
+	if(q.z<=0.05) return;
+	vec2 uv=project_point(q);
+	vec2 speed=(uv-vec2(p)-0.5)/vec2(size);
+	imageStore(velocity,p,vec4(speed,0,0));
+	if(any(lessThan(uv,vec2(0))) || any(greaterThanEqual(uv,vec2(size)))) return;
+	uint src=uint(uv.x)+uint(uv.y)*uint(size.x)+(1u-(v.frame&1u))*total;
+	vec4 old=position[src];
+	if(old.w!=key || distance(old.xyz,before)>max(0.001,1.8*q.z/v.eye.w)) {
+		atomicAdd(counts[29],1u);
+		return;
+	}
+	imageStore(velocity,p,vec4(speed,float(src+1u),1.));
+	vec3 lo=color,hi=color;
+	for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) {
+		ivec2 r=clamp(p+ivec2(x,y),ivec2(0),size-1);
+		vec4 neighbor=imageLoad(visibility,r);
+		if(neighbor.w<0.5 || distance(neighbor.xyz,g.xyz)>4.*q.z/v.eye.w) continue;
+		vec3 c=imageLoad(diffuse,r).rgb;
+		lo=min(c,lo);
+		hi=max(c,hi);
+	}
+	vec4 h=samples[src];
+	float n=min(12.,h.a+1.);
+	samples[dst]=vec4(mix(clamp(h.rgb,lo,hi),color,1./n),n);
+	atomicAdd(counts[28],1u);
+}
+)glsl";
+
+static const char *trace = R"glsl(
+#extension GL_EXT_ray_query : require
+layout(local_size_x=64) in;
+layout(std430,binding=0) readonly buffer Geometry { Triangle tri[]; };
+layout(std430,binding=1) readonly buffer Materials { Material mat[]; };
+layout(std430,binding=2) buffer Radiance { vec4 cache[]; };
+layout(binding=3) uniform accelerationStructureEXT scene;
+layout(binding=4,rgba32f) uniform readonly image2D visibility;
+layout(binding=5,rgba8) uniform writeonly image2D result;
+layout(std430,binding=6) buffer Stats { uint counts[]; };
+layout(binding=7,rgba16f) uniform image2D diffuse;
+layout(std430,binding=8) readonly buffer RasterPages { Triangle raster_tri[]; };
+layout(std430,binding=9) readonly buffer Atlas { uint pixels[]; };
+
+struct Light { vec4 position, power, direction; };
+layout(std430,binding=10) readonly buffer Lighting { Light lights[]; };
+layout(std430,binding=11) readonly buffer TileTable { uvec2 tile[]; };
+layout(std430,binding=12) buffer Feedback { uint demand[]; };
+struct Op { uvec4 id; vec4 value; };
+layout(std430,binding=13) readonly buffer Graph { Op ops[]; };
+layout(binding=14,rgba32f) uniform readonly image2D velocity;
+layout(std430,binding=15) buffer ReflectionHistory { vec4 reflected_light[]; };
+layout(binding=16,rgba16f) uniform writeonly image2D hdr;
+vec3 texel(Material m,ivec2 p) {
+	ivec2 size=ivec2(m.tex.yz);
+	p=(p+size)%size;
+	if(m.tex.w!=0u) {
+		uint id=m.tex.x+uint((p.y/64)*((size.x+63)/64)+p.x/64);
+		if(v.mode!=0u) atomicOr(demand[id],1u);
+		uvec2 entry=tile[id];
+		uint c=entry.y;
+		if(entry.x!=0u) c=pixels[entry.x+uint((p.y%64)*64+p.x%64)];
+		vec3 value=unpackUnorm4x8(c).rgb;
+		return m.tex.w>=256u ? value : pow(value,vec3(2.2));
+	}
+	return pow(unpackUnorm4x8(pixels[m.tex.x+uint(p.y*size.x+p.x)]).rgb,vec3(2.2));
+}
+vec3 bilinear(Material m,vec2 uv) {
+	vec2 at=fract(uv)*vec2(m.tex.yz)-0.5;
+	ivec2 p=ivec2(floor(at));
+	vec2 f=fract(at);
+	return mix(mix(texel(m,p),texel(m,p+ivec2(1,0)),f.x),mix(texel(m,p+ivec2(0,1)),texel(m,p+1),f.x),f.y);
+}
+void next_level(inout Material m) {
+	uvec2 tiles=(m.tex.yz+63u)/64u;
+	m.tex.x+=tiles.x*tiles.y;
+	m.tex.yz=max(m.tex.yz/2u,uvec2(1));
+}
+vec3 sample_base(Material m,Triangle t,vec2 uv,float bias) {
+	if(m.tex.y==0u) return vec3(1);
+	if((m.tex.w&255u)<2u) return bilinear(m,uv);
+	vec2 a=(t.uv[0].zw-t.uv[0].xy)*vec2(m.tex.yz);
+	vec2 b=(t.uv[1].xy-t.uv[0].xy)*vec2(m.tex.yz);
+	float area=abs(a.x*b.y-a.y*b.x);
+	vec3 n=cross(t.p[1].xyz-t.p[0].xyz,t.p[2].xyz-t.p[0].xyz);
+	vec3 d=(t.p[0].xyz+t.p[1].xyz+t.p[2].xyz)/3.-v.eye.xyz;
+	float z=max(0.01,dot(d,v.forward.xyz));
+	float screen=max(1e-8,abs(dot(n,d))*v.eye.w*v.eye.w/(z*z*z));
+	float lod=clamp(0.5*log2(max(1e-8,area/screen))+bias,0.,float((m.tex.w&255u)-1u));
+	for(int i=0;i<int(lod);i++) next_level(m);
+	vec3 color=bilinear(m,uv);
+	if(fract(lod)>0.001) {
+		next_level(m);
+		color=mix(color,bilinear(m,uv),fract(lod));
+	}
+	return color;
+}
+vec3 sample_map(Material m,Triangle t,uvec4 src,vec2 uv) {
+	if((src.x>>24u)!=0u) {
+		m.tex=uvec4(src.x&0xffffffu,src.yz,256u+(src.x>>24u));
+		return sample_base(m,t,uv,0.);
+	}
+	uvec2 xy=min(uvec2(fract(uv)*vec2(src.yz)),src.yz-1u);
+	return unpackUnorm4x8(pixels[src.x+xy.y*src.y+xy.x]).xyz;
+}
+vec2 coordinates(Triangle t, vec3 p) {
+	vec3 a=t.p[1].xyz-t.p[0].xyz, b=t.p[2].xyz-t.p[0].xyz, d=p-t.p[0].xyz;
+	vec3 n=cross(a,b);
+	return vec2(dot(cross(d,b),n),dot(cross(a,d),n))/max(dot(n,n),1e-24);
+}
+Material textured(Material m,Triangle t,vec2 bary) {
+	m.emission.w=1.0;
+	vec2 uv=t.uv[0].xy*(1.0-bary.x-bary.y)+t.uv[0].zw*bary.x+t.uv[1].xy*bary.y;
+	m.color.rgb*=sample_base(m,t,uv,0.0);
+	if(m.maps[0].y!=0u) {
+		uvec4 src=m.maps[0];
+		vec3 orm=sample_map(m,t,src,uv);
+		m.emission.w=orm.r;
+		m.color.a*=orm.g;
+		m.pbr.x*=orm.b;
+	}
+	uint graph=m.maps[0].w;
+	if(graph!=0u) {
+		vec4 reg[64];
+		vec3 point=t.p[0].xyz*(1.-bary.x-bary.y)+t.p[1].xyz*bary.x+t.p[2].xyz*bary.y;
+		reg[0]=m.color;
+		reg[1]=vec4(uv,0,1);
+		reg[2]=vec4(m.emission.w,m.color.a,m.pbr.x,1);
+		for(uint i=0u;i<(graph&255u);i++) {
+			Op op=ops[(graph>>8)+i];
+			vec4 a=reg[op.id.y], b=reg[op.id.z], result=a;
+			vec4 c=reg[op.id.w];
+			switch(op.id.x) {
+				case 10u: result=a-b; break;
+				case 11u: result=a/max(abs(b),vec4(1e-6))*sign(b); break;
+				case 12u: result=abs(a); break;
+				case 13u: result=min(a,b); break;
+				case 14u: result=max(a,b); break;
+				case 15u: result=pow(max(abs(a),vec4(1e-6)),clamp(b,vec4(-8),vec4(8))); break;
+				case 16u: result=cos(a); break;
+				case 17u: result=floor(a); break;
+				case 18u: result=clamp(a,min(b,c),max(b,c)); break;
+				case 19u: result=smoothstep(a,max(a+vec4(1e-5),b),c); break;
+				case 20u: result=vec4(dot(a.xyz,b.xyz)); break;
+				case 21u: result=vec4(cross(a.xyz,b.xyz),1); break;
+				case 22u: result=vec4(a.xyz/max(length(a.xyz),1e-6),1); break;
+				case 23u: result=vec4(length(a.xyz)); break;
+				case 24u: result=vec4(sample_base(m,t,a.xy,op.value.r),1); break;
+				case 25u: result=vec4(point,1); break;
+				case 26u: result=vec4(normalize(t.n[0].xyz*(1.-bary.x-bary.y)+t.n[1].xyz*bary.x+t.n[2].xyz*bary.y),1); break;
+				case 27u: result=vec4(normalize(v.eye.xyz-point),1); break;
+				case 28u: result=vec4(float(v.frame)); break;
+				case 29u: m.pbr.y=clamp(a.x,0.,1.); break;
+				case 30u: m.pbr.z=clamp(a.x,0.,1.); break;
+				case 31u: m.emission.w=clamp(a.x,0.,1.); break;
+				case 32u: m.pbr.w=clamp(a.x,-4.,4.); break;
+				case 33u: result=vec4(a.r); break;
+				case 34u: result=vec4(a.g); break;
+				case 35u: result=vec4(a.b); break;
+				case 36u: result=vec4(a.a); break;
+				case 37u: result=vec4(a.x,b.x,c.x,1); break;
+				case 38u: result=step(a,b); break;
+				case 39u: result=sqrt(max(vec4(0),a)); break;
+				case 40u: result=1.-a; break;
+				case 41u: result=vec4(reflect(a.xyz,b.xyz),1); break;
+				case 42u: result=vec4(uv*a.xy+b.xy,0,1); break;
+				case 43u: result=clamp(a,0.,1.); break;
+				case 44u: result=exp2(clamp(a,-32.,32.)); break;
+				case 45u: result=sign(a); break;
+				case 46u: result=ceil(a); break;
+				case 47u: result=vec4(distance(a.xyz,b.xyz)); break;
+				case 48u: result=atan(a,b); break;
+				case 49u: result=mod(a,max(abs(b),vec4(1e-6))); break;
+
+				case 50u: result=tan(a); break;
+				case 51u: result=asin(clamp(a,-1.,1.)); break;
+				case 52u: result=acos(clamp(a,-1.,1.)); break;
+				case 53u: result=atan(a); break;
+				case 54u: result=sinh(a); break;
+				case 55u: result=cosh(a); break;
+				case 56u: result=tanh(a); break;
+				case 57u: result=log(max(a,vec4(1e-8))); break;
+				case 58u: result=exp(clamp(a,-32.,32.)); break;
+				case 59u: result=round(a); break;
+				case 60u: result=-a; break;
+				case 61u: result=acosh(max(a,vec4(1))); break;
+				case 62u: result=asinh(a); break;
+				case 63u: result=atanh(clamp(a,-.99999,.99999)); break;
+				case 64u: result=degrees(a); break;
+				case 65u: result=inversesqrt(max(a,vec4(1e-8))); break;
+				case 66u: result=log2(max(a,vec4(1e-8))); break;
+				case 67u: result=radians(a); break;
+				case 68u: result=sign(a)/max(abs(a),vec4(1e-8)); break;
+				case 69u: result=roundEven(a); break;
+				case 70u: result=trunc(a); break;
+				case 71u: result=fma(a,b,c); break;
+				case 72u: result=mix(a,b,c); break;
+				case 73u: result=vec4(refract(a.xyz,b.xyz,c.x),1); break;
+				case 74u: result=vec4(lessThan(a,b)); break;
+				case 75u: result=mix(c,b,greaterThan(a,vec4(0))); break;
+				case 76u: {
+					Material src=m;
+					src.tex=uvec4(op.value);
+					result=vec4(sample_base(src,t,a.xy,0.),1);
+					break;
+				}
+				case 77u: m.maps[1].y=0xffffffffu; m.axis[1].w=a.x; m.axis[2].w=a.y; break;
+				case 0u: result=op.value; break;
+				case 1u: result=a+b; break;
+				case 2u: result=a*b; break;
+				case 3u: result=mix(a,b,reg[op.id.w].x); break;
+				case 4u: result=sin(a); break;
+				case 5u: result=fract(a); break;
+				case 6u: m.color.rgb=max(a.rgb,vec3(0)); break;
+				case 7u: m.emission.rgb=max(a.rgb,vec3(0)); break;
+				case 8u: m.color.a=clamp(a.x,0.,1.); break;
+				case 9u: m.pbr.x=clamp(a.x,0.,1.); break;
+			}
+			reg[3u+i]=result;
+		}
+	}
+	return m;
+}
+)glsl"
+R"glsl(
+// Equal-area square-to-triangle parameterization. The inverse selects a
+// chart texel directly from a Vulkan ray hit's barycentric coordinates.
+vec2 hit_bary=vec2(0.0);
+uint card_index(Triangle s,vec2 bary) {
+	uint side=uint(s.uv[1].w);
+	float sum=bary.x+bary.y;
+	vec2 uv=vec2(sum*sum,bary.y/max(sum,1e-8));
+	uvec2 xy=uvec2(clamp(uv*float(side),vec2(0),vec2(float(side-1u))));
+	return uint(s.uv[1].z)+xy.y*side+xy.x;
+}
+int query_hit(vec3 o, vec3 d, float tmax, out float distance_to_hit) {
+	rayQueryEXT q;
+	distance_to_hit=0.0;
+	rayQueryInitializeEXT(q, scene, gl_RayFlagsOpaqueEXT, 255, o, 0.002, d, tmax);
+	while(rayQueryProceedEXT(q)) {}
+	if(rayQueryGetIntersectionTypeEXT(q,true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+		distance_to_hit=rayQueryGetIntersectionTEXT(q,true);
+		hit_bary=rayQueryGetIntersectionBarycentricsEXT(q,true);
+		return rayQueryGetIntersectionPrimitiveIndexEXT(q,true)+rayQueryGetIntersectionInstanceCustomIndexEXT(q,true);
+	}
+	return -1;
+}
+int trace_ray(vec3 o, vec3 d, float tmax) {
+	float t;
+	return query_hit(o,d,tmax,t);
+}
+vec3 normal_at(Triangle t, vec3 p) {
+	vec3 a=t.p[1].xyz-t.p[0].xyz, b=t.p[2].xyz-t.p[0].xyz, d=p-t.p[0].xyz;
+	vec3 n=cross(a,b);
+	float inv=1.0/max(dot(n,n),1e-24);
+	vec2 w=vec2(dot(cross(d,b),n),dot(cross(a,d),n))*inv;
+	return normalize(t.n[0].xyz*(1.0-w.x-w.y)+t.n[1].xyz*w.x+t.n[2].xyz*w.y);
+}
+vec3 mapped_normal(Material m, Triangle t,vec3 p,vec3 n) {
+	uvec4 src=m.maps[1];
+	if(src.y==0u) return n;
+	vec2 b=coordinates(t,p);
+	vec2 du=t.uv[0].zw-t.uv[0].xy,dv=t.uv[1].xy-t.uv[0].xy;
+	float det=du.x*dv.y-du.y*dv.x;
+	if(abs(det)<1e-8) return n;
+	vec2 uv=t.uv[0].xy+b.x*du+b.y*dv;
+	vec2 bump=vec2(m.axis[1].w,m.axis[2].w);
+	if(src.y!=0xffffffffu) bump=sample_map(m,t,src,uv).xy;
+	bump=bump*2.0-1.0;
+	vec3 a=t.p[1].xyz-t.p[0].xyz,c=t.p[2].xyz-t.p[0].xyz;
+	vec3 tangent=(a*dv.y-c*du.y)/det;
+	tangent-=n*dot(n,tangent);
+	if(dot(tangent,tangent)<1e-10) return n;
+	tangent=normalize(tangent);
+	vec3 bitangent=cross(n,tangent)*sign(dot(cross(a,c),n)*det);
+	return normalize(n*sqrt(max(0.0001,1.0-dot(bump,bump)))+m.pbr.w*(tangent*bump.x+bitangent*bump.y));
+}
+float distribution(float nh,float rough) {
+	float a=max(0.035,rough*rough);
+	float denom=nh*nh*(a*a-1.0)+1.0;
+	return a*a/(3.141593*denom*denom);
+}
+vec3 direct_light(vec3 p,vec3 n,Material m,vec3 eye) {
+	vec3 base=m.color.rgb*(1.0-m.pbr.x);
+	vec3 sum=m.emission.rgb+base*0.026*m.emission.w;
+	float nv=clamp(dot(n,eye),0.0,1.0);
+	for(int i=0;i<=int(lights[0].position.w);i++) {
+		Light l=lights[i];
+		vec3 power=i==0?v.power.rgb:l.power.rgb;
+		if(max(power.x,max(power.y,power.z))<=0.0) continue;
+		int type=i==0?0:int(l.power.w);
+		vec3 delta=(i==0?v.light.xyz:l.position.xyz)-p;
+		float dist=type==1?1000.0:max(0.01,length(delta));
+		vec3 d=type==1?-l.direction.xyz:delta/dist;
+		float nl=clamp(dot(n,d),0.0,1.0);
+		if(nl<=0.0) continue;
+		float att=type==1?1.0:1.0/(1.0+dist*dist);
+		if(i!=0 && type!=1 && l.position.w>0.0) {
+			float q=dist/l.position.w;
+			att*=pow(max(0.0,1.0-q*q*q*q),2.0);
+		}
+		if(type==2) att*=smoothstep(l.direction.w,mix(l.direction.w,1.0,0.25),dot(-d,l.direction.xyz));
+		if(att==0.0 || trace_ray(p+n*0.008,d,dist-0.005)>=0) continue;
+		vec3 brdf=base;
+		if(nv>0.001) {
+			vec3 h=normalize(d+eye);
+			float nh=clamp(dot(n,h),0.0,1.0);
+			float vh=clamp(dot(eye,h),0.0,1.0);
+			float k=pow(m.color.a+1.0,2.0)*0.125;
+			float vis=0.25/(mix(nv,1.0,k)*mix(nl,1.0,k));
+			vec3 f0=mix(vec3(0.08*m.pbr.y),m.color.rgb,m.pbr.x);
+			vec3 F=mix(f0,vec3(1.0),pow(1.0-vh,5.0));
+			brdf=base*(1.0-F)+vis*(F*distribution(nh,m.color.a)+vec3(0.04*m.pbr.z*distribution(nh,0.18)));
+		}
+		sum+=power*nl*att*brdf;
+	}
+	return sum;
+}
+vec3 hemisphere(vec3 n,float seed) {
+	vec3 x=normalize(cross(n,abs(n.z)<0.95?vec3(0,0,1):vec3(0,1,0)));
+	float t=fract(seed*0.61803399)*6.283185;
+	float u=fract(seed*0.75487767);
+	return (x*cos(t)+cross(n,x)*sin(t))*sqrt(u)+n*sqrt(1.0-u);
+}
+vec3 lookup(int hit,uint slot) {
+	return hit<0 ? vec3(0.07,0.09,0.14) : cache[slot+card_index(tri[hit],hit_bary)].rgb;
+}
+void main() {
+	uint i=gl_GlobalInvocationID.x;
+	uint slot=(v.frame&1u)*uint(v.power.w);
+	uint prev=uint(v.power.w)-slot;
+	if (v.mode==0u) {
+		if (i>=v.surfaces) return;
+		Triangle s=tri[i];
+		uint start=uint(s.uv[1].z), side=uint(s.uv[1].w);
+		// Update one quarter of the world-space charts per frame.
+		if (v.frame>0u && (i&3u)!=(v.frame&3u)) {
+			for(uint j=0u;j<side*side;j++) cache[slot+start+j]=cache[prev+start+j];
+			return;
+		}
+		s=transform_triangle(mat[uint(s.p[0].w)],s);
+		for(uint cell=0u;cell<side*side;cell++) {
+		vec2 uv=(vec2(cell%side,cell/side)+0.5)/float(side);
+		vec2 b=sqrt(uv.x)*vec2(1.0-uv.y,uv.y);
+		vec3 p=s.p[0].xyz*(1.0-b.x-b.y)+s.p[1].xyz*b.x+s.p[2].xyz*b.y;
+		vec3 n=normal_at(s,p);
+		Material m=textured(mat[uint(s.p[0].w)],s,b);
+		n=mapped_normal(m,s,p,n);
+		vec3 radiance=direct_light(p,n,m,vec3(0));
+		if(v.frame>0u) {
+			vec3 bounce=vec3(0);
+			for(int j=0;j<8;j++) {
+				vec3 d=hemisphere(n,float(j)*1.37+float(i%4096u)+float(v.frame%1024u));
+				bounce+=lookup(trace_ray(p+n*0.008,d,1000.0),prev);
+			}
+			radiance+=0.38*m.emission.w*(1.0-m.pbr.x)*m.color.rgb*bounce/8.0;
+			radiance=mix(cache[prev+start+cell].rgb,radiance,0.65);
+		}
+		cache[slot+start+cell]=vec4(min(radiance,vec3(32.0)),1.0);
+		}
+		atomicAdd(counts[5],1u);
+		return;
+	}
+	ivec2 size=imageSize(visibility);
+	if(i>=uint(size.x*size.y)) return;
+	ivec2 pixel=ivec2(i%uint(size.x),i/uint(size.x));
+	vec4 g=imageLoad(visibility,pixel);
+	if(g.w<0.5) { imageStore(result,pixel,vec4(0.055,0.07,0.105,1)); return; }
+	Triangle s=raster_tri[uint(g.w)-1u];
+	Material m=mat[uint(s.p[0].w)];
+	s=transform_triangle(m,s);
+	vec3 p=g.xyz, view=normalize(v.eye.xyz-p);
+	m=textured(m,s,coordinates(s,p));
+	vec3 n=mapped_normal(m,s,p,normal_at(s,p));
+	if(dot(n,view)<0.0) n=-n;
+	vec3 o=p+n*0.012;
+	if(v.mode==4u) {
+		vec3 gi=vec3(0);
+		uint hsh=i*747796405u+2891336453u;
+		hsh=((hsh>>((hsh>>28u)+4u))^hsh)*277803737u;
+		float seed=float((hsh^(hsh>>22u))&65535u)/64.0;
+		for (int k=0;k<12;k++) {
+			vec3 d=hemisphere(n, float(k)*1.37+seed);
+			int h=trace_ray(o,d,1000.0);
+			if(h>=0) atomicAdd(counts[6],1u);
+			gi+=lookup(h,slot);
+		}
+		imageStore(diffuse,pixel,vec4(gi/12.0,1));
+		return;
+	}
+	vec3 color=direct_light(p,n,m,view);
+	if(v.mode!=2u) {
+		// Reject neighbors off the local plane to preserve silhouette edges.
+		vec3 gi=vec3(0);
+		float total=0;
+		float tolerance=max(0.002,length(v.eye.xyz-p)*0.6/v.eye.w);
+		for(int y=-3;y<=3;y++) for(int x=-3;x<=3;x++) {
+			ivec2 q=clamp(pixel+ivec2(x,y),ivec2(0),size-1);
+			vec4 other=imageLoad(visibility,q);
+			if(other.w<0.5) continue;
+			float dist=dot(other.xyz-p,n)/tolerance;
+			float weight=exp(-float(x*x+y*y)*0.08-dist*dist);
+			gi+=weight*imageLoad(diffuse,q).rgb;
+			total+=weight;
+		}
+		gi/=max(total,0.001);
+		float hit_t;
+		vec3 direction=reflect(-view,n);
+		int reflected=query_hit(o,direction,1000.0,hit_t);
+		if(reflected>=0) atomicAdd(counts[7],1u);
+		vec3 spec=lookup(reflected,slot);
+		if(reflected>=0) {
+			Triangle hit_surface=tri[reflected];
+			Material hit_material=mat[uint(hit_surface.p[0].w)];
+			vec3 hit_p=o+direction*hit_t;
+			hit_surface=transform_triangle(hit_material,hit_surface);
+			hit_material=textured(hit_material,hit_surface,coordinates(hit_surface,hit_p));
+			vec3 hit_n=mapped_normal(hit_material,hit_surface,hit_p,normal_at(hit_surface,hit_p));
+			if(dot(hit_n,direction)>0.0) hit_n=-hit_n;
+			vec3 hit_light=direct_light(hit_p,hit_n,hit_material,-direction);
+			spec=mix(hit_light,spec,0.06);
+		}
+		if((uint(v.light.w)&4u)!=0u) {
+			uint dst=i+(v.frame&1u)*uint(size.x*size.y);
+			uint link=uint(imageLoad(velocity,pixel).z);
+			float tag=reflected>=0 ? float(reflected+1) : 0.;
+			if(link!=0u && reflected>=0) {
+				vec4 old=reflected_light[link-1u];
+				if(old.w==tag) {
+					vec3 bound=0.06+0.35*spec;
+					spec=mix(spec,clamp(old.rgb,spec-bound,spec+bound),0.75);
+					atomicAdd(counts[30],1u);
+				} else atomicAdd(counts[31],1u);
+			}
+			reflected_light[dst]=vec4(spec,tag);
+		}
+		float fresnel=0.04+0.96*pow(1.0-clamp(dot(view,n),0.0,1.0),5.0);
+		color+=m.color.rgb*gi*0.68*m.emission.w*(1.0-m.pbr.x);
+		float reflection=pow(1.0-m.color.w,2.0)*mix(0.42+0.58*fresnel,1.0,m.pbr.x);
+		color=mix(color,spec*mix(vec3(1.0),m.color.rgb,m.pbr.x),clamp(reflection+m.pbr.z*fresnel,0.0,1.0));
+		if(v.mode==3u) color=gi;
+	}
+	imageStore(hdr,pixel,vec4(color,1));
+	imageStore(result,pixel,vec4(pow(color/(1.0+color),vec3(1.0/2.2)),1));
+}
+)glsl";
+}
