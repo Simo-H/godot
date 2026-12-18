@@ -2,6 +2,16 @@ extends Node3D
 ## Attach to a Node3D containing opaque MeshInstance3D children.
 ## Explicit targets may also be assigned from elsewhere in this viewport.
 @export var targets: Array[MeshInstance3D] = []
+## These stay visible in Forward+ and join the cluster ray scene.
+@export var ray_sources: Array[MeshInstance3D] = []
+## Preserve original geometry in Godot's shadow pass while clustered.
+@export var share_shadows := false
+@export var batch_rigid_meshes := false
+@export var virtual_sun_shadows := false
+@export var adaptive_probes := false
+## Synchronous diagnostics for tests. Leave off during gameplay.
+@export var inspect_frame := false
+var last_stats := PackedInt32Array()
 @export var key_light: OmniLight3D
 @export var extra_lights: Array[Light3D] = []
 ## Compressed disk pages and a coarse ray proxy. Skeletons and morphs can stream.
@@ -88,12 +98,17 @@ func _prepare():
 	if not is_inside_tree():
 		return
 	_gpu = ClassDB.instantiate("ClusterRendererRD")
+	_gpu.set_features(7 | (8 if virtual_sun_shadows else 0) | (16 if adaptive_probes else 0))
 	_gpu.set_budget(raster_budget)
 	_gpu.set_out_of_core(out_of_core)
 	var candidates := targets.duplicate()
 	if candidates.is_empty():
 		for n in find_children("*","MeshInstance3D",true,false):
 			candidates.append(n)
+	for proxy in ray_sources:
+		if not candidates.has(proxy):
+			candidates.append(proxy)
+	var batches := {}
 	for node in candidates:
 		if not is_instance_valid(node) or not node.is_visible_in_tree() or node.mesh == null:
 			continue
@@ -139,6 +154,21 @@ func _prepare():
 				supported = false
 		if not supported:
 			continue
+		var proxy_only := ray_sources.has(node)
+		var batch_key := []
+		var scale_basis := Transform3D.IDENTITY
+		if batch_rigid_meshes and not skinned and not morph and not proxy_only and mesh.get_surface_count()==1 and graphs.is_empty():
+			var material: Material = node.get_active_material(0)
+			if mesh is BoxMesh and mesh.subdivide_width==0 and mesh.subdivide_height==0 and mesh.subdivide_depth==0:
+				batch_key=["box",material]
+				scale_basis.basis=Basis.from_scale(mesh.size)
+			elif mesh.surface_get_arrays(0)[Mesh.ARRAY_VERTEX].size()<=384:
+				var elements = mesh.surface_get_arrays(0)[Mesh.ARRAY_INDEX]
+				if elements==null or elements.size()<=1152:
+					batch_key=[mesh,material]
+			if not batch_key.is_empty() and batches.has(batch_key):
+				batches[batch_key].copies.append([node,scale_basis])
+				continue
 		var ids := []
 		for s in mesh.get_surface_count():
 			var subset := ArrayMesh.new()
@@ -194,6 +224,8 @@ func _prepare():
 					_graphs[id]=graphs[s]
 			if m and m.has_meta("cluster_graph") and not _gpu.set_graph(id,m.get_meta("cluster_graph")):
 				return
+			if proxy_only:
+				_gpu.set_ray_only(id,true)
 			ids.append(id)
 			if m:
 				var orm := m is ORMMaterial3D and m.orm_texture != null
@@ -208,8 +240,25 @@ func _prepare():
 				if _images[m.albedo_texture]:
 					if virtual_texture_slots == 0 or not _gpu.set_virtual_texture(id,_images[m.albedo_texture],virtual_texture_slots):
 						_gpu.set_texture(id,_images[m.albedo_texture])
-		_instances.append([node,node.global_transform,node.layers,ids,morph,skinned,rig,skin,binds])
+		if not batch_key.is_empty():
+			batches[batch_key]={"id":ids[0],"copies":[],"basis":node.global_transform*scale_basis}
+		_instances.append([node,node.global_transform,node.layers,ids,morph,skinned,rig,skin,binds,proxy_only,node.cast_shadow])
 		_last_poses.append(Transform3D.IDENTITY)
+	for batch in batches.values():
+		if batch.copies.is_empty():
+			continue
+		var deltas := []
+		for item in batch.copies:
+			deltas.append(item[0].global_transform*item[1]*batch.basis.affine_inverse())
+		var first: int=_gpu.add_instances(batch.id,deltas)
+		if first<0:
+			push_warning("Instance batch exceeds renderer limits. Keeping Forward+ meshes.")
+			return
+		for k in batch.copies.size():
+			var item: Array=batch.copies[k]
+			var copy: MeshInstance3D=item[0]
+			_instances.append([copy,batch.basis*item[1].affine_inverse(),copy.layers,[first+k],false,false,null,null,null,false,copy.cast_shadow])
+			_last_poses.append(deltas[k])
 	_images.clear()
 	if _instances.is_empty():
 		return
@@ -256,8 +305,10 @@ func _show_cluster(value: bool):
 		return
 	_enabled = value
 	for entry in _instances:
-		if is_instance_valid(entry[0]):
-			entry[0].layers = 0 if value else entry[2]
+		if is_instance_valid(entry[0]) and not entry[9]:
+			var shadow_only := share_shadows and int(entry[10])!=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+			entry[0].cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY if value and shadow_only else entry[10]
+			entry[0].layers = 0 if value and not shadow_only else entry[2]
 	if is_instance_valid(_quad):
 		_quad.visible = value and not _effect
 	if _effect:
@@ -343,10 +394,15 @@ func _render(camera: Transform3D, fov: float, error: float, light: Vector3, powe
 		_gpu.set_graph_value(update[0],update[1],update[2])
 	_gpu.set_lights(lights)
 	var color_rid: RID = _gpu.render(camera,fov,error,light,power,1)
+	if inspect_frame:
+		_capture_stats.call_deferred(_gpu.counters())
 	if not _color.texture_rd_rid.is_valid():
 		_color.texture_rd_rid = color_rid
 		_depth.texture_rd_rid = _gpu.get_depth()
 		_bind.call_deferred()
+
+func _capture_stats(stats: PackedInt32Array):
+	last_stats=stats
 
 func _bind():
 	if not is_inside_tree():

@@ -32,6 +32,7 @@ class ClusterRendererRD : public RefCounted {
 	struct Push {
 		F4 eye, right, up, forward, light, tint;
 		uint32_t clusters, surfaces, frame, mode;
+		uint32_t pool_size, base_pages, sun, probe_width;
 	};
 	struct Pass {
 		RID shader, pipeline, bindings;
@@ -70,6 +71,10 @@ class ClusterRendererRD : public RefCounted {
 	void texture_feedback(PackedByteArray p_bytes, int64_t p_generation);
 	void update_tiles();
 	Pass skin, temporal, composite;
+	Vector<int> clone_pages;
+	Vector<uint8_t> ray_only;
+	uint32_t extra_triangles = 0, sun_index = 0;
+	RID shadow_table, shadow_pool, probes;
 	RID motion, hdr, scene_fb, scene_color, scene_depth, scene_velocity;
 	uint32_t draws = 0, map_uploads[2] = {};
 	Vector<int> tile_channels;
@@ -131,6 +136,8 @@ protected:
 	static void _bind_methods();
 
 public:
+	void set_ray_only(int p_id, bool p_enabled);
+	int add_instances(int p_source, const Array &p_transforms);
 	RID get_motion() const { return ready ? motion : RID(); }
 	bool composite_scene(RID p_color, RID p_depth, RID p_velocity, Vector2i p_size, float p_near, float p_far);
 	bool set_virtual_map(int p_id, int p_channel, const Ref<Image> &p_image, int p_slots);
@@ -154,7 +161,7 @@ public:
 	void set_map(int p_id, int p_channel, const Ref<Image> &p_image);
 	void set_texture(int p_id, const Ref<Image> &p_image);
 	void set_budget(int p_triangles);
-	void set_features(int p_mask) { feature_mask = p_mask & 7; }
+	void set_features(int p_mask) { feature_mask = p_mask & 31; }
 	RID get_depth() const { return ready ? depth_out : RID(); }
 	void set_material(int p_id, Color p_color, Color p_emission, float p_roughness);
 	void set_offset(int p_id, Vector3 p_offset);
