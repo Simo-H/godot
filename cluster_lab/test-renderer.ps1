@@ -1,0 +1,50 @@
+$ErrorActionPreference = 'Stop'
+Push-Location $PSScriptRoot
+try {
+    $editor = '..\bin\godot.windows.editor.x86_64.console.exe'
+    $runtime = '.\demo\lab.console.exe'
+    function Invoke-ClusterCheck([string]$Engine, [string]$Name, [string]$Expected, [string[]]$Arguments) {
+        $log = Join-Path $PSScriptRoot "$Name.log"
+        & $Engine --log-file $log --quit-after 330 --rendering-driver vulkan @Arguments
+        if ($LASTEXITCODE -ne 0 -or !(Select-String -Quiet -LiteralPath $log -Pattern "^$Expected$") -or (Select-String -Quiet -LiteralPath $log -Pattern '^(SCRIPT )?ERROR:')) {
+            throw "$Name failed. See $log"
+        }
+    }
+    Invoke-ClusterCheck $runtime 'rt-test' 'RT PASS' @('--','--rt','--test')
+    Invoke-ClusterCheck $editor 'rt-editor' 'RT PASS' @('--path','demo','--','--rt','--test')
+    foreach ($name in @('stream','scene','card','animation','rig','filter','graph')) {
+        Invoke-ClusterCheck $editor "${name}_test" "$($name.ToUpperInvariant()) PASS" @('--path','demo',"res://${name}_test.tscn",'--','--test')
+    }
+    Invoke-ClusterCheck $editor 'scene_fallback' 'SCENE PASS' @('--path','demo','res://scene_test.tscn','--','--test','--fallback')
+    Invoke-ClusterCheck $editor 'streamed-ring' 'ANIMATION PASS' @('--path','demo','res://animation_test.tscn','--','--test','--streamed')
+    Invoke-ClusterCheck $editor 'combined' 'RIG PASS' @('--path','demo','res://rig_test.tscn','--','--test','--combined')
+    Invoke-ClusterCheck $editor 'stream_test_extra' 'STREAM PASS' @('--path','demo','res://stream_test.tscn','--','--test','--disk')
+    $archive = Join-Path $PSScriptRoot ("regression-" + [guid]::NewGuid() + ".crg")
+    try {
+        Invoke-ClusterCheck $editor 'cook' 'COOK PASS' @('--path','demo','res://residency_test.tscn','--','--cook',$archive)
+        Invoke-ClusterCheck $editor 'residency' 'RESIDENCY PASS' @('--path','demo','res://residency_test.tscn','--','--test',$archive)
+    } finally {
+        if (Test-Path -LiteralPath $archive) { Remove-Item -LiteralPath $archive }
+    }
+    $originalDotnet = $env:DOTNET_ROOT
+    $originalPath = $env:PATH
+    try {
+        if (Test-Path .dotnet/dotnet.exe) {
+            $env:DOTNET_ROOT = Join-Path $PSScriptRoot '.dotnet'
+            $env:PATH = "$env:DOTNET_ROOT;$env:PATH"
+        }
+        Invoke-ClusterCheck '..\bin\godot.windows.editor.x86_64.mono.console.exe' 'csharp' 'CSHARP PASS' @('--path','managed-demo','--','--test')
+    } finally {
+        $env:DOTNET_ROOT = $originalDotnet
+        $env:PATH = $originalPath
+    }
+    if (Test-Path -LiteralPath '.\warehouse.glb') {
+        Invoke-ClusterCheck $editor 'rt-asset' 'ASSET PASS' @('--path','demo','res://asset_lab.tscn','--',(Join-Path $PSScriptRoot 'warehouse.glb'),'--test')
+        Invoke-ClusterCheck $editor 'asset_lab_extra' 'ASSET PASS' @('--path','demo','res://asset_lab.tscn','--',(Join-Path $PSScriptRoot 'warehouse.glb'),'--test','--disk','--cache')
+        Invoke-ClusterCheck $editor 'warehouse_reload' 'ASSET PASS' @('--path','demo','res://asset_lab.tscn','--',(Join-Path $PSScriptRoot 'warehouse.glb'),'--test','--disk','--cache','--require-cache')
+    }
+    Invoke-ClusterCheck $runtime 'demo' 'PASS' @('--','--test')
+    Invoke-ClusterCheck $runtime 'rt-benchmark' 'RT PASS' @('--','--rt','--benchmark')
+} finally {
+    Pop-Location
+}

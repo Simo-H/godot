@@ -1,0 +1,17 @@
+config_version=5
+[application]
+config/name="Cluster and GI Lab"
+run/main_scene="res://lab.tscn"
+[display]
+window/size/viewport_width=960
+window/size/viewport_height=540
+[rendering]
+renderer/rendering_method="forward_plus"
+environment/ssil/hybrid_tracing=true
+environment/ssil/quality=2
+environment/ssil/half_size=true
+
+
+[physics]
+2d/physics_engine="Dummy"
+3d/physics_engine="Dummy"

@@ -1,0 +1,378 @@
+extends Node3D
+## Attach to a Node3D containing opaque MeshInstance3D children.
+## Explicit targets may also be assigned from elsewhere in this viewport.
+@export var targets: Array[MeshInstance3D] = []
+@export var key_light: OmniLight3D
+@export var extra_lights: Array[Light3D] = []
+## Compressed disk pages and a coarse ray proxy. Skeletons and morphs can stream.
+@export var out_of_core := false
+## Write HDR color, reversed depth and motion during Forward+ composition.
+@export var native_composition := true
+## Shared 64x64 albedo, normal and ORM tile slots. Zero keeps resident textures.
+@export_range(0, 2048) var virtual_texture_slots := 0
+## GPU skeletons and morphs with acceleration structure rebuilds.
+@export var animate_vertices := false
+@export_range(0.01, 10.0) var pixel_error := 0.35
+@export_range(1024, 1000000) var raster_budget := 100000
+@export var resolution_scale := 1.0
+@export var light_multiplier := 3.0
+
+class ClusterEffect extends CompositorEffect:
+	var renderer: RefCounted
+	var active := false
+	var submitted := false
+	var failed := false
+	var clip := Vector2(0.05,4000)
+	func _init():
+		effect_callback_type=EFFECT_CALLBACK_TYPE_POST_SKY
+		needs_motion_vectors=true
+	func _render_callback(_type: int, data: RenderData):
+		if not active or not renderer:
+			return
+		var buffers := data.get_render_scene_buffers() as RenderSceneBuffersRD
+		if not buffers or buffers.get_view_count()!=1 or buffers.get_msaa_3d()!=0:
+			failed=true
+			return
+		submitted=renderer.composite_scene(buffers.get_color_layer(0),buffers.get_depth_layer(0),
+			buffers.get_velocity_layer(0),buffers.get_internal_size(),clip.x,clip.y)
+		failed=not submitted
+
+var _effect: ClusterEffect
+var _camera: Camera3D
+var _compositor: Compositor
+var _gpu: RefCounted
+var _color := Texture2DRD.new()
+var _depth := Texture2DRD.new()
+var _quad: MeshInstance3D
+var _instances := []
+var _resolution: Vector2i
+var _started := false
+var _enabled := false
+var _bound := false
+var _images := {}
+var _graphs := {}
+var _last_poses: Array[Transform3D] = []
+
+const COMPOSE := """
+shader_type spatial;
+render_mode unshaded, cull_disabled, depth_draw_always, shadows_disabled, fog_disabled;
+uniform sampler2D cluster_color : filter_nearest, repeat_disable;
+uniform sampler2D cluster_z : filter_nearest, repeat_disable;
+void vertex() {
+	POSITION = vec4(VERTEX.xy, 1.0, 1.0);
+}
+void fragment() {
+	float z = texture(cluster_z, SCREEN_UV).r;
+	if (z <= 0.0) discard;
+	vec4 clip = PROJECTION_MATRIX * vec4(0., 0., -z, 1.);
+	float depth = clip.z / clip.w;
+	if (depth <= 0.0 || depth > 1.0) discard;
+	DEPTH = depth;
+	vec3 mapped = pow(texture(cluster_color, SCREEN_UV).rgb, vec3(2.2));
+	ALBEDO = mapped / max(vec3(0.01), 1.0 - mapped);
+}
+"""
+
+func _ready():
+	set_process(false)
+	if not ClassDB.class_exists("ClusterRendererRD") or RenderingServer.get_rendering_device() == null:
+		return
+	_prepare.call_deferred()
+
+func _map(id: int, channel: int, texture: Texture2D):
+	var image := texture.get_image()
+	if image and (virtual_texture_slots==0 or not _gpu.set_virtual_map(id,channel,image,virtual_texture_slots)):
+		_gpu.set_map(id,channel,image)
+
+func _prepare():
+	if not is_inside_tree():
+		return
+	_gpu = ClassDB.instantiate("ClusterRendererRD")
+	_gpu.set_budget(raster_budget)
+	_gpu.set_out_of_core(out_of_core)
+	var candidates := targets.duplicate()
+	if candidates.is_empty():
+		for n in find_children("*","MeshInstance3D",true,false):
+			candidates.append(n)
+	for node in candidates:
+		if not is_instance_valid(node) or not node.is_visible_in_tree() or node.mesh == null:
+			continue
+		var mesh: Mesh = node.mesh
+		var morph: bool = node.get_blend_shape_count() > 0
+		var skinned: bool = node.skin != null or (mesh is ArrayMesh and mesh.get_surface_count()>0 and (mesh.surface_get_format(0)&Mesh.ARRAY_FORMAT_BONES)!=0)
+		if (morph or skinned) and (not animate_vertices or not mesh is ArrayMesh):
+			continue
+		var rig: Skeleton3D
+		var binds := PackedInt32Array()
+		var skin: Skin
+		if skinned:
+			rig = node.get_node_or_null(node.skeleton) as Skeleton3D
+			if not rig:
+				continue
+			skin = node.skin if node.skin else rig.create_skin_from_rest_transforms()
+			for j in skin.get_bind_count():
+				var name_key := skin.get_bind_name(j)
+				var index := rig.find_bone(name_key) if name_key != &"" else skin.get_bind_bone(j)
+				if index < 0 or index >= rig.get_bone_count():
+					binds.clear()
+					break
+				binds.append(index)
+			if binds.is_empty():
+				continue
+		var graphs := {}
+		var supported := mesh.get_surface_count()>0
+		for s in mesh.get_surface_count():
+			var m: Material = node.get_active_material(s)
+			var format := (mesh as ArrayMesh).surface_get_format(s) if mesh is ArrayMesh else 0
+			if (mesh is ArrayMesh and mesh.surface_get_primitive_type(s)!=Mesh.PRIMITIVE_TRIANGLES) or (format & (Mesh.ARRAY_FORMAT_CUSTOM0 | Mesh.ARRAY_FORMAT_CUSTOM1 | Mesh.ARRAY_FORMAT_CUSTOM2 | Mesh.ARRAY_FORMAT_CUSTOM3 | Mesh.ARRAY_FLAG_USE_2D_VERTICES)):
+				supported = false
+			if skinned and not (format & Mesh.ARRAY_FORMAT_BONES):
+				supported = false
+			if m is ShaderMaterial:
+				var graph := preload("res://addons/cluster_renderer/visual_graph.gd").new()
+				graph.slots=virtual_texture_slots if virtual_texture_slots>0 else 128
+				if graph.compile(m):
+					graphs[s]=graph
+				else:
+					supported=false
+			elif m and (not m is BaseMaterial3D or m.transparency != BaseMaterial3D.TRANSPARENCY_DISABLED):
+				supported = false
+		if not supported:
+			continue
+		var ids := []
+		for s in mesh.get_surface_count():
+			var subset := ArrayMesh.new()
+			var channels := mesh.surface_get_arrays(s)
+			var indices = channels[Mesh.ARRAY_BONES]
+			var weights = channels[Mesh.ARRAY_WEIGHTS]
+			channels[Mesh.ARRAY_BONES] = null
+			channels[Mesh.ARRAY_WEIGHTS] = null
+			subset.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,channels)
+			var m := node.get_active_material(s) as BaseMaterial3D
+			var glow := Color.BLACK
+			if m and m.emission_enabled:
+				glow = m.emission.srgb_to_linear()*m.emission_energy_multiplier
+			var id: int = _gpu.add_mesh(subset,node.global_transform,m.albedo_color.srgb_to_linear() if m else Color.WHITE,glow,m.roughness if m else 0.8)
+			if id < 0:
+				push_warning("Cluster setup failed. Retaining ordinary meshes.")
+				return
+			if skinned and not _gpu.set_skin(id,indices,weights,binds.size()):
+				return
+			if morph:
+				var base_pos: PackedVector3Array = channels[Mesh.ARRAY_VERTEX]
+				if channels[Mesh.ARRAY_NORMAL] == null:
+					return
+				var base_n: PackedVector3Array = channels[Mesh.ARRAY_NORMAL]
+				if not skinned:
+					var identity_ids := PackedInt32Array()
+					var identity_weights := PackedFloat32Array()
+					identity_ids.resize(4*base_pos.size())
+					identity_weights.resize(identity_ids.size())
+					for v in base_pos.size():
+						identity_weights[4*v]=1.0
+					if not _gpu.set_skin(id,identity_ids,identity_weights,1):
+						return
+				var positions := []
+				var normals := []
+				for shape in mesh.surface_get_blend_shape_arrays(s):
+					var dp: PackedVector3Array = shape[Mesh.ARRAY_VERTEX].duplicate()
+					var dn: PackedVector3Array = shape[Mesh.ARRAY_NORMAL].duplicate()
+					if mesh.blend_shape_mode == Mesh.BLEND_SHAPE_MODE_NORMALIZED:
+						for v in dp.size():
+							dp[v] -= base_pos[v]
+							dn[v] -= base_n[v]
+					positions.append(dp)
+					normals.append(dn)
+				if not _gpu.set_morphs(id,positions,normals):
+					return
+			if graphs.has(s):
+				if not _gpu.set_graph(id,graphs[s].nodes):
+					return
+				for op in graphs[s].nodes:
+					op.erase("image")
+				if not graphs[s].parameters.is_empty():
+					_graphs[id]=graphs[s]
+			if m and m.has_meta("cluster_graph") and not _gpu.set_graph(id,m.get_meta("cluster_graph")):
+				return
+			ids.append(id)
+			if m:
+				var orm := m is ORMMaterial3D and m.orm_texture != null
+				_gpu.set_surface(id,1.0 if orm else m.metallic,m.metallic_specular,m.clearcoat if m.clearcoat_enabled else 0.0,m.normal_scale)
+				if orm:
+					_map(id,0,m.orm_texture)
+				if m.normal_enabled and m.normal_texture:
+					_map(id,1,m.normal_texture)
+			if m and m.albedo_texture:
+				if not _images.has(m.albedo_texture):
+					_images[m.albedo_texture] = m.albedo_texture.get_image()
+				if _images[m.albedo_texture]:
+					if virtual_texture_slots == 0 or not _gpu.set_virtual_texture(id,_images[m.albedo_texture],virtual_texture_slots):
+						_gpu.set_texture(id,_images[m.albedo_texture])
+		_instances.append([node,node.global_transform,node.layers,ids,morph,skinned,rig,skin,binds])
+		_last_poses.append(Transform3D.IDENTITY)
+	_images.clear()
+	if _instances.is_empty():
+		return
+	var dims := get_viewport().get_visible_rect().size
+	_resolution = Vector2i((dims*clampf(resolution_scale,0.1,2047.0/maxf(dims.x,dims.y))).ceil())
+	_camera=get_viewport().get_camera_3d()
+	var has_world_effects := false
+	if native_composition:
+		for env in get_tree().root.find_children("*","WorldEnvironment",true,false):
+			if env.compositor and env.get_viewport()==get_viewport():
+				has_world_effects=true
+				break
+	if native_composition and not has_world_effects and _camera and not _camera.compositor and get_viewport().msaa_3d==0 and not get_viewport().use_xr and RenderingServer.get_current_rendering_method()=="forward_plus":
+		_effect=ClusterEffect.new()
+		_effect.renderer=_gpu
+		_compositor=Compositor.new()
+		_compositor.compositor_effects=[_effect]
+		_camera.compositor=_compositor
+	_quad = MeshInstance3D.new()
+	_quad.mesh = QuadMesh.new()
+	_quad.mesh.size = Vector2(2,2)
+	_quad.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_quad.gi_mode = GeometryInstance3D.GI_MODE_DISABLED
+	_quad.extra_cull_margin = 16384
+	_quad.visible = false
+	var shader := Shader.new()
+	shader.code = COMPOSE
+	var mat := ShaderMaterial.new()
+	mat.shader = shader
+	_quad.material_override = mat
+	add_child(_quad)
+	RenderingServer.call_on_render_thread(_start)
+	set_process(true)
+
+func _start():
+	var rd := RenderingServer.get_rendering_device()
+	if rd.has_feature(RenderingDevice.SUPPORTS_RAY_QUERY):
+		_started = _gpu.initialize(_resolution)
+	if not _started:
+		set_process.call_deferred(false)
+
+func _show_cluster(value: bool):
+	if _enabled == value:
+		return
+	_enabled = value
+	for entry in _instances:
+		if is_instance_valid(entry[0]):
+			entry[0].layers = 0 if value else entry[2]
+	if is_instance_valid(_quad):
+		_quad.visible = value and not _effect
+	if _effect:
+		_effect.active=value
+
+func _process(_delta):
+	var camera := get_viewport().get_camera_3d()
+	if _effect and (_effect.failed or camera!=_camera or not is_instance_valid(_camera) or _camera.compositor!=_compositor):
+		_detach()
+		_quad.visible=_enabled
+	if _effect:
+		_effect.clip=Vector2(camera.near,camera.far)
+	if not camera or camera.projection != Camera3D.PROJECTION_PERSPECTIVE:
+		_show_cluster(false)
+		return
+	var poses: Array[Transform3D] = []
+	var animations := []
+	for entry in _instances:
+		if not is_instance_valid(entry[0]):
+			_show_cluster(false)
+			return
+		var n := entry[0] as MeshInstance3D
+		if not is_instance_valid(n) or not n.is_visible_in_tree() or is_zero_approx(n.global_basis.determinant()) or (camera.cull_mask & entry[2]) == 0:
+			_show_cluster(false)
+			return
+		poses.append(n.global_transform*entry[1].affine_inverse())
+		if entry[4] or entry[5]:
+			var palette: Array[Transform3D] = []
+			var weights := PackedFloat32Array()
+			if entry[4]:
+				for j in n.get_blend_shape_count():
+					weights.append(n.get_blend_shape_value(j))
+			if entry[5]:
+				var rig := entry[6] as Skeleton3D
+				var skin := entry[7] as Skin
+				if not is_instance_valid(rig):
+					_show_cluster(false)
+					return
+				for j in entry[8].size():
+					palette.append(rig.get_bone_global_pose(entry[8][j])*skin.get_bind_pose(j))
+			else:
+				palette.append(Transform3D.IDENTITY)
+			for id in entry[3]:
+				animations.append([id,palette,weights])
+	var updates := []
+	for id in _graphs:
+		_graphs[id].poll(id,updates)
+	var lights := []
+	for l in extra_lights:
+		if not is_instance_valid(l) or not l.is_visible_in_tree() or l==key_light:
+			continue
+		var type := 1 if l is DirectionalLight3D else (2 if l is SpotLight3D else 0)
+		var extent: float = l.omni_range if type==0 else (l.spot_range if type==2 else 0.0)
+		lights.append({"position":l.global_position, "power":l.light_color.srgb_to_linear()*l.light_energy*light_multiplier,
+			"type":type,"direction":-l.global_basis.z,"range":extent,"cos_angle":cos(deg_to_rad(l.spot_angle)) if type==2 else 0.0})
+		if lights.size()==32:
+			break
+	var fov := rad_to_deg(2.0*atan(1.0/absf(camera.get_camera_projection().y.y)))
+	var power := Color.BLACK
+	var pos := Vector3.ZERO
+	if is_instance_valid(key_light) and key_light.is_visible_in_tree():
+		power = key_light.light_color.srgb_to_linear()*key_light.light_energy*light_multiplier
+		pos = key_light.global_position
+	_quad.layers = camera.cull_mask
+	_quad.global_position = camera.global_position
+	RenderingServer.call_on_render_thread(_render.bind(camera.get_camera_transform(),fov,pixel_error,pos,power,poses,animations,lights,updates))
+	if _bound:
+		_show_cluster(true)
+
+func _render(camera: Transform3D, fov: float, error: float, light: Vector3, power: Color, poses: Array[Transform3D], animations: Array, lights: Array, updates: Array):
+	if not _started:
+		return
+	for i in poses.size():
+		if not poses[i].is_equal_approx(_last_poses[i]):
+			for id in _instances[i][3]:
+				_gpu.set_instance_transform(id,poses[i])
+	_last_poses = poses
+	for shape in animations:
+		if not shape[2].is_empty():
+			_gpu.set_morph_weights(shape[0],shape[2])
+		_gpu.set_pose(shape[0],shape[1])
+	for update in updates:
+		_gpu.set_graph_value(update[0],update[1],update[2])
+	_gpu.set_lights(lights)
+	var color_rid: RID = _gpu.render(camera,fov,error,light,power,1)
+	if not _color.texture_rd_rid.is_valid():
+		_color.texture_rd_rid = color_rid
+		_depth.texture_rd_rid = _gpu.get_depth()
+		_bind.call_deferred()
+
+func _bind():
+	if not is_inside_tree():
+		return
+	_quad.material_override.set_shader_parameter("cluster_color",_color)
+	_quad.material_override.set_shader_parameter("cluster_z",_depth)
+	_bound = true
+
+func is_rendering() -> bool:
+	return _enabled
+
+func is_native() -> bool:
+	return _effect!=null and _effect.submitted and _enabled
+
+func _detach():
+	if _effect:
+		_effect.active=false
+		if is_instance_valid(_camera) and _camera.compositor==_compositor:
+			_camera.compositor=null
+		_effect=null
+		_compositor=null
+
+func _exit_tree():
+	_detach()
+	_show_cluster(false)
+	_color.texture_rd_rid = RID()
+	_depth.texture_rd_rid = RID()
+	if _gpu:
+		RenderingServer.call_on_render_thread(_gpu.release)
