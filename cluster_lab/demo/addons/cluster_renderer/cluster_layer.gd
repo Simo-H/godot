@@ -33,6 +33,8 @@ var _ray_materials := {}
 var _pose_copies := {}
 var _independent := {}
 var _palettes := {}
+var _tracks := {}
+var _clip_time := 0.0
 var _copy_weights := {}
 var _tracked := {}
 var _light_history := {}
@@ -56,6 +58,7 @@ func set_independent_copies(source: MeshInstance3D, poses: Array[Transform3D]) -
 		return false
 	_independent[source]=[]
 	_palettes[source]={}
+	_tracks[source]={}
 	_copy_weights[source]={}
 	return true
 
@@ -68,8 +71,25 @@ func set_copy_morph_weights(source: MeshInstance3D, copy: int, weights: PackedFl
 	_copy_weights[source][copy]=weights.duplicate()
 	return true
 
+## Register a looping palette clip, or a live GPU delay line with empty frames.
+func set_copy_track(source: MeshInstance3D, copy: int, frames: Array, rate: float, phase: float) -> bool:
+	if _gpu or not _tracks.has(source) or copy<0 or copy>=_pose_copies[source].size() or not is_finite(rate) or not is_finite(phase):
+		return false
+	if frames.is_empty() and (rate!=0.0 or phase<0 or phase>1024):
+		return false
+	if absf(rate)>1000 or absf(phase)>65536:
+		return false
+	for pose in frames:
+		if not pose is Array or pose.is_empty() or (source.skin and pose.size()!=source.skin.get_bind_count()):
+			return false
+		for matrix in pose:
+			if not matrix is Transform3D or not matrix.is_finite():
+				return false
+	_tracks[source][copy]=[frames.duplicate(true),rate,phase]
+	return true
+
 func set_copy_palette(source: MeshInstance3D, copy: int, matrices: Array[Transform3D]) -> bool:
-	if not _palettes.has(source) or copy<0 or copy>=_pose_copies[source].size() or matrices.is_empty():
+	if not _palettes.has(source) or _tracks[source].has(copy) or copy<0 or copy>=_pose_copies[source].size() or matrices.is_empty():
 		return false
 	if source.skin and matrices.size()!=source.skin.get_bind_count():
 		return false
@@ -100,6 +120,7 @@ func set_pose_copies(source: MeshInstance3D, poses: Array[Transform3D]) -> bool:
 			return false
 	_independent.erase(source)
 	_palettes.erase(source)
+	_tracks.erase(source)
 	_copy_weights.erase(source)
 	_pose_copies[source]=poses.duplicate()
 	return true
@@ -623,6 +644,9 @@ func _prepare():
 						return
 					if not _gpu.set_ray_geometry(id,alpha,m.albedo_color.a if transparent else 1.0,cutoff,height,m.get_meta("cluster_ray_scale",1.0)):
 						return
+					if m.has_meta("cluster_ray_ior") and not _gpu.set_ray_transmission(id,m.get_meta("cluster_ray_tint",Color.WHITE),m.get_meta("cluster_ray_ior"),m.get_meta("cluster_ray_thickness",0.01)):
+						push_warning("Invalid optical parameters for a ray surface.")
+						return
 			ids.append(id)
 			if m:
 				var orm := m is ORMMaterial3D and m.orm_texture != null
@@ -659,6 +683,11 @@ func _prepare():
 			if first_id<0:
 				push_warning("Animated instance budget exceeded.")
 				return
+			for copy in _tracks.get(entry[0],{}):
+				var track: Array=_tracks[entry[0]][copy]
+				if not _gpu.set_pose_track(first_id+copy,track[0],track[1],track[2]):
+					push_warning("Invalid animation clip or GPU sample budget exceeded.")
+					return
 	for key in batches:
 		var batch: Dictionary=batches[key]
 		var reserve := mini(clampi(spare_instances,0,64),256-_slot_ids.size()) if automatic_scene else 0
@@ -812,6 +841,10 @@ func _process(_delta):
 			if _independent.has(n):
 				for first_id in _independent[n]:
 					for copy in _pose_copies[n].size():
+						if _tracks[n].has(copy):
+							if not weights.is_empty():
+								animations.append([first_id+copy,[],_copy_weights[n].get(copy,weights)])
+							continue
 						var custom: Array=_palettes[n].get(copy,palette)
 						animations.append([first_id+copy,custom if custom.size()==palette.size() else palette,_copy_weights[n].get(copy,weights)])
 	var updates := []
@@ -843,14 +876,16 @@ func _process(_delta):
 		pos = key_light.global_position
 	_quad.layers = camera.cull_mask
 	_quad.global_position = camera.global_position
-	RenderingServer.call_on_render_thread(_render.bind(camera.get_camera_transform(),fov,pixel_error,pos,power,poses,animations,lights,updates,_slot_changes))
+	_clip_time+=_delta
+	RenderingServer.call_on_render_thread(_render.bind(camera.get_camera_transform(),fov,pixel_error,pos,power,poses,animations,lights,updates,_slot_changes,_clip_time))
 	_slot_changes={}
 	if _bound:
 		_show_cluster(true)
 
-func _render(camera: Transform3D, fov: float, error: float, light: Vector3, power: Color, poses: Array[Transform3D], animations: Array, lights: Array, updates: Array, changes: Dictionary):
+func _render(camera: Transform3D, fov: float, error: float, light: Vector3, power: Color, poses: Array[Transform3D], animations: Array, lights: Array, updates: Array, changes: Dictionary, clip_time: float):
 	if not _started:
 		return
+	_gpu.set_clip_time(clip_time)
 	for id in changes:
 		_gpu.set_instance_enabled(id,changes[id])
 	for i in poses.size():
@@ -861,7 +896,8 @@ func _render(camera: Transform3D, fov: float, error: float, light: Vector3, powe
 	for shape in animations:
 		if not shape[2].is_empty():
 			_gpu.set_morph_weights(shape[0],shape[2])
-		_gpu.set_pose(shape[0],shape[1])
+		if not shape[1].is_empty():
+			_gpu.set_pose(shape[0],shape[1])
 	for update in updates:
 		_gpu.set_graph_value(update[0],update[1],update[2])
 	_gpu.set_lights(lights)

@@ -60,6 +60,21 @@ class ClusterRendererRD : public RefCounted {
 	struct Tile { uint32_t slot, fallback; };
 	Vector<Influence> influences;
 	Vector<Bone> bones;
+	struct Track {
+		int source = 0;
+		bool live = false;
+		float expansion = 0, stretch = 1;
+	};
+	struct Channel {
+		uint32_t dst, src, first, count;
+		float rate, phase;
+	};
+	HashMap<int, Track> tracks;
+	Vector<Channel> channels;
+	Vector<Bone> samples;
+	Pass playback;
+	float clip_time = 0;
+	int glass_count = 0;
 	Vector<int> bone_base, bone_count;
 	Vector<Op> program;
 	Vector<Tile> tiles;
@@ -175,6 +190,9 @@ public:
 	bool set_graph_value(int p_id, int p_node, Color p_value);
 	bool set_graph(int p_id, const Array &p_nodes);
 	bool set_virtual_texture(int p_id, const Ref<Image> &p_image, int p_slots);
+	bool set_pose_track(int p_id, const Array &p_frames, float p_rate, float p_phase);
+	void set_clip_time(float p_seconds);
+	bool set_ray_transmission(int p_id, Color p_tint, float p_ior, float p_thickness);
 	bool set_pose(int p_id, const Array &p_pose);
 	bool set_skin(int p_id, const PackedInt32Array &p_indices, const PackedFloat32Array &p_weights, int p_bones);
 	bool load_archive(const String &p_path);

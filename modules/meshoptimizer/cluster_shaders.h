@@ -258,6 +258,32 @@ void main() { surface = vec4(position,float(triangle+1u)); }
 
 // Append only blocks containing changed actors. Keep indirect
 // arguments separate from the storage buffer read by the skin shader.
+static const char *playback = R"glsl(
+layout(local_size_x=64) in;
+struct Channel { uint dst, src, first, count; float rate, phase; };
+layout(std430,binding=0) buffer Palette { mat4 bone[]; };
+layout(std430,binding=1) buffer Samples { mat4 key[]; };
+layout(std430,binding=2) readonly buffer Channels { Channel channel[]; };
+void main() {
+	uint id=gl_GlobalInvocationID.x;
+	if(id>=v.base_pages) return;
+	Channel c=channel[id];
+	float cursor;
+	if(c.src!=0xffffffffu) {
+		uint head=v.frame%c.count;
+		key[c.first+head]=bone[c.src];
+		cursor=float(head)-min(float(v.frame),c.phase);
+	} else {
+		cursor=v.eye.w*c.rate+c.phase;
+	}
+	float pos=mod(cursor,float(c.count));
+	uint lo=uint(floor(pos))%c.count;
+	uint hi=(lo+1u)%c.count;
+	float blend=fract(pos);
+	bone[c.dst]=key[c.first+lo]*(1.-blend)+key[c.first+hi]*blend;
+}
+)glsl";
+
 static const char *schedule = R"glsl(
 layout(local_size_x=64) in;
 layout(std430,binding=0) readonly buffer Rays { Triangle ray[]; };
@@ -677,6 +703,7 @@ uint card_index(Triangle s,vec2 bary) {
 }
 layout(std430,binding=23) readonly buffer Coverage { float mask_data[]; };
 uint hit_instance=0u;
+bool glass_path=false;
 int query_hit(vec3 o, vec3 d, float tmax, out float distance_to_hit) {
 	rayQueryEXT q;
 	distance_to_hit=0.0;
@@ -686,6 +713,10 @@ int query_hit(vec3 o, vec3 d, float tmax, out float distance_to_hit) {
 		uint actor=rayQueryGetIntersectionInstanceIdEXT(q,false);
 		uint index=rayQueryGetIntersectionPrimitiveIndexEXT(q,false)+rayQueryGetIntersectionInstanceCustomIndexEXT(q,false);
 		uint addr=uint(mask_data[actor]);
+		if(/*GLASS*/ && glass_path && mask_data[addr+4u]>0.) {
+			rayQueryConfirmIntersectionEXT(q);
+			continue;
+		}
 		float opacity=mask_data[addr], threshold=mask_data[addr+1u];
 		uvec2 size=uvec2(mask_data[addr+2u],mask_data[addr+3u]);
 		if(size.x!=0u) {
@@ -693,7 +724,7 @@ int query_hit(vec3 o, vec3 d, float tmax, out float distance_to_hit) {
 			vec2 b=rayQueryGetIntersectionBarycentricsEXT(q,false);
 			vec2 uv=t.uv[0].xy*(1.-b.x-b.y)+t.uv[0].zw*b.x+t.uv[1].xy*b.y;
 			uvec2 pixel=min(uvec2(fract(uv)*vec2(size)),size-1u);
-			opacity*=mask_data[addr+4u+pixel.y*size.x+pixel.x];
+			opacity*=mask_data[addr+9u+pixel.y*size.x+pixel.x];
 		}
 		if(threshold==0.) {
 			uint seed=(gl_GlobalInvocationID.x+4099u*gl_GlobalInvocationID.y+v.frame*65537u+index*17u+actor*1031u);
@@ -1287,7 +1318,33 @@ void main() {
 		gi/=max(total,0.001);
 		float hit_t;
 		vec3 direction=reflect(-view,n);
-		int reflected=query_hit(o,direction,1000.0,hit_t);
+		vec3 ray_start=o;
+		vec3 throughput=vec3(1.);
+		glass_path=/*GLASS*/;
+		int reflected=query_hit(ray_start,direction,1000.0,hit_t);
+		// Parallel dielectric slab. The second interface restores the
+		// incident direction but shifts the exit point along the refracted ray.
+		if(/*GLASS*/) for(int pane=0;pane<4 && reflected>=0;pane++) {
+			uint addr=uint(mask_data[hit_instance]);
+			if(addr==0u || mask_data[addr+4u]==0.) break;
+			float ior=mask_data[addr+4u];
+			Triangle sheet=transform_triangle(mat[hit_instance],tri[reflected]);
+			vec3 front=ray_start+direction*hit_t;
+			vec3 normal=normal_at(sheet,front);
+			if(dot(normal,direction)>0.) normal=-normal;
+			vec3 inside=refract(direction,normal,1./ior);
+			float cos_i=clamp(-dot(normal,direction),0.,1.);
+			float cos_t=max(0.001,-dot(inside,normal));
+			float travel=mask_data[addr+5u]/cos_t;
+			vec3 tint=vec3(mask_data[addr+6u],mask_data[addr+7u],mask_data[addr+8u]);
+			float rs=(cos_i-ior*cos_t)/(cos_i+ior*cos_t);
+			float rp=(ior*cos_i-cos_t)/(ior*cos_i+cos_t);
+			float trans=1.-0.5*(rs*rs+rp*rp);
+			throughput*=trans*trans*pow(tint,vec3(travel));
+			ray_start=front+inside*travel;
+			reflected=query_hit(ray_start,direction,1000.0,hit_t);
+		}
+		glass_path=false;
 		uint mirror_instance=hit_instance;
 		if(reflected>=0) atomicAdd(counts[7],1u);
 		vec3 spec=lookup(reflected,slot);
@@ -1295,7 +1352,7 @@ void main() {
 			Triangle hit_surface=tri[reflected];
 			Material hit_material=mat[hit_instance];
 			if(hit_material.maps[0].w!=0u) atomicAdd(counts[53],1u);
-			vec3 hit_p=o+direction*hit_t;
+			vec3 hit_p=ray_start+direction*hit_t;
 			hit_surface=transform_triangle(hit_material,hit_surface);
 			hit_material=textured(hit_material,hit_surface,coordinates(hit_surface,hit_p));
 			vec3 hit_n=mapped_normal(hit_material,hit_surface,hit_p,normal_at(hit_surface,hit_p));
@@ -1304,6 +1361,7 @@ void main() {
 			hit_light=shade_hit(mirror_instance,hit_surface,hit_material,coordinates(hit_surface,hit_p),hit_p,hit_n,-direction,hit_light,true);
 			spec=mix(hit_light,spec,0.06);
 		}
+		spec*=throughput;
 		if((uint(v.light.w)&4u)!=0u) {
 			uint dst=i+(v.frame&1u)*uint(size.x*size.y);
 			uint link=uint(imageLoad(velocity,pixel).z);
