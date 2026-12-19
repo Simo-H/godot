@@ -24,6 +24,8 @@ func _ready():
 	add_child(sun)
 	layer.set_script(load("res://addons/cluster_renderer/cluster_layer.gd"))
 	layer.set("animate_vertices",true)
+	layer.set("gpu_hierarchy",true)
+	layer.set("inspect_frame",true)
 	layer.set("out_of_core",combined)
 	var lights: Array[Light3D] = [sun,spot]
 	layer.set("extra_lights",lights)
@@ -64,6 +66,8 @@ func _ready():
 	else:
 		rig.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,arrays)
 		skeleton.add_bone("Mover")
+		skeleton.add_bone("Parent")
+		skeleton.set_bone_parent(0,1)
 	layer.add_child(skeleton)
 	skeleton.position=Vector3(-1,-0.8,0)
 	puppet.mesh=rig
@@ -116,6 +120,7 @@ func _process(_delta):
 		return
 	var capture := get_viewport().get_texture().get_image()
 	var active: bool = layer.has_method("is_rendering") and layer.call("is_rendering")
+	ok=ok and layer.get("last_stats").size()>=80 and layer.get("last_stats")[76]==skeleton.get_bone_count()
 	ok=ok and active and puppet.layers==0 and morph.layers==0
 	if combined:
 		var sources: Array=layer.get("ray_sources")
@@ -141,12 +146,12 @@ func _process(_delta):
 		morph.set_blend_shape_value(0,1)
 		if combined:
 			puppet.set_blend_shape_value(0,0.5)
-		skeleton.set_bone_pose_position(7 if combined else 0,Vector3(0,1.6,0))
+		skeleton.set_bone_pose_position(7 if combined else 1,Vector3(0,1.6,0))
 	elif frame==26:
 		morph.set_blend_shape_value(0,0)
 		if combined:
 			puppet.set_blend_shape_value(0,0)
-		skeleton.set_bone_pose_position(7 if combined else 0,Vector3.ZERO)
+		skeleton.set_bone_pose_position(7 if combined else 1,Vector3.ZERO)
 	else:
 		print("RIG PASS" if ok else "RIG FAIL")
 		get_tree().quit(0 if ok else 1)

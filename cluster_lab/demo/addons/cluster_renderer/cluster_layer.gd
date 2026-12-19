@@ -22,6 +22,11 @@ var slot_activations := 0
 var _free_slots := {}
 var _live_slots := {}
 var _slot_changes := {}
+@export var gpu_hierarchy := false
+@export var animation_margin := 3.0
+@export_range(0,8) var dynamic_surfaces := 0
+var _uploads := {}
+var _dynamic := []
 var _hidden := {}
 var _known_meshes := {}
 var _slot_ids := []
@@ -334,6 +339,47 @@ func _visibility_changed(uid: int):
 	else:
 		_removed(node)
 
+func _insert_surface(node: MeshInstance3D) -> bool:
+	var mesh := node.mesh
+	if _dynamic.is_empty() or node.skin or node.get_blend_shape_count() or mesh.get_surface_count()!=1:
+		return false
+	if mesh is ArrayMesh and (mesh.surface_get_primitive_type(0)!=Mesh.PRIMITIVE_TRIANGLES or mesh.surface_get_format(0)&Mesh.ARRAY_FORMAT_BONES):
+		return false
+	var mat := node.get_active_material(0)
+	if mat and (not mat is BaseMaterial3D or mat.transparency!=BaseMaterial3D.TRANSPARENCY_DISABLED):
+		return false
+	var arrays := mesh.surface_get_arrays(0)
+	var indices = arrays[Mesh.ARRAY_INDEX]
+	var count: int=indices.size() if indices!=null else arrays[Mesh.ARRAY_VERTEX].size()
+	if count==0 or count>3072 or count%3!=0:
+		return false
+	var points := PackedVector3Array()
+	var normals := PackedVector3Array()
+	var uv := PackedVector2Array()
+	for k in count:
+		var j: int=indices[k] if indices!=null else k
+		points.append(arrays[Mesh.ARRAY_VERTEX][j])
+		normals.append(arrays[Mesh.ARRAY_NORMAL][j] if arrays[Mesh.ARRAY_NORMAL]!=null else Vector3.ZERO)
+		uv.append(arrays[Mesh.ARRAY_TEX_UV][j] if arrays[Mesh.ARRAY_TEX_UV]!=null else Vector2.ZERO)
+	if arrays[Mesh.ARRAY_NORMAL]==null:
+		for k in range(0,count,3):
+			var normal := (points[k+2]-points[k]).cross(points[k+1]-points[k]).normalized()
+			for j in 3:
+				normals[k+j]=normal
+	var height := _read_map(mat.get_meta("cluster_ray_height")) if mat and mat.has_meta("cluster_ray_height") else null
+	var slot: Dictionary=_dynamic.pop_back()
+	var entry: Array=_instances[slot.index]
+	entry[0]=node
+	entry[2]=node.layers
+	_live_slots[node.get_instance_id()]=slot
+	_slot_changes[slot.id]=true
+	_uploads[slot.id]=[points,normals,uv,height,mat.get_meta("cluster_ray_scale",1.0) if height else 0.0,
+		mat.get_meta("cluster_ray_pixels",12.0) if height else 0.0,mat.albedo_color.srgb_to_linear() if mat else Color.WHITE,
+		mat.emission.srgb_to_linear()*mat.emission_energy_multiplier if mat and mat.emission_enabled else Color.BLACK,mat.roughness if mat else 0.8]
+	discovered_meshes+=1
+	slot_activations+=1
+	return true
+
 func _register_mesh(uid: int):
 	var node := instance_from_id(uid) as MeshInstance3D
 	if not node or not is_inside_tree() or not node.is_inside_tree() or _retiring or _tracked.has(uid) or _live_slots.has(uid):
@@ -351,6 +397,8 @@ func _register_mesh(uid: int):
 		return
 	var key := _batch_key(node)
 	if not _free_slots.has(key) or _free_slots[key].is_empty() or targets.has(node) or ray_sources.has(node):
+		if not targets.has(node) and not ray_sources.has(node) and _insert_surface(node):
+			return
 		refresh_scene()
 		return
 	var slot: Dictionary=_free_slots[key].pop_back()
@@ -382,7 +430,11 @@ func _removed(node: Node):
 		_show_entry(entry,false)
 		entry[0]=null
 		_slot_changes[slot.id]=false
-		_free_slots[slot.key].append(slot)
+		if slot.has("key"):
+			_free_slots[slot.key].append(slot)
+		else:
+			_dynamic.append(slot)
+			_uploads.erase(slot.id)
 		_live_slots.erase(uid)
 		_hidden.erase(uid)
 		discovered_meshes-=1
@@ -422,6 +474,8 @@ func _resume_scene():
 	_live_slots.clear()
 	_free_slots.clear()
 	_slot_changes.clear()
+	_dynamic.clear()
+	_uploads.clear()
 	_hidden.clear()
 	_slot_ids.clear()
 	_last_poses.clear()
@@ -594,6 +648,15 @@ func _prepare():
 				return
 			if skinned and not _gpu.set_skin(id,indices,weights,binds.size()):
 				return
+			if skinned and gpu_hierarchy:
+				var parents := PackedInt32Array()
+				var inverse := []
+				for j in rig.get_bone_count():
+					parents.append(rig.get_bone_parent(j))
+				for j in binds.size():
+					inverse.append(skin.get_bind_pose(j))
+				if not _gpu.set_joint_tree(id,parents,binds,inverse,animation_margin):
+					return
 			if morph:
 				var base_pos: PackedVector3Array = channels[Mesh.ARRAY_VERTEX]
 				if channels[Mesh.ARRAY_NORMAL] == null:
@@ -647,6 +710,8 @@ func _prepare():
 					if m.has_meta("cluster_ray_ior") and not _gpu.set_ray_transmission(id,m.get_meta("cluster_ray_tint",Color.WHITE),m.get_meta("cluster_ray_ior"),m.get_meta("cluster_ray_thickness",0.01)):
 						push_warning("Invalid optical parameters for a ray surface.")
 						return
+					if m.get_meta("cluster_ray_volume",false) and not _gpu.set_ray_volume(id):
+						return
 			ids.append(id)
 			if m:
 				var orm := m is ORMMaterial3D and m.orm_texture != null
@@ -665,6 +730,22 @@ func _prepare():
 			batches[batch_key]={"id":ids[0],"copies":[],"basis":node.global_transform*scale_basis}
 		_instances.append([node,node.global_transform,node.layers,ids,morph,skinned,rig,skin,binds,proxy_only,node.cast_shadow])
 		_last_poses.append(Transform3D.IDENTITY)
+	if automatic_scene and dynamic_surfaces>0:
+		_gpu.set_features(features|64)
+		var pool := PlaneMesh.new()
+		pool.subdivide_width=31
+		pool.subdivide_depth=15
+		for j in mini(dynamic_surfaces,8):
+			var id: int=_gpu.add_mesh(pool,Transform3D.IDENTITY,Color.WHITE,Color.BLACK,1.0)
+			if id<0:
+				return
+			_gpu.set_ray_only(id,true)
+			if not _gpu.reserve_surface(id):
+				return
+			_dynamic.append({"id":id,"index":_instances.size()})
+			_slot_ids.append(id)
+			_instances.append([null,Transform3D.IDENTITY,0,[id],false,false,null,null,null,true,0])
+			_last_poses.append(Transform3D.IDENTITY)
 	_gpu.set_features(features)
 	for entry in _instances:
 		if not _pose_copies.has(entry[0]) or not (entry[4] or entry[5]):
@@ -832,12 +913,12 @@ func _process(_delta):
 				if not is_instance_valid(rig):
 					_show_cluster(false)
 					return
-				for j in entry[8].size():
-					palette.append(rig.get_bone_global_pose(entry[8][j])*skin.get_bind_pose(j))
+				for j in (rig.get_bone_count() if gpu_hierarchy else entry[8].size()):
+					palette.append(rig.get_bone_pose(j) if gpu_hierarchy else rig.get_bone_global_pose(entry[8][j])*skin.get_bind_pose(j))
 			else:
 				palette.append(Transform3D.IDENTITY)
 			for id in entry[3]:
-				animations.append([id,palette,weights])
+				animations.append([id,palette,weights,gpu_hierarchy and entry[5]])
 			if _independent.has(n):
 				for first_id in _independent[n]:
 					for copy in _pose_copies[n].size():
@@ -845,6 +926,10 @@ func _process(_delta):
 							if not weights.is_empty():
 								animations.append([first_id+copy,[],_copy_weights[n].get(copy,weights)])
 							continue
+						if gpu_hierarchy and entry[5] and palette.size()==entry[6].get_bone_count():
+							palette=[]
+							for j in entry[8].size():
+								palette.append(entry[6].get_bone_global_pose(entry[8][j])*entry[7].get_bind_pose(j))
 						var custom: Array=_palettes[n].get(copy,palette)
 						animations.append([first_id+copy,custom if custom.size()==palette.size() else palette,_copy_weights[n].get(copy,weights)])
 	var updates := []
@@ -877,15 +962,22 @@ func _process(_delta):
 	_quad.layers = camera.cull_mask
 	_quad.global_position = camera.global_position
 	_clip_time+=_delta
-	RenderingServer.call_on_render_thread(_render.bind(camera.get_camera_transform(),fov,pixel_error,pos,power,poses,animations,lights,updates,_slot_changes,_clip_time))
+	RenderingServer.call_on_render_thread(_render.bind(camera.get_camera_transform(),fov,pixel_error,pos,power,poses,animations,lights,updates,_slot_changes,_clip_time,_uploads))
+	_uploads={}
 	_slot_changes={}
 	if _bound:
 		_show_cluster(true)
 
-func _render(camera: Transform3D, fov: float, error: float, light: Vector3, power: Color, poses: Array[Transform3D], animations: Array, lights: Array, updates: Array, changes: Dictionary, clip_time: float):
+func _render(camera: Transform3D, fov: float, error: float, light: Vector3, power: Color, poses: Array[Transform3D], animations: Array, lights: Array, updates: Array, changes: Dictionary, clip_time: float, uploads: Dictionary):
 	if not _started:
 		return
 	_gpu.set_clip_time(clip_time)
+	for id in uploads:
+		var u: Array=uploads[id]
+		if not _gpu.upload_surface(id,u[0],u[1],u[2],u[3],u[4],u[5]):
+			push_error("Dynamic ray surface upload failed")
+			changes[id]=false
+		_gpu.set_material(id,u[6],u[7],u[8])
 	for id in changes:
 		_gpu.set_instance_enabled(id,changes[id])
 	for i in poses.size():
@@ -897,7 +989,10 @@ func _render(camera: Transform3D, fov: float, error: float, light: Vector3, powe
 		if not shape[2].is_empty():
 			_gpu.set_morph_weights(shape[0],shape[2])
 		if not shape[1].is_empty():
-			_gpu.set_pose(shape[0],shape[1])
+			if shape.size()>3 and shape[3]:
+				_gpu.set_local_pose(shape[0],shape[1])
+			else:
+				_gpu.set_pose(shape[0],shape[1])
 	for update in updates:
 		_gpu.set_graph_value(update[0],update[1],update[2])
 	_gpu.set_lights(lights)

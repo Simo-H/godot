@@ -16,6 +16,9 @@ var reference := PackedByteArray()
 var base_hits := 0
 
 func _ready():
+	# Populate streamed geometry and texture pages before comparing identical poses.
+	if streamed and testing:
+		frame = -24
 	size = SIZE
 	texture = display
 	expand_mode = TextureRect.EXPAND_IGNORE_SIZE

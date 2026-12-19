@@ -72,7 +72,20 @@ class ClusterRendererRD : public RefCounted {
 	HashMap<int, Track> tracks;
 	Vector<Channel> channels;
 	Vector<Bone> samples;
-	Pass playback;
+	Pass playback, hierarchy, subdivide;
+	struct Rig { int offset, count; float margin; };
+	HashMap<int, Rig> rigs;
+	Vector<Bone> locals, bindings;
+	RID joint_buffer;
+	struct Patch {
+		int slot = 0;
+		int count = 0;
+		float scale = 0, pixels = 0, edge = 0;
+		bool changed = false;
+	};
+	HashMap<int, Patch> patches;
+	RID control_mesh, heights, tess_counts;
+	int volume_count = 0;
 	float clip_time = 0;
 	int glass_count = 0;
 	Vector<int> bone_base, bone_count;
@@ -190,6 +203,11 @@ public:
 	bool set_graph_value(int p_id, int p_node, Color p_value);
 	bool set_graph(int p_id, const Array &p_nodes);
 	bool set_virtual_texture(int p_id, const Ref<Image> &p_image, int p_slots);
+	bool set_joint_tree(int p_id, const PackedInt32Array &p_parents, const PackedInt32Array &p_indices, const Array &p_inverse, float p_margin);
+	bool set_local_pose(int p_id, const Array &p_pose);
+	bool reserve_surface(int p_id);
+	bool upload_surface(int p_id, const PackedVector3Array &p_vertices, const PackedVector3Array &p_normals, const PackedVector2Array &p_uv, const Ref<Image> &p_height, float p_scale, float p_pixels);
+	bool set_ray_volume(int p_id);
 	bool set_pose_track(int p_id, const Array &p_frames, float p_rate, float p_phase);
 	void set_clip_time(float p_seconds);
 	bool set_ray_transmission(int p_id, Color p_tint, float p_ior, float p_thickness);

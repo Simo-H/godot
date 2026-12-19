@@ -258,6 +258,75 @@ void main() { surface = vec4(position,float(triangle+1u)); }
 
 // Append only blocks containing changed actors. Keep indirect
 // arguments separate from the storage buffer read by the skin shader.
+static const char *hierarchy = R"glsl(
+layout(local_size_x=64) in;
+layout(std430,binding=0) readonly buffer Local { mat4 joint[]; };
+layout(std430,binding=1) readonly buffer Bind { mat4 bind_data[]; };
+layout(std430,binding=2) writeonly buffer Palette { mat4 bone[]; };
+void main() {
+	uint i=gl_GlobalInvocationID.x;
+	if(i>=v.base_pages) return;
+	mat4 world=bind_data[2u*i];
+	int parent=int(world[3].w)-1;
+	if(parent<0) return;
+	world[3].w=1.;
+	mat4 result=bind_data[2u*i+1u];
+	while(parent>=0) {
+		mat4 local=joint[parent];
+		parent=int(local[3].w);
+		local[3].w=1.;
+		result=local*result;
+	}
+	bone[i]=world*result;
+}
+)glsl";
+
+static const char *subdivide = R"glsl(
+layout(local_size_x=64) in;
+layout(std430,binding=0) readonly buffer InputFaces { Triangle control[]; };
+layout(std430,binding=1) readonly buffer Field { float elevation[]; };
+layout(std430,binding=2) buffer Faces { Triangle faces[]; };
+layout(std430,binding=3) writeonly buffer Vertices { vec4 points[]; };
+layout(std430,binding=4) writeonly buffer Stats { uint sizes[]; };
+void main() {
+	uint i=gl_GlobalInvocationID.x;
+	if(i>=v.surfaces) return;
+	uint factor=1u;
+	if(v.eye.z>0.) while(factor<64u && factor*4u*v.base_pages<=v.surfaces && v.eye.y>v.eye.z*sqrt(float(factor))) factor*=4u;
+	if(i==0u) sizes[v.mode]=factor*v.base_pages;
+	uint dst=v.clusters+i;
+	Triangle t=control[v.clusters+min(i/factor,v.base_pages-1u)];
+	vec3 a=vec3(1,0,0), b=vec3(0,1,0), c=vec3(0,0,1);
+	for(uint k=1u;k<factor;k*=4u) {
+		uint part=(i/k)%4u;
+		vec3 ab=(a+b)*0.5, bc=(b+c)*0.5, ca=(c+a)*0.5;
+		if(part==0u) { b=ab; c=ca; }
+		else if(part==1u) { a=ab; c=bc; }
+		else if(part==2u) { a=ca; b=bc; }
+		else { a=ab; b=bc; c=ca; }
+	}
+	Triangle result;
+	result.uv[1]=faces[dst].uv[1];
+	for(int j=0;j<3;j++) {
+		vec3 w=j==0?a:(j==1?b:c);
+		if(i>=factor*v.base_pages) w=a;
+		vec2 uv=t.uv[0].xy*w.x+t.uv[0].zw*w.y+t.uv[1].xy*w.z;
+		vec3 pos=t.p[0].xyz*w.x+t.p[1].xyz*w.y+t.p[2].xyz*w.z;
+		vec3 n=t.n[0].xyz*w.x+t.n[1].xyz*w.y+t.n[2].xyz*w.z;
+		n=dot(n,n)>1e-10?normalize(n):vec3(0,1,0);
+		uvec2 tex=uvec2(fract(uv)*256.);
+		if(v.eye.x!=0.) pos+=n*v.eye.x*elevation[v.mode*65536u+tex.y*256u+tex.x];
+		result.p[j]=vec4(pos,t.p[0].w);
+		result.n[j]=vec4(n,0);
+		if(j==0) result.uv[0].xy=uv;
+		if(j==1) result.uv[0].zw=uv;
+		if(j==2) result.uv[1].xy=uv;
+		points[3u*dst+uint(j)]=result.p[j];
+	}
+	faces[dst]=result;
+}
+)glsl";
+
 static const char *playback = R"glsl(
 layout(local_size_x=64) in;
 struct Channel { uint dst, src, first, count; float rate, phase; };
@@ -1324,7 +1393,13 @@ void main() {
 		int reflected=query_hit(ray_start,direction,1000.0,hit_t);
 		// Parallel dielectric slab. The second interface restores the
 		// incident direction but shifts the exit point along the refracted ray.
-		if(/*GLASS*/) for(int pane=0;pane<4 && reflected>=0;pane++) {
+		uint media[4];
+		int depth=0;
+		if(/*GLASS*/) for(int pane=0;pane<12 && reflected>=0;pane++) {
+			if(depth>0) {
+				uint medium=media[depth-1];
+				throughput*=pow(vec3(mask_data[medium+6u],mask_data[medium+7u],mask_data[medium+8u]),vec3(hit_t));
+			}
 			uint addr=uint(mask_data[hit_instance]);
 			if(addr==0u || mask_data[addr+4u]==0.) break;
 			float ior=mask_data[addr+4u];
@@ -1332,6 +1407,27 @@ void main() {
 			vec3 front=ray_start+direction*hit_t;
 			vec3 normal=normal_at(sheet,front);
 			if(dot(normal,direction)>0.) normal=-normal;
+			if(mask_data[addr+5u]<0.) {
+				bool exiting=depth>0 && media[depth-1]==addr;
+				if(!exiting && depth>=4) break;
+				float from=depth==0?1.:mask_data[media[depth-1]+4u];
+				float to=exiting?(depth==1?1.:mask_data[media[depth-2]+4u]):ior;
+				vec3 bent=refract(direction,normal,from/to);
+				if(dot(bent,bent)<0.00001) {
+					direction=reflect(direction,normal);
+				} else {
+					float ci=max(0.0001,-dot(normal,direction)), ct=max(0.0001,-dot(normal,bent));
+					float rs=(from*ci-to*ct)/(from*ci+to*ct);
+					float rp=(to*ci-from*ct)/(to*ci+from*ct);
+					throughput*=1.-0.5*(rs*rs+rp*rp);
+					if(exiting) depth--;
+					else media[depth++]=addr;
+					direction=bent;
+				}
+				ray_start=front;
+				reflected=query_hit(ray_start,direction,1000.0,hit_t);
+				continue;
+			}
 			vec3 inside=refract(direction,normal,1./ior);
 			float cos_i=clamp(-dot(normal,direction),0.,1.);
 			float cos_t=max(0.001,-dot(inside,normal));
