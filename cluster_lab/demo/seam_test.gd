@@ -45,7 +45,7 @@ func _process(_delta):
 	if frame not in [24,48,72]:
 		return
 	var c := layer.last_stats
-	if c.size()<111:
+	if c.size()<114:
 		print("SEAM FAIL")
 		get_tree().quit(1)
 		return
@@ -57,8 +57,8 @@ func _process(_delta):
 			var color := image.get_pixelv(center+Vector2i(x,y))
 			if color.r<0.5 or color.r<color.g+0.2:
 				holes+=1
-	print("seam frame=",frame," triangles=",c[88]," stitched=",c[109]," holes=",holes)
-	ok=ok and layer.scene_builds==1 and c[109]==2 and c[88]==c[79] and c[88]==c[86] and c[103]>0
+	print("seam frame=",frame," triangles=",c[88]," stitched=",c[109]," holes=",holes," nonzero_shared=",layer.shared_edge_vertices," plans=",c.slice(111,114))
+	ok=ok and layer.scene_builds==1 and c[109]==2 and c[88]==c[79] and c[88]==c[86] and c[103]>0 and c[111]>0 and layer.shared_edge_vertices==2
 	if frame==48:
 		ok=ok and c[88]==2
 		panel.position.z=0

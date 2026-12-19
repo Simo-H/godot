@@ -75,7 +75,7 @@ class ClusterRendererRD : public RefCounted {
 	HashMap<int, Track> tracks;
 	Vector<Channel> channels;
 	Vector<Bone> samples;
-	Pass playback, hierarchy, subdivide, tess_schedule;
+	Pass playback, hierarchy, subdivide, tess_schedule, allocation;
 	RID mask_buffer, tess_plan, tess_queue;
 	uint32_t live_masks = 0;
 	struct Rig { int offset, count; float margin; };
@@ -85,8 +85,13 @@ class ClusterRendererRD : public RefCounted {
 	struct Patch {
 		int textures[3] = { -1, -1, -1 };
 		uint32_t limit = 0, gpu_split = 0;
+		uint32_t plan_offset = 0, plan_faces = 0;
+		bool plan_build = false;
 		Cluster page = {};
 		RID control, height, bindings, vertices;
+		RID idle_blas, idle_vertices;
+		uint32_t idle_count = 0, idle_age = 0;
+		bool idle_glass = false;
 		uint32_t offset = UINT32_MAX, requested = 0;
 		Ref<Image> batch_image;
 		Vector<uint8_t> height_snapshot;
@@ -97,6 +102,7 @@ class ClusterRendererRD : public RefCounted {
 		int count = 0;
 		float scale = 0, pixels = 0, edge = 0;
 		bool changed = false;
+		bool has_edges = false;
 		bool glass = false, volume = false, stitched = false, blas_glass = false;
 	};
 	HashMap<int, Patch> patches;
@@ -145,9 +151,21 @@ class ClusterRendererRD : public RefCounted {
 	bool resize_live_faces(uint32_t p_size);
 	uint32_t live_limit = 1000000, split_limit = 8, retain_frames = 0, quiet_frames = 0, idle_tiles = 0;
 	uint32_t next_revision = 0, lod_updates = 0, lod_discards = 0, admitted = 0;
-	void detail_feedback(PackedByteArray p_bytes, int64_t p_generation, int64_t p_frame);
+	bool plan_valid = false, plan_dirty = true;
+	uint32_t plan_frames = 0, plan_builds = 0, plan_reads = 0;
+	int64_t plan_epoch = 0;
+	Transform3D plan_camera;
+	float plan_fov = 0;
+	void invalidate_plan() {
+		plan_valid = false;
+		plan_dirty = true;
+		plan_epoch++;
+	}
+	void detail_feedback(PackedByteArray p_bytes, int64_t p_generation, int64_t p_frame, int64_t p_epoch);
 	uint32_t last_detail_frame = 0;
 	uint32_t patch_builds = 0;
+	uint32_t idle_ray_faces = 0, reused_ray_buffers = 0;
+	void release_idle_ray(Patch &p_patch);
 	void free_patch(Patch &p_patch);
 	RID make_bindings(RID p_shader, const Vector<RID> &p_inputs);
 	int volume_count = 0;
@@ -273,7 +291,7 @@ public:
 	int add_surface_slot(int p_triangles);
 	bool reserve_surface(int p_id);
 	bool configure_patch(int p_id, bool p_stitched, float p_opacity, Color p_tint, float p_ior, float p_thickness, bool p_volume);
-	bool upload_surface(int p_id, const PackedVector3Array &p_vertices, const PackedVector3Array &p_normals, const PackedVector2Array &p_uv, const Ref<Image> &p_height, float p_scale, float p_pixels);
+	bool upload_surface(int p_id, const PackedVector3Array &p_vertices, const PackedVector3Array &p_normals, const PackedVector2Array &p_uv, const Ref<Image> &p_height, float p_scale, float p_pixels, const PackedVector3Array &p_edges = PackedVector3Array());
 	bool set_ray_volume(int p_id);
 	bool set_pose_track(int p_id, const Array &p_frames, float p_rate, float p_phase);
 	void set_clip_time(float p_seconds);

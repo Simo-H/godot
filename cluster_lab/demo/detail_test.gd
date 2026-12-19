@@ -53,22 +53,22 @@ func _process(_delta):
 	if frame not in [24,48,72,96,120,144,222]:
 		return
 	var c := layer.last_stats
-	if c.size()<107:
+	if c.size()<114:
 		print("DETAIL FAIL")
 		get_tree().quit(1)
 		return
-	print("detail ",frame," generated=",c[88]," capacity=",c[89]," feedback=",c.slice(103,107)," builds=",layer.scene_builds," waiting=",layer._waiting_slots.size())
+	print("detail ",frame," generated=",c[88]," capacity=",c[89]," feedback=",c.slice(103,107)," builds=",layer.scene_builds," waiting=",layer._waiting_slots.size()," plans=",c.slice(111,114))
 	ok=ok and layer.is_native() and layer.scene_builds==1 and c[106]==layer.live_triangle_budget
 	match frame:
 		24:
-			ok=ok and c[88]==(4 if tight else 290) and c[103]>0 and c[105]==4
+			ok=ok and c[88]==(4 if tight else 290) and c[103]>0 and c[111]>0 and c[113]<12 and c[105]==4
 			resizes=c[91]
 			islands.position.z=-1000
 		48:
 			ok=ok and c[88]==4
 			islands.position.z=0
 		72:
-			ok=ok and c[88]==(4 if tight else 290) and c[91]==resizes and c[89]==(4 if tight else 2048)
+			ok=ok and c[88]==(4 if tight else 290) and (tight or c[112]>=2) and c[91]==resizes and c[89]==(4 if tight else 2048)
 			unsupported.mesh=QuadMesh.new()
 			var glass := StandardMaterial3D.new()
 			glass.transparency=BaseMaterial3D.TRANSPARENCY_ALPHA

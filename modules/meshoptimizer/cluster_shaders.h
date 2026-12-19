@@ -125,8 +125,9 @@ void main() {
 	Material instance_data=obj[page.material];
 	if(id>=v.base_pages && page.right!=0xffffffffu && instance_data.maps[1].w!=0u) page.sphere=pages[page.right].sphere;
 	if(id>=v.base_pages && page.error<0.) {
-		uint address=page.first*3u;
+		uint address=page.first*8u;
 		uint count=generated[address];
+		if(lane==0u && v.mode==10u) generated[address+3u]=0u;
 		if(lane==0u && v.mode==10u && page.count>0u && instance_data.axis[1].w<=-2. && instance_data.axis[1].w!=-3.) {
 			float scale=instance_data.axis[0].w;
 			float distance_to_eye=length(world_pos(instance_data,page.sphere.xyz)-v.eye.xyz);
@@ -134,6 +135,7 @@ void main() {
 			float prior=round(sqrt(float(count/page.count)));
 			// Retain the current factor within the coarsening dead band.
 			float factor=max(ceil(demand),min(prior,ceil(demand/0.85)));
+			generated[address+3u]=page.count;
 			generated[address+1u]=page.left;
 			generated[address+2u]=uint(clamp(factor,1.,float(v.surfaces)));
 		}
@@ -304,6 +306,73 @@ void main() {
 }
 )glsl";
 
+// Allocate in stable slot order. Each tile scans in parallel. When a tile
+// overflows the refinement budget, preserve the base mesh and spend only
+// the available whole split levels. Outputs also form the next BLAS plan.
+static const char *allocation = R"glsl(
+layout(local_size_x=64) in;
+layout(std430,binding=0) buffer Feedback { uint data[]; };
+shared uint scan[64];
+shared uint cursor, remaining;
+uint count_for(uint addr,uint extra) {
+	uint base=data[addr+3u];
+	if(base==0u) return 0u;
+	uint cap=data[addr+4u];
+	uint per_face=min(cap & 0xffffffu,base+extra)/base;
+	uint side=min(data[addr+2u],uint(sqrt(float(per_face))));
+	if((cap&0x40000000u)!=0u) side=1u;
+	return base*(side*side-(((cap&0x80000000u)!=0u)?side-1u:0u));
+}
+void commit_range(uint addr,uint offset,uint count) {
+	data[addr+5u]=offset;
+	data[addr+6u]=count;
+	data[addr+7u]=uint(count!=data[addr]);
+}
+void main() {
+	uint lane=gl_LocalInvocationIndex;
+	if(lane==0u) { cursor=0u; remaining=v.base_pages; }
+	barrier();
+	for(uint start=0u;start<v.surfaces;start+=64u) {
+		uint addr=8u*(start+lane);
+		bool valid=start+lane<v.surfaces;
+		uint base=valid?data[addr+3u]:0u;
+		uint count=valid?count_for(addr,remaining):0u;
+		scan[lane]=count;
+		barrier();
+		for(uint stride=1u;stride<64u;stride*=2u) {
+			uint addend=lane>=stride?scan[lane-stride]:0u;
+			barrier();
+			scan[lane]+=addend;
+			barrier();
+		}
+		uint offset=cursor+scan[lane]-count;
+		uint total=scan[63];
+		barrier();
+		scan[lane]=base;
+		barrier();
+		for(uint span=32u;span!=0u;span/=2u) {
+			if(lane<span) scan[lane]+=scan[lane+span];
+			barrier();
+		}
+		bool fits=total-scan[0]<=remaining;
+		barrier();
+		if(fits) {
+			if(valid) commit_range(addr,offset,count);
+			if(lane==0u) { cursor+=total; remaining-=total-scan[0]; }
+		} else if(lane==0u) {
+			for(uint k=0u;k<min(64u,v.surfaces-start);k++) {
+				uint at=8u*(start+k);
+				uint n=count_for(at,remaining);
+				commit_range(at,cursor,n);
+				cursor+=n;
+				remaining-=n-data[at+3u];
+			}
+		}
+		barrier();
+	}
+}
+)glsl";
+
 static const char *tess_schedule = R"glsl(
 layout(local_size_x=64) in;
 layout(std430,binding=0) readonly buffer Jobs { uvec4 jobs[]; };
@@ -333,7 +402,7 @@ void main() {
 	uint i=gl_GlobalInvocationID.x;
 	if(i>=v.surfaces) return;
 	uint factor=v.surfaces/v.base_pages;
-	if(i==0u) sizes[3u*v.mode]=factor*v.base_pages;
+	if(i==0u) sizes[8u*v.mode]=factor*v.base_pages;
 	uint dst=v.clusters+i;
 	// Invalidate both banks when an output range moves or changes owner.
 	for(uint j=0u;j<8u;j++) cards[dst*8u+j]=vec4(0.);
@@ -345,7 +414,7 @@ void main() {
 	// An anchored patch never introduces edge vertices. Its inner
 	// triangular grid joins each original edge with a fan. Neighboring
 	// patches can therefore change resolution independently, even across
-	// duplicated UVs and hard normals. The outer corners stay undisplaced.
+	// duplicated UVs and hard normals. Each corner has one shared offset.
 	bool anchored=v.sun!=0u;
 	int grid=anchored ? max(0,side-2) : side;
 	ivec3 a,b,c;
@@ -385,7 +454,14 @@ void main() {
 		vec3 n=t.n[0].xyz*w.x+t.n[1].xyz*w.y+t.n[2].xyz*w.z;
 		n=dot(n,n)>1e-10?normalize(n):vec3(0,1,0);
 		uvec2 tex=uvec2(fract(uv)*256.);
-		if(v.eye.x!=0. && (!anchored || all(greaterThan(w,vec3(0.))))) pos+=n*v.eye.x*elevation[tex.y*256u+tex.x];
+		if(anchored && any(equal(w,vec3(0.)))) {
+			if(v.pool_size!=0u) {
+				Triangle edge=control[v.base_pages+i/factor];
+				pos+=edge.p[0].xyz*w.x+edge.p[1].xyz*w.y+edge.p[2].xyz*w.z;
+			}
+		} else if(v.eye.x!=0.) {
+			pos+=n*v.eye.x*elevation[tex.y*256u+tex.x];
+		}
 		result.p[j]=vec4(pos,t.p[0].w);
 		result.n[j]=vec4(n,0);
 		if(j==0) result.uv[0].xy=uv;
@@ -528,7 +604,13 @@ layout(local_size_x=64) in;
 layout(binding=0,rgba32f) uniform readonly image2D visibility;
 layout(binding=1,rgba16f) uniform image2D diffuse;
 layout(std430,binding=2) buffer Positions { vec4 position[]; };
-layout(std430,binding=3) buffer Samples { vec4 samples[]; };
+layout(std430,binding=3) buffer Samples { uvec2 samples[]; };
+uvec2 encode_sample(vec3 rgb,float age) {
+	return uvec2(packHalf2x16(rgb.rg),packHalf2x16(vec2(rgb.b,age)));
+}
+vec4 decode_sample(uvec2 encoded) {
+	return vec4(unpackHalf2x16(encoded.x),unpackHalf2x16(encoded.y));
+}
 layout(std430,binding=4) readonly buffer Pages { Triangle pages[]; };
 layout(std430,binding=5) buffer Stats { uint counts[]; };
 layout(std430,binding=6) readonly buffer Objects { Material objects[]; };
@@ -565,19 +647,20 @@ void main() {
 	ivec2 p=ivec2(id%uint(size.x),id/uint(size.x));
 	uint dst=id+(v.frame&1u)*total;
 	if(v.mode==2u) {
-		imageStore(diffuse,p,samples[dst]);
+		// Preserve the probe interpolation tag independently of history age.
+		imageStore(diffuse,p,vec4(decode_sample(samples[dst]).rgb,imageLoad(diffuse,p).a));
 		return;
 	}
 	vec4 g=imageLoad(visibility,p);
 	imageStore(velocity,p,vec4(0));
 	if(v.mode==4u) return;
 	position[dst]=vec4(0);
-	samples[dst]=vec4(0);
+	samples[dst]=uvec2(0);
 	if(g.w<0.5) return;
 	float key=resolve(uint(g.w)-1u).p[0].w+1.;
 	position[dst]=vec4(g.xyz,key);
 	vec3 color=imageLoad(diffuse,p).rgb;
-	samples[dst]=vec4(color,1);
+	samples[dst]=encode_sample(color,1.);
 	if(v.mode==0u) return;
 	uint index=uint(g.w)-1u;
 	Triangle t=resolve(index);
@@ -616,9 +699,9 @@ void main() {
 		lo=min(c,lo);
 		hi=max(c,hi);
 	}
-	vec4 h=samples[src];
+	vec4 h=decode_sample(samples[src]);
 	float n=min(12.,h.a+1.);
-	samples[dst]=vec4(mix(clamp(h.rgb,lo,hi),color,1./n),n);
+	samples[dst]=encode_sample(mix(clamp(h.rgb,lo,hi),color,1./n),n);
 	atomicAdd(counts[28],1u);
 }
 )glsl";
@@ -644,7 +727,19 @@ layout(std430,binding=12) buffer Feedback { uint demand[]; };
 struct Op { uvec4 id; vec4 value; };
 layout(std430,binding=13) readonly buffer Graph { Op ops[]; };
 layout(binding=14,rgba32f) uniform readonly image2D velocity;
-layout(std430,binding=15) buffer ReflectionHistory { vec4 reflected_light[]; };
+// Positive HDR in 11/11/10 bits. Preserve the full hit tag in a
+// separate word so reduced radiance precision never aliases surfaces.
+layout(std430,binding=15) buffer ReflectionHistory { uvec2 reflected_light[]; };
+uint encode_reflection(vec3 rgb) {
+	rgb=clamp(rgb,vec3(0.),vec3(64512.));
+	uint rg=packHalf2x16(rgb.rg)+0x00080008u;
+	uint b=packHalf2x16(vec2(rgb.b,0.))+16u;
+	return ((rg>>4u)&2047u)|(((rg>>20u)&2047u)<<11u)|((b>>5u)<<22u);
+}
+vec3 decode_reflection(uint encoded) {
+	uint rg=((encoded&2047u)<<4u)|(((encoded>>11u)&2047u)<<20u);
+	return vec3(unpackHalf2x16(rg),unpackHalf2x16((encoded>>22u)<<5u).x);
+}
 layout(binding=16,rgba16f) uniform writeonly image2D hdr;
 layout(std430,binding=17) readonly buffer Aliases { uvec2 refs[]; };
 layout(std430,binding=18) buffer ShadowPages { uint directory[]; };
@@ -1391,11 +1486,15 @@ void main() {
 		radiance=shade_hit(uint(s.p[0].w),s,m,b,p,n,n,radiance,false);
 		if(valid && m.pbr.x<1. && m.emission.w>0. && any(greaterThan(m.color.rgb,vec3(0.)))) {
 			vec3 bounce=vec3(0);
-			for(int j=0;j<8;j++) {
-				vec3 d=diffuse_sample(n,(start+cell)^(extra?0x9e3779b9u:0u),uint(j),8.);
+			// Alternate complementary strata on successive visits to this
+			// chart. The first pass still integrates the complete disk.
+			uint rays=extra?4u:8u;
+			for(uint j=0u;j<rays;j++) {
+				uint sample_id=extra ? 2u*j+((v.frame>>2u)&1u) : j;
+				vec3 d=diffuse_sample(n,(start+cell)^(extra?0x9e3779b9u:0u),sample_id,8.);
 				bounce+=lookup(trace_ray(p+n*0.008,d,1000.0),prev);
 			}
-			radiance+=0.38*m.emission.w*(1.0-m.pbr.x)*m.color.rgb*bounce/8.0;
+			radiance+=0.38*m.emission.w*(1.0-m.pbr.x)*m.color.rgb*bounce/float(rays);
 			radiance=mix(read_card(i,start+cell,prev).rgb,radiance,extra?0.5:0.65);
 		}
 		write_card(i,start+cell,slot,vec4(min(radiance,vec3(32.0)),1.0));
@@ -1483,7 +1582,7 @@ void main() {
 				sum+=weight;
 			}
 			if(sum>0.1) {
-				imageStore(diffuse,pixel,vec4(gi/sum,1));
+				imageStore(diffuse,pixel,vec4(gi/sum,2));
 				atomicAdd(counts[39],1u);
 				return;
 			}
@@ -1506,7 +1605,10 @@ void main() {
 		vec3 gi=vec3(0);
 		float total=0;
 		float tolerance=max(0.002,length(v.eye.xyz-p)*0.6/v.eye.w);
-		for(int y=-3;y<=3;y++) for(int x=-3;x<=3;x++) {
+		// Interpolated probes already integrate nearby samples. Preserve
+		// the wider filter for pixels that fell back to stochastic rays.
+		int radius=imageLoad(diffuse,pixel).a>1.5 ? 1 : 3;
+		for(int y=-radius;y<=radius;y++) for(int x=-radius;x<=radius;x++) {
 			ivec2 q=clamp(pixel+ivec2(x,y),ivec2(0),size-1);
 			vec4 other=imageLoad(visibility,q);
 			if(other.w<0.5) continue;
@@ -1594,14 +1696,15 @@ void main() {
 			uint link=uint(imageLoad(velocity,pixel).z);
 			float tag=reflected>=0 ? float(1u+((uint(reflected)^mirror_instance*2654435761u)&0x7fffffu)) : 0.;
 			if(link!=0u && reflected>=0) {
-				vec4 old=reflected_light[link-1u];
+				uvec2 packed_history=reflected_light[link-1u];
+				vec4 old=vec4(decode_reflection(packed_history.x),uintBitsToFloat(packed_history.y));
 				if(old.w==tag) {
 					vec3 bound=0.06+0.35*spec;
 					spec=mix(spec,clamp(old.rgb,spec-bound,spec+bound),0.75);
 					atomicAdd(counts[30],1u);
 				} else atomicAdd(counts[31],1u);
 			}
-			reflected_light[dst]=vec4(spec,tag);
+			reflected_light[dst]=uvec2(encode_reflection(spec),floatBitsToUint(tag));
 		}
 		float fresnel=0.04+0.96*pow(1.0-clamp(dot(view,n),0.0,1.0),5.0);
 		color+=m.color.rgb*gi*0.68*m.emission.w*(1.0-m.pbr.x);

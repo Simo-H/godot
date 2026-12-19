@@ -211,6 +211,7 @@ var _depth := Texture2DRD.new()
 var _quad: MeshInstance3D
 var _instances := []
 var _resolution: Vector2i
+var shared_edge_vertices := 0
 var _started := false
 var _enabled := false
 var _bound := false
@@ -524,12 +525,47 @@ func _insert_surface(node: MeshInstance3D, allow_wait := false) -> bool:
 			optics=[pane.albedo_color.a,pane.get_meta("cluster_ray_tint",Color.WHITE),pane.get_meta("cluster_ray_ior"),pane.get_meta("cluster_ray_thickness",0.01),pane.get_meta("cluster_ray_volume",false)]
 		_uploads[slot.id].append(optics)
 		_uploads[slot.id].append(group>0)
+	if group>0 or glass:
+		_share_edges(slots)
 	_live_slots[node.get_instance_id()]=slots
 	if primary:
 		_show_entry(_instances[slots[0].index],_enabled)
 	discovered_meshes+=1
 	slot_activations+=slots.size()
 	return true
+
+# Average the displacement vector across every occurrence of a position.
+# Different UV charts, hard normals and split levels still get one endpoint.
+# Interior texels remain GPU sampled. Only build this table on insertion.
+func _share_edges(slots: Array):
+	var sums := {}
+	var uses := {}
+	for slot in slots:
+		var u: Array=_uploads[slot.id]
+		var field: Image=u[3]
+		for i in u[0].size():
+			var point: Vector3=u[0][i]
+			var offset := Vector3.ZERO
+			if field:
+				var uv: Vector2=u[2][i]
+				var x := clampi(floori(fposmod(uv.x,1.0)*256.0),0,255)
+				var y := clampi(floori(fposmod(uv.y,1.0)*256.0),0,255)
+				var value := field.get_pixel(x*field.get_width()/256,y*field.get_height()/256).r
+				if is_finite(value):
+					offset=u[1][i].normalized()*clampf(value,0,1)*float(u[4])
+			sums[point]=sums.get(point,Vector3.ZERO)+offset
+			uses[point]=uses.get(point,0)+1
+	for point in sums:
+		sums[point]/=float(uses[point])
+		if uses[point]>1 and not sums[point].is_zero_approx():
+			shared_edge_vertices+=1
+	for slot in slots:
+		var u: Array=_uploads[slot.id]
+		var offsets := PackedVector3Array()
+		offsets.resize(u[0].size())
+		for i in offsets.size():
+			offsets[i]=sums[u[0][i]]
+		u.append(offsets)
 
 # Share readback and mip generation across sections in one upload batch.
 # A new batch takes a new snapshot so a reused Texture2D can change.
@@ -1134,7 +1170,10 @@ func _prepare():
 	if _instances.is_empty():
 		return
 	var dims := get_viewport().get_visible_rect().size
-	_resolution = Vector2i((dims*clampf(resolution_scale,0.1,2047.0/maxf(dims.x,dims.y))).ceil())
+	# Dispatches are bounded by pixel count. Preserve native 2560x1440.
+	var scale := minf(clampf(resolution_scale,0.1,1.0),4096.0/maxf(dims.x,dims.y))
+	scale=minf(scale,sqrt(4194240.0/maxf(1.0,dims.x*dims.y)))
+	_resolution=Vector2i((dims*scale).floor()).maxi(1)
 	_camera=get_viewport().get_camera_3d()
 	var has_world_effects := false
 	if native_composition:
@@ -1317,7 +1356,8 @@ func _render(camera: Transform3D, fov: float, error: float, light: Vector3, powe
 		_gpu.upload_surface(id,PackedVector3Array(),PackedVector3Array(),PackedVector2Array(),null,0.0,0.0)
 	for id in uploads:
 		var u: Array=uploads[id]
-		if not _gpu.upload_surface(id,u[0],u[1],u[2],u[3],u[4],u[5]):
+		var edges: PackedVector3Array=u[20] if u.size()>20 else PackedVector3Array()
+		if not _gpu.upload_surface(id,u[0],u[1],u[2],u[3],u[4],u[5],edges):
 			push_error("Dynamic ray surface upload failed")
 			changes[id]=false
 			continue
