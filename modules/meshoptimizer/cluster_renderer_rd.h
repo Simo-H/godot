@@ -262,6 +262,9 @@ class ClusterRendererRD : public RefCounted {
 	uint32_t uploads = 0, evictions = 0, resident = 0;
 	void feedback(PackedByteArray p_bytes, int64_t p_generation);
 	void stream();
+	void update_pressure();
+	uint32_t configured_slots = 0, headroom_mb = 0, heap_budget_mb = 0, transitions = 0;
+	bool pressure = false, budget_supported = false, budget_checked = false;
 	void draw(const Push &p_view, bool p_first);
 	uint32_t frame = 0, width = 0, height = 0, card_texels = 0;
 	bool ready = false;
@@ -313,7 +316,7 @@ public:
 	void set_texture(int p_id, const Ref<Image> &p_image);
 	void set_budget(int p_triangles);
 	void set_live_budget(int p_triangles, int p_split, int p_retention);
-	void set_features(int p_mask) { feature_mask = p_mask & 255; }
+	void set_features(int p_mask) { feature_mask = p_mask & 2047; }
 	RID get_depth() const { return ready ? depth_out : RID(); }
 	void set_material(int p_id, Color p_color, Color p_emission, float p_roughness);
 	void set_offset(int p_id, Vector3 p_offset);

@@ -256,3 +256,20 @@ Look for PASS and exit code 0. GPU tests overwrite demo/hybrid.png and demo/fall
 | Headless, disk and memory | 6,908 | 2,044 | 0 | 6,908 | 5,884 |
 
 Both paths built 255 pages. Counts depend on viewport dimensions. See demo.log and editor-test.log. For licenses see ../LICENSE.txt and ../COPYRIGHT.txt.
+
+
+### Residency, startup and dense lighting
+
+ClusterLayer enables adaptive_residency by default (set_features bit 8, value 256). On Vulkan devices supporting VK_EXT_memory_budget it samples the largest device-local heap every 30 frames. Available budget below 512 MiB selects the small profile. Recovery requires at least 1,024 MiB. Other drivers retain configured limits. Set low_memory (bit 10, value 1024) to force the small profile independently of telemetry.
+
+The small profile keeps all roots and admitted base triangles. It halves the raster refinement ceiling and spare live subdivision allowance, quarters physical texture slots (minimum one), limits reads to four tiles per batch and releases idle ray buffers. Changing atlas size invalidates page addresses and old asynchronous feedback. Fallback colors can appear until fresh pages arrive. The raster backing buffers, ray cut and screen histories remain allocated. This is pressure relief, not an out-of-memory guarantee. Counters 116 through 119 report heap budget and headroom in MiB, small profile active and profile transitions. A zero budget means no measurement.
+
+Add representative BaseMaterial3D resources to preload_materials before attaching the layer. A separate 32 × 32 viewport draws them once using the viewport MSAA setting. prewarmed_materials counts submitted draws. Variants involving different vertex formats, rendering passes and driver caches may still compile later.
+
+For dense scenes opt into fast_lighting (bit 9, value 512). With temporal history enabled, surfaces with roughness at least 0.6 and clearcoat below 0.05 reuse reprojected reflections for at most three consecutive frames. Invalid links trace immediately. Rapid changes in reflected objects can lag. Fast lighting uses eight soft-shadow filter taps and 16 initial edge probe rays. High variance still triggers 32 rays. With temporal filtering, the diffuse fallback uses six samples per pixel. This can add noise near edges. This mode also skips optional lighting and temporal counters. Set inspect_frame before initialization for full tracing and diagnostics. Both modes coalesce bilinear texture requests and leave the primary rendering resolution unchanged.
+
+Run the maps test with --pressure to exercise a 128 to 32 slot transition and recovery on the same scene, including texture replacement, page streaming and prewarm submission.
+
+### Distribution
+
+Keep the engine [MIT notice](../LICENSE.txt) and [third-party notices](../COPYRIGHT.txt) with binary distributions. Check additional dependencies and game content separately. See [Godot's distribution guidance](https://docs.godotengine.org/en/stable/about/complying_with_licenses.html).

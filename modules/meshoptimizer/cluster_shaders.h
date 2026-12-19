@@ -613,6 +613,9 @@ vec4 decode_sample(uvec2 encoded) {
 }
 layout(std430,binding=4) readonly buffer Pages { Triangle pages[]; };
 layout(std430,binding=5) buffer Stats { uint counts[]; };
+void record_stat(int index,uint amount) {
+	if((uint(v.light.w)&512u)==0u) atomicAdd(counts[index],amount);
+}
 layout(std430,binding=6) readonly buffer Objects { Material objects[]; };
 layout(std430,binding=7) buffer LastFrame { vec4 points[]; };
 layout(binding=8,rgba32f) uniform writeonly image2D velocity;
@@ -686,7 +689,7 @@ void main() {
 	uint src=uint(uv.x)+uint(uv.y)*uint(size.x)+(1u-(v.frame&1u))*total;
 	vec4 old=position[src];
 	if(old.w!=key || distance(old.xyz,before)>max(0.001,1.8*q.z/v.eye.w)) {
-		atomicAdd(counts[29],1u);
+		record_stat(29,1u);
 		return;
 	}
 	imageStore(velocity,p,vec4(speed,float(src+1u),1.));
@@ -702,7 +705,7 @@ void main() {
 	vec4 h=decode_sample(samples[src]);
 	float n=min(12.,h.a+1.);
 	samples[dst]=encode_sample(mix(clamp(h.rgb,lo,hi),color,1./n),n);
-	atomicAdd(counts[28],1u);
+	record_stat(28,1u);
 }
 )glsl";
 
@@ -716,6 +719,9 @@ layout(binding=3) uniform accelerationStructureEXT scene;
 layout(binding=4,rgba32f) uniform readonly image2D visibility;
 layout(binding=5,rgba8) uniform writeonly image2D result;
 layout(std430,binding=6) buffer Stats { uint counts[]; };
+void record_stat(int index,uint amount) {
+	if((uint(v.light.w)&512u)==0u) atomicAdd(counts[index],amount);
+}
 layout(binding=7,rgba16f) uniform image2D diffuse;
 layout(std430,binding=8) readonly buffer RasterPages { Triangle raster_tri[]; };
 layout(std430,binding=9) readonly buffer Atlas { uint pixels[]; };
@@ -766,12 +772,12 @@ Triangle surface_at(uint idx) {
 	t.p[0].w=float(ref.y);
 	return t;
 }
-vec3 texel(Material m,ivec2 p) {
+vec3 texel(Material m,ivec2 p,bool request_page) {
 	ivec2 size=ivec2(m.tex.yz);
 	p=(p+size)%size;
 	if(m.tex.w!=0u) {
 		uint id=m.tex.x+uint((p.y/64)*((size.x+63)/64)+p.x/64);
-		if(v.mode!=0u || (uint(v.light.w)&128u)!=0u) atomicOr(demand[id],1u);
+		if(request_page) atomicOr(demand[id],1u);
 		uvec2 entry=tile[id];
 		uint c=entry.y;
 		if(entry.x!=0u) c=pixels[entry.x+uint((p.y%64)*64+p.x%64)];
@@ -784,7 +790,13 @@ vec3 bilinear(Material m,vec2 uv) {
 	vec2 at=fract(uv)*vec2(m.tex.yz)-0.5;
 	ivec2 p=ivec2(floor(at));
 	vec2 f=fract(at);
-	return mix(mix(texel(m,p),texel(m,p+ivec2(1,0)),f.x),mix(texel(m,p+ivec2(0,1)),texel(m,p+1),f.x),f.y);
+	// The diffuse pass repeats the final pass material footprint. Issue
+	// feedback once per distinct page, including wrapped NPOT edges.
+	bool request_page=v.mode!=4u && (v.mode!=0u || (uint(v.light.w)&128u)!=0u);
+	bool edge_x=(p.x&63)==63 || p.x+1==int(m.tex.y);
+	bool edge_y=(p.y&63)==63 || p.y+1==int(m.tex.z);
+	return mix(mix(texel(m,p,request_page),texel(m,p+ivec2(1,0),request_page && edge_x),f.x),
+			mix(texel(m,p+ivec2(0,1),request_page && edge_y),texel(m,p+1,request_page && edge_x && edge_y),f.x),f.y);
 }
 void next_level(inout Material m) {
 	uvec2 tiles=(m.tex.yz+63u)/64u;
@@ -1177,16 +1189,17 @@ float penumbra(vec2 uv,vec3 s,vec3 normal,float scale,uint level,float tangent) 
 	float radius=min(10.,scale*tangent*separation/max(hits,1.));
 	if(radius<0.75) return -1.;
 	float covered=0.,valid=0.;
-	for(int j=0;j<16;j++) {
+	int taps=(uint(v.light.w)&512u)!=0u ? 8 : 16;
+	for(int j=0;j<taps;j++) {
 		float a=float(j)*2.399963;
-		ivec2 tex=ivec2(round(uv+radius*sqrt((float(j)+0.5)/16.)*vec2(cos(a),sin(a))));
+		ivec2 tex=ivec2(round(uv+radius*sqrt((float(j)+0.5)/float(taps))*vec2(cos(a),sin(a))));
 		float z;
 		if(!read_depth(tex,level,z)) continue;
 		valid+=1.;
 		if(z>s.z+dot(slope,vec2(tex)-uv)+0.012) covered+=1.;
 	}
 	if(valid<4.) return -1.;
-	atomicAdd(counts[46],1u);
+	record_stat(46,1u);
 	return covered/valid;
 }
 float shadowed(int light,vec3 p,vec3 n,vec3 d,float dist) {
@@ -1212,12 +1225,12 @@ float shadowed(int light,vec3 p,vec3 n,vec3 d,float dist) {
 				if(depth+0.012<receiver) blocked+=w.x*w.y;
 			}
 			if(weight>0.) {
-				atomicAdd(counts[lights[light].power.w==2.?52:51],1u);
-				atomicAdd(counts[34],1u);
-				if(bank>0u) atomicAdd(counts[45],1u);
+				record_stat(lights[light].power.w==2.?52:51,1u);
+				record_stat(34,1u);
+				if(bank>0u) record_stat(45,1u);
 				return blocked/weight;
 			}
-			atomicAdd(counts[35],1u);
+			record_stat(35,1u);
 			return trace_ray(p+n*0.008,d,dist-0.005)>=0?1.:0.;
 		}
 		uint level=shadow_level(p);
@@ -1234,8 +1247,8 @@ float shadowed(int light,vec3 p,vec3 n,vec3 d,float dist) {
 			if(lights[light].direction.w>0.) {
 				float soft=penumbra(uv,s,normal,scale,level,lights[light].direction.w);
 				if(soft>=0.) {
-					atomicAdd(counts[34],1u);
-					if(bank>0u) atomicAdd(counts[45],1u);
+					record_stat(34,1u);
+					if(bank>0u) record_stat(45,1u);
 					return soft;
 				}
 			}
@@ -1252,12 +1265,12 @@ float shadowed(int light,vec3 p,vec3 n,vec3 d,float dist) {
 				if(uintBitsToFloat(physical[idx])>z+0.012) blocked+=w.x*w.y;
 			}
 			if(weight>0.) {
-				atomicAdd(counts[34],1u);
-				if(bank>0u) atomicAdd(counts[45],1u);
+				record_stat(34,1u);
+				if(bank>0u) record_stat(45,1u);
 				return blocked/weight;
 			}
 		}
-		atomicAdd(counts[35],1u);
+		record_stat(35,1u);
 	}
 	return trace_ray(p+n*0.008,d,dist-0.005)>=0?1.:0.;
 }
@@ -1355,7 +1368,7 @@ void update_world(uint i,uint slot) {
 	bool keep=false;
 	if(v.mode==9u) keep=all(equal(volume[id].anchor.xyz,anchor));
 	if(keep && ((id^(id>>4u)^(id>>7u))&7u)!=(v.frame&7u)) {
-		atomicAdd(counts[43],1u);
+		record_stat(43,1u);
 		return;
 	}
 	volume[id].anchor=vec4(anchor,1.);
@@ -1371,7 +1384,7 @@ void update_world(uint i,uint slot) {
 		if(keep) energy=mix(volume[id].lobe[k].rgb,energy,0.45);
 		volume[id].lobe[k]=vec4(energy,1.);
 	}
-	atomicAdd(counts[42],1u);
+	record_stat(42,1u);
 }
 vec3 gather_level(vec3 p,vec3 n,vec3 local,uint level) {
 	float spacing=float(2u<<(level*2u));
@@ -1396,8 +1409,8 @@ vec3 gather_level(vec3 p,vec3 n,vec3 local,uint level) {
 		total+=weight;
 	}
 	if(total<0.01) return local;
-	atomicAdd(counts[44],1u);
-	atomicAdd(counts[48u+level],1u);
+	record_stat(44,1u);
+	record_stat(48+int(level),1u);
 	return mix(local,result/total,min(0.45,total));
 }
 vec3 world_gather(vec3 p,vec3 n,vec3 local) {
@@ -1430,7 +1443,7 @@ void main() {
 		if(i<min(tiles_per_frame,counts[33])) {
 			uint src=previous_page(physical[pool_base()+i]);
 			physical[pool_base()+tiles_per_frame+i]=src;
-			atomicAdd(counts[src==0u?41:40],1u);
+			record_stat(src==0u?41:40,1u);
 		}
 		return;
 	}
@@ -1499,7 +1512,7 @@ void main() {
 		}
 		write_card(i,start+cell,slot,vec4(min(radiance,vec3(32.0)),1.0));
 		}
-		atomicAdd(counts[5],1u);
+		record_stat(5,1u);
 		return;
 	}
 	ivec2 size=imageSize(visibility);
@@ -1522,7 +1535,7 @@ void main() {
 		}
 		vec3 energy=vec3(0);
 		float mean=0.,square=0.;
-		int rays=edge?24:8;
+		int rays=edge?((uint(v.light.w)&512u)!=0u?16:24):8;
 		for(int j=0;j<32;j++) {
 			if(j==8 && square/8.-mean*mean/64.>0.02) rays=32;
 			if(j>=rays) break;
@@ -1533,16 +1546,16 @@ void main() {
 			float l=dot(sample_light,vec3(.2126,.7152,.0722));
 			mean+=l; square+=l*l;
 			energy+=sample_light;
-			if(hit>=0) atomicAdd(counts[6],1u);
+			if(hit>=0) record_stat(6,1u);
 		}
 		field[i].point=vec4(g.xyz,tol);
 		field[i].normal=vec4(n,edge?1.:0.);
 		vec3 irradiance=energy/float(rays);
 		if((uint(v.light.w)&32u)!=0u) irradiance=world_gather(g.xyz,n,irradiance);
 		field[i].radiance=vec4(irradiance,1.);
-		atomicAdd(counts[36],1u);
-		atomicAdd(counts[37],uint(rays));
-		if(rays>8) atomicAdd(counts[38],1u);
+		record_stat(36,1u);
+		record_stat(37,uint(rays));
+		if(rays>8) record_stat(38,1u);
 		return;
 	}
 	if(i>=uint(size.x*size.y)) return;
@@ -1553,7 +1566,9 @@ void main() {
 	Material m=mat[uint(s.p[0].w)];
 	s=transform_triangle(m,s);
 	vec3 p=g.xyz, view=normalize(v.eye.xyz-p);
-	m=textured(m,s,coordinates(s,p));
+	// Diffuse tracing only needs the shading normal. Material graphs
+	// can modify it, but plain albedo and ORM samples cannot.
+	if(v.mode!=4u || m.maps[0].w!=0u) m=textured(m,s,coordinates(s,p));
 	vec3 n=mapped_normal(m,s,p,normal_at(s,p));
 	if(dot(n,view)<0.0) n=-n;
 	vec3 o=p+n*0.012;
@@ -1583,20 +1598,22 @@ void main() {
 			}
 			if(sum>0.1) {
 				imageStore(diffuse,pixel,vec4(gi/sum,2));
-				atomicAdd(counts[39],1u);
+				record_stat(39,1u);
 				return;
 			}
 			gi=vec3(0);
 		}
 		uint hsh=i*747796405u+2891336453u;
 		hsh=((hsh>>((hsh>>28u)+4u))^hsh)*277803737u;
-		for (int k=0;k<12;k++) {
-			vec3 d=diffuse_sample(n,hsh,uint(k),12.);
+		// Only reduce fallback strata when the temporal filter is active.
+		int strata=(uint(v.light.w)&516u)==516u ? 6 : 12;
+		for (int k=0;k<strata;k++) {
+			vec3 d=diffuse_sample(n,hsh,uint(k),float(strata));
 			int h=trace_ray(o,d,1000.0);
-			if(h>=0) atomicAdd(counts[6],1u);
+			if(h>=0) record_stat(6,1u);
 			gi+=lookup(h,slot);
 		}
-		imageStore(diffuse,pixel,vec4(gi/12.0,1));
+		imageStore(diffuse,pixel,vec4(gi/float(strata),1));
 		return;
 	}
 	vec3 color=direct_light(p,n,m,view);
@@ -1618,93 +1635,109 @@ void main() {
 			total+=weight;
 		}
 		gi/=max(total,0.001);
-		float hit_t;
-		vec3 direction=reflect(-view,n);
-		vec3 ray_start=o;
-		vec3 throughput=vec3(1.);
-		glass_path=/*GLASS*/;
-		int reflected=query_hit(ray_start,direction,1000.0,hit_t);
-		// Parallel dielectric slab. The second interface restores the
-		// incident direction but shifts the exit point along the refracted ray.
-		uint media[4];
-		int depth=0;
-		if(/*GLASS*/) for(int pane=0;pane<12 && reflected>=0;pane++) {
-			if(depth>0) {
-				uint medium=media[depth-1];
-				throughput*=pow(vec3(mask_data[medium+6u],mask_data[medium+7u],mask_data[medium+8u]),vec3(hit_t));
-			}
-			uint addr=uint(mask_data[hit_instance]);
-			if(addr==0u || mask_data[addr+4u]==0.) break;
-			float ior=mask_data[addr+4u];
-			Triangle sheet=transform_triangle(mat[hit_instance],ray_face(uint(reflected)));
-			vec3 front=ray_start+direction*hit_t;
-			vec3 normal=normal_at(sheet,front);
-			if(dot(normal,direction)>0.) normal=-normal;
-			if(mask_data[addr+5u]<0.) {
-				bool exiting=depth>0 && media[depth-1]==addr;
-				if(!exiting && depth>=4) break;
-				float from=depth==0?1.:mask_data[media[depth-1]+4u];
-				float to=exiting?(depth==1?1.:mask_data[media[depth-2]+4u]):ior;
-				vec3 bent=refract(direction,normal,from/to);
-				if(dot(bent,bent)<0.00001) {
-					direction=reflect(direction,normal);
-				} else {
-					float ci=max(0.0001,-dot(normal,direction)), ct=max(0.0001,-dot(normal,bent));
-					float rs=(from*ci-to*ct)/(from*ci+to*ct);
-					float rp=(to*ci-from*ct)/(to*ci+from*ct);
-					throughput*=1.-0.5*(rs*rs+rp*rp);
-					if(exiting) depth--;
-					else media[depth++]=addr;
-					direction=bent;
+		// History links have already passed the object and depth tests.
+		// Bound reuse even when motion follows the rotating refresh pattern.
+		bool temporal=(uint(v.light.w)&4u)!=0u;
+		uint dst=i+(v.frame&1u)*uint(size.x*size.y);
+		uint link=temporal ? uint(imageLoad(velocity,pixel).z) : 0u;
+		bool reuse=(uint(v.light.w)&512u)!=0u && link!=0u && m.color.w>=0.6 && m.pbr.z<0.05 &&
+				((uint(pixel.x/8)+2u*uint(pixel.y/8)+v.frame)&3u)!=0u;
+		uvec2 prior=uvec2(0);
+		if(reuse) {
+			prior=reflected_light[link-1u];
+			reuse=(prior.y>>24u)<3u;
+		}
+		vec3 spec;
+		if(reuse) {
+			spec=decode_reflection(prior.x);
+			reflected_light[dst]=uvec2(prior.x,prior.y+0x1000000u);
+		} else {
+			float hit_t;
+			vec3 direction=reflect(-view,n);
+			vec3 ray_start=o;
+			vec3 throughput=vec3(1.);
+			glass_path=/*GLASS*/;
+			int reflected=query_hit(ray_start,direction,1000.0,hit_t);
+			// Parallel dielectric slab. The second interface restores the
+			// incident direction but shifts the exit point along the refracted ray.
+			uint media[4];
+			int depth=0;
+			if(/*GLASS*/) for(int pane=0;pane<12 && reflected>=0;pane++) {
+				if(depth>0) {
+					uint medium=media[depth-1];
+					throughput*=pow(vec3(mask_data[medium+6u],mask_data[medium+7u],mask_data[medium+8u]),vec3(hit_t));
 				}
-				ray_start=front;
+				uint addr=uint(mask_data[hit_instance]);
+				if(addr==0u || mask_data[addr+4u]==0.) break;
+				float ior=mask_data[addr+4u];
+				Triangle sheet=transform_triangle(mat[hit_instance],ray_face(uint(reflected)));
+				vec3 front=ray_start+direction*hit_t;
+				vec3 normal=normal_at(sheet,front);
+				if(dot(normal,direction)>0.) normal=-normal;
+				if(mask_data[addr+5u]<0.) {
+					bool exiting=depth>0 && media[depth-1]==addr;
+					if(!exiting && depth>=4) break;
+					float from=depth==0?1.:mask_data[media[depth-1]+4u];
+					float to=exiting?(depth==1?1.:mask_data[media[depth-2]+4u]):ior;
+					vec3 bent=refract(direction,normal,from/to);
+					if(dot(bent,bent)<0.00001) {
+						direction=reflect(direction,normal);
+					} else {
+						float ci=max(0.0001,-dot(normal,direction)), ct=max(0.0001,-dot(normal,bent));
+						float rs=(from*ci-to*ct)/(from*ci+to*ct);
+						float rp=(to*ci-from*ct)/(to*ci+from*ct);
+						throughput*=1.-0.5*(rs*rs+rp*rp);
+						if(exiting) depth--;
+						else media[depth++]=addr;
+						direction=bent;
+					}
+					ray_start=front;
+					reflected=query_hit(ray_start,direction,1000.0,hit_t);
+					continue;
+				}
+				vec3 inside=refract(direction,normal,1./ior);
+				float cos_i=clamp(-dot(normal,direction),0.,1.);
+				float cos_t=max(0.001,-dot(inside,normal));
+				float travel=mask_data[addr+5u]/cos_t;
+				vec3 tint=vec3(mask_data[addr+6u],mask_data[addr+7u],mask_data[addr+8u]);
+				float rs=(cos_i-ior*cos_t)/(cos_i+ior*cos_t);
+				float rp=(ior*cos_i-cos_t)/(ior*cos_i+cos_t);
+				float trans=1.-0.5*(rs*rs+rp*rp);
+				throughput*=trans*trans*pow(tint,vec3(travel));
+				ray_start=front+inside*travel;
 				reflected=query_hit(ray_start,direction,1000.0,hit_t);
-				continue;
 			}
-			vec3 inside=refract(direction,normal,1./ior);
-			float cos_i=clamp(-dot(normal,direction),0.,1.);
-			float cos_t=max(0.001,-dot(inside,normal));
-			float travel=mask_data[addr+5u]/cos_t;
-			vec3 tint=vec3(mask_data[addr+6u],mask_data[addr+7u],mask_data[addr+8u]);
-			float rs=(cos_i-ior*cos_t)/(cos_i+ior*cos_t);
-			float rp=(ior*cos_i-cos_t)/(ior*cos_i+cos_t);
-			float trans=1.-0.5*(rs*rs+rp*rp);
-			throughput*=trans*trans*pow(tint,vec3(travel));
-			ray_start=front+inside*travel;
-			reflected=query_hit(ray_start,direction,1000.0,hit_t);
-		}
-		glass_path=false;
-		uint mirror_instance=hit_instance;
-		if(reflected>=0) atomicAdd(counts[7],1u);
-		vec3 spec=lookup(reflected,slot);
-		if(reflected>=0) {
-			Triangle hit_surface=ray_face(uint(reflected));
-			Material hit_material=mat[hit_instance];
-			if(hit_material.maps[0].w!=0u) atomicAdd(counts[53],1u);
-			vec3 hit_p=ray_start+direction*hit_t;
-			hit_surface=transform_triangle(hit_material,hit_surface);
-			hit_material=textured(hit_material,hit_surface,coordinates(hit_surface,hit_p));
-			vec3 hit_n=mapped_normal(hit_material,hit_surface,hit_p,normal_at(hit_surface,hit_p));
-			if(dot(hit_n,direction)>0.0) hit_n=-hit_n;
-			vec3 hit_light=direct_light(hit_p,hit_n,hit_material,-direction);
-			hit_light=shade_hit(mirror_instance,hit_surface,hit_material,coordinates(hit_surface,hit_p),hit_p,hit_n,-direction,hit_light,true);
-			spec=mix(hit_light,spec,0.06);
-		}
-		spec*=throughput;
-		if((uint(v.light.w)&4u)!=0u) {
-			uint dst=i+(v.frame&1u)*uint(size.x*size.y);
-			uint link=uint(imageLoad(velocity,pixel).z);
-			float tag=reflected>=0 ? float(1u+((uint(reflected)^mirror_instance*2654435761u)&0x7fffffu)) : 0.;
-			if(link!=0u && reflected>=0) {
-				uvec2 packed_history=reflected_light[link-1u];
-				vec4 old=vec4(decode_reflection(packed_history.x),uintBitsToFloat(packed_history.y));
-				if(old.w==tag) {
-					vec3 bound=0.06+0.35*spec;
-					spec=mix(spec,clamp(old.rgb,spec-bound,spec+bound),0.75);
-					atomicAdd(counts[30],1u);
-				} else atomicAdd(counts[31],1u);
+			glass_path=false;
+			uint mirror_instance=hit_instance;
+			if(reflected>=0) record_stat(7,1u);
+			spec=lookup(reflected,slot);
+			if(reflected>=0) {
+				Triangle hit_surface=ray_face(uint(reflected));
+				Material hit_material=mat[hit_instance];
+				if(hit_material.maps[0].w!=0u) record_stat(53,1u);
+				vec3 hit_p=ray_start+direction*hit_t;
+				hit_surface=transform_triangle(hit_material,hit_surface);
+				hit_material=textured(hit_material,hit_surface,coordinates(hit_surface,hit_p));
+				vec3 hit_n=mapped_normal(hit_material,hit_surface,hit_p,normal_at(hit_surface,hit_p));
+				if(dot(hit_n,direction)>0.0) hit_n=-hit_n;
+				vec3 hit_light=direct_light(hit_p,hit_n,hit_material,-direction);
+				hit_light=shade_hit(mirror_instance,hit_surface,hit_material,coordinates(hit_surface,hit_p),hit_p,hit_n,-direction,hit_light,true);
+				spec=mix(hit_light,spec,0.06);
 			}
-			reflected_light[dst]=uvec2(encode_reflection(spec),floatBitsToUint(tag));
+			spec*=throughput;
+			if((uint(v.light.w)&4u)!=0u) {
+				uint tag=reflected>=0 ? 1u+((uint(reflected)^mirror_instance*2654435761u)&0x7fffffu) : 0u;
+				if(link!=0u && reflected>=0) {
+					uvec2 packed_history=reflected_light[link-1u];
+					vec3 old=decode_reflection(packed_history.x);
+					if((packed_history.y&0xffffffu)==tag) {
+						vec3 bound=0.06+0.35*spec;
+						spec=mix(spec,clamp(old.rgb,spec-bound,spec+bound),0.75);
+						record_stat(30,1u);
+					} else record_stat(31,1u);
+				}
+				reflected_light[dst]=uvec2(encode_reflection(spec),tag);
+			}
 		}
 		float fresnel=0.04+0.96*pow(1.0-clamp(dot(view,n),0.0,1.0),5.0);
 		color+=m.color.rgb*gi*0.68*m.emission.w*(1.0-m.pbr.x);

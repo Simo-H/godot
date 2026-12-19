@@ -41,7 +41,14 @@ var _control_budget := 0
 var _retired_slots := {}
 var _warm_materials := {}
 var _primitive_arrays := {}
-## Keep frequently spawned material variants compiled for this layer's lifetime.
+## Sample Vulkan heap budgets and reduce cache sizes under pressure.
+@export var adaptive_residency := true
+## Keep the small residency profile even on devices without heap telemetry.
+@export var low_memory := false
+## Reproject rough reflections for up to three frames and omit trace diagnostics.
+@export var fast_lighting := false
+var prewarmed_materials := 0
+## Draw these variants once in an isolated viewport before gameplay.
 @export var preload_materials: Array[BaseMaterial3D]=[]
 ## Limit new runtime mesh registrations per frame. Zero drains immediately.
 ## Pending meshes stay in Forward+ until their complete set of slots is ready.
@@ -288,10 +295,34 @@ void fragment() {
 }
 """
 
-func _ready():
+func _warm_pipelines():
+	if preload_materials.is_empty():
+		return
+	# Exercise the real spatial shader variants without touching scene
+	# registration, depth, lighting, or the gameplay camera.
+	var target := SubViewport.new()
+	target.size=Vector2i(32,32)
+	target.own_world_3d=true
+	target.msaa_3d=get_viewport().msaa_3d
+	target.render_target_update_mode=SubViewport.UPDATE_ONCE
+	add_child(target)
+	var camera := Camera3D.new()
+	camera.position.z=2
+	target.add_child(camera)
+	var mesh := QuadMesh.new()
 	for material in preload_materials:
 		if material:
-			material.get_rid()
+			var draw := MeshInstance3D.new()
+			draw.add_to_group("cluster_exclude")
+			draw.mesh=mesh
+			draw.material_override=material
+			target.add_child(draw)
+	await RenderingServer.frame_post_draw
+	if is_instance_valid(target):
+		prewarmed_materials=target.get_child_count()-1
+		target.queue_free()
+
+func _ready():
 	set_process(false)
 	if not ClassDB.class_exists("ClusterRendererRD") or RenderingServer.get_rendering_device() == null:
 		return
@@ -299,6 +330,7 @@ func _ready():
 		_explicit_lights.assign(extra_lights)
 		get_tree().node_added.connect(_added)
 		get_tree().node_removed.connect(_removed)
+	_warm_pipelines()
 	_prepare.call_deferred()
 
 func _added(node: Node):
@@ -879,6 +911,7 @@ func _prepare():
 	scene_builds+=1
 	_gpu = ClassDB.instantiate("ClusterRendererRD")
 	var features := 7 | (128 if extra_gi_bounce else 0) | (8 if virtual_sun_shadows or virtual_local_shadows else 0) | (16 if adaptive_probes or world_radiance else 0) | (32 if world_radiance else 0)
+	features |= (256 if adaptive_residency else 0) | (512 if fast_lighting and not inspect_frame else 0) | (1024 if low_memory else 0)
 	_gpu.set_features(features)
 	if not _gpu.set_shadow_capacity(shadow_pages):
 		push_warning("Shadow capacity must be a power of two from 256 to 8192.")

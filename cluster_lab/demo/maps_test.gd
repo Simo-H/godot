@@ -1,6 +1,7 @@
 extends Node3D
 
 var layer := preload("res://addons/cluster_renderer/cluster_layer.gd").new()
+var pressure := OS.get_cmdline_user_args().has("--pressure")
 var mixed := OS.get_cmdline_user_args().has("--mixed-maps")
 var frame := 0
 var good := true
@@ -51,6 +52,9 @@ func _ready():
 		add_child(backdrop)
 	spawn(0)
 	layer.inspect_frame=true
+	layer.adaptive_residency=not pressure
+	layer.low_memory=pressure
+	layer.preload_materials.append(paint)
 	layer.automatic_scene=true
 	# Reserve over one million logical triangles while only rendering a
 	# few hundred. This previously exhausted the static scene budget.
@@ -67,20 +71,25 @@ func _process(_delta):
 	if frame not in [30,60,90,120,150]:
 		return
 	var c := layer.last_stats
-	if c.size()<103:
+	if c.size()<120:
 		print("MAPS FAIL")
 		get_tree().quit(1)
 		return
 	var image := get_viewport().get_texture().get_image()
 	var color := image.get_pixelv(image.get_size()/2)
-	print("maps frame=",frame," color=",color," uploads=",c[28]," mip=",c[32]," ORM/normal=",c.slice(36,38)," memory=",c.slice(95,99))
+	print("maps frame=",frame," color=",color," uploads=",c[28]," mip=",c[32]," ORM/normal=",c.slice(36,38)," memory=",c.slice(95,99)," heap=",c.slice(116,120))
 	good=good and layer.is_native() and layer.scene_builds==1
 	if frame<150:
-		good=good and c[82]==1064960 and c[89]<=256 and c[96]==3 and c[97]==81 and c[98]==128 and c[36]>0 and c[37]>0 and c[32]>0
+		good=good and c[82]==1064960 and c[89]<=256 and c[96]==3 and c[97]==81 and c[98]==(32 if c[118]==1 else 128) and c[36]>0 and c[37]>0 and c[32]>0
 		good=good and (color.b>color.r+0.3 if frame==120 else color.r>color.b+0.3)
 	match frame:
 		30:
+			good=good and layer.prewarmed_materials==1
 			first_uploads=c[28]
+			if pressure:
+				good=good and c[118]==1 and c[119]==1 and c[98]==32
+				# Recover into fast lighting while retaining test readback.
+				RenderingServer.call_on_render_thread(layer._gpu.set_features.bind(7 | 512))
 			panels.pop_back().queue_free()
 		60:
 			# A new snapshot of the same texture must not recolor the resident panel.
@@ -90,10 +99,12 @@ func _process(_delta):
 			panels.pop_back().queue_free()
 			spawn(0)
 		120:
+			if pressure:
+				good=good and c[118]==0 and c[119]==2 and c[98]==128
 			good=good and c[28]>first_uploads and c[99]==6 and c[102]==0
 			panels.pop_back().queue_free()
 		150:
-			good=good and c[95]==0 and c[96]==0 and c[97]==0 and c[98]==(128 if mixed else 0) and layer._live_images.is_empty()
+			good=good and c[95]==0 and c[96]==0 and c[97]==0 and c[98]==((32 if c[118]==1 else 128) if mixed else 0) and layer._live_images.is_empty()
 			if mixed:
 				good=good and color.g>color.r+0.3 and color.g>color.b+0.3
 			print("MAPS PASS" if good else "MAPS FAIL")

@@ -4,6 +4,10 @@
 #include "core/io/compression.h"
 #include "core/object/worker_thread_pool.h"
 #include "virtual_mesh_3d.h"
+#ifdef VULKAN_ENABLED
+#include "core/os/os.h"
+#include "drivers/vulkan/godot_vulkan.h"
+#endif
 
 void ClusterRendererRD::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_ray_geometry", "id", "alpha", "opacity", "cutoff", "height", "scale"), &ClusterRendererRD::set_ray_geometry);
@@ -1380,6 +1384,59 @@ void ClusterRendererRD::finish_reads() {
 	reads.clear();
 }
 
+// Sample on the render thread. Never wait for GPU completion or assume a
+// device-local heap size is the application's current residency budget.
+void ClusterRendererRD::update_pressure() {
+	bool next = false;
+#ifdef VULKAN_ENABLED
+	if ((feature_mask & 256) && OS::get_singleton()->get_current_rendering_driver_name() == "vulkan") {
+		VkPhysicalDevice device = reinterpret_cast<VkPhysicalDevice>(RD::get_singleton()->get_driver_resource(RD::DRIVER_RESOURCE_PHYSICAL_DEVICE));
+		if (!budget_checked && device) {
+			uint32_t count = 0;
+			if (vkEnumerateDeviceExtensionProperties(device, nullptr, &count, nullptr) == VK_SUCCESS && count) {
+				Vector<VkExtensionProperties> extensions;
+				extensions.resize(count);
+				if (vkEnumerateDeviceExtensionProperties(device, nullptr, &count, extensions.ptrw()) == VK_SUCCESS) {
+					budget_checked = true;
+					for (const VkExtensionProperties &ext : extensions) {
+						if (strcmp(ext.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) == 0) {
+							budget_supported = true;
+						}
+					}
+				}
+			}
+		}
+		if (device && budget_supported) {
+			VkPhysicalDeviceMemoryBudgetPropertiesEXT info = {};
+			info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+			VkPhysicalDeviceMemoryProperties2 props = {};
+			props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
+			props.pNext = &info;
+			vkGetPhysicalDeviceMemoryProperties2(device, &props);
+			VkDeviceSize largest = 0;
+			for (uint32_t i = 0; i < props.memoryProperties.memoryHeapCount; ++i) {
+				const VkMemoryHeap &heap = props.memoryProperties.memoryHeaps[i];
+				if ((heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && heap.size > largest && info.heapBudget[i]) {
+					largest = heap.size;
+					heap_budget_mb = info.heapBudget[i] >> 20;
+					headroom_mb = (info.heapBudget[i] - MIN(info.heapUsage[i], info.heapBudget[i])) >> 20;
+					next = headroom_mb < (pressure ? 1024u : 512u);
+				}
+			}
+		}
+	}
+#endif
+	next |= (feature_mask & 1024) != 0;
+	if (pressure != next) {
+		pressure = next;
+		transitions++;
+		invalidate_plan();
+		if (!owners.is_empty()) {
+			maps_dirty = true;
+		}
+	}
+}
+
 void ClusterRendererRD::stream() {
 	if (task >= 0 && WorkerThreadPool::get_singleton()->is_task_completed(task)) {
 		finish_reads();
@@ -1409,7 +1466,7 @@ void ClusterRendererRD::stream() {
 			continue;
 		}
 		uint32_t pair_count = table[p.left].count + table[p.right].count;
-		if (used + pending + pair_count > capacity) {
+		if (used + pending + pair_count > (pressure ? capacity / 2 : capacity)) {
 			continue;
 		}
 		if (disk) {
@@ -1556,6 +1613,9 @@ void ClusterRendererRD::detail_feedback(PackedByteArray p_bytes, int64_t p_gener
 RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, Vector3 p_light, Color p_power, int p_mode) {
 	ERR_FAIL_COND_V(!ready || p_fov <= 0 || p_fov >= 179, RID());
 	RD *rd = RD::get_singleton();
+	if (frame % 30 == 0) {
+		update_pressure();
+	}
 	stream();
 	uint32_t args[56] = {};
 	args[55] = animated_copies;
@@ -1653,12 +1713,15 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 			refinement_budget -= entry.value.count;
 		}
 	}
+	if (pressure) {
+		refinement_budget /= 2;
+	}
 	uint32_t free_refinement = refinement_budget;
 	for (KeyValue<int, Patch> &item : patches) {
 		int id = item.key;
 		Patch &patch = item.value;
 		patch.batch_image.unref();
-		if (patch.idle_count && ++patch.idle_age > retain_frames) {
+		if (patch.idle_count && (pressure || ++patch.idle_age > retain_frames)) {
 			release_idle_ray(patch);
 		}
 		patch.requested = 0;
@@ -1696,12 +1759,12 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 		live_count += patch.requested;
 	}
 	quiet_frames = live_count <= live_capacity / 4 && live_capacity ? quiet_frames + 1 : 0;
-	if (live_count > live_capacity || quiet_frames > retain_frames) {
+	if (live_count > live_capacity || quiet_frames > (pressure ? 0u : retain_frames)) {
 		quiet_frames = 0;
 		uint32_t forecast = live_count;
 		// A burst of similarly sized patches should not force one rebind
 		// per growth step. Limit first-use headroom to 8192 triangles.
-		if (!live_capacity && retain_frames && live_count) {
+		if (!pressure && !live_capacity && retain_frames && live_count) {
 			forecast = MAX(forecast, MIN(control_capacity, 8192u));
 		}
 		uint32_t target = live_count ? MIN(MIN(live_limit, control_capacity), Math::next_power_of_2(forecast)) : 0;
@@ -2015,7 +2078,11 @@ PackedInt32Array ClusterRendererRD::counters() {
 	PackedByteArray bytes = RD::get_singleton()->buffer_get_data(commands);
 	PackedInt32Array stats;
 	ERR_FAIL_COND_V(bytes.size() != 224, stats);
-	stats.resize(116);
+	stats.resize(120);
+	stats.write[116] = heap_budget_mb;
+	stats.write[117] = headroom_mb;
+	stats.write[118] = pressure;
+	stats.write[119] = transitions;
 	stats.write[114] = idle_ray_faces;
 	stats.write[115] = reused_ray_buffers;
 	stats.write[111] = plan_frames;
@@ -2119,6 +2186,8 @@ void ClusterRendererRD::release() {
 	patch_builds = 0;
 	invalidate_plan();
 	plan_frames = plan_builds = plan_reads = reused_ray_buffers = 0;
+	pressure = budget_checked = budget_supported = false;
+	heap_budget_mb = headroom_mb = transitions = 0;
 	idle_tiles = quiet_frames = admitted = last_detail_frame = lod_updates = lod_discards = 0;
 	for (KeyValue<int, Patch> &item : patches) {
 		if (item.key < instances.size() && instances[item.key].blas.is_valid()) {
@@ -2604,7 +2673,7 @@ bool ClusterRendererRD::sync_maps() {
 	mip_levels.resize(count);
 	tile_channels.resize(count);
 	tile_bases.resize(count);
-	bool retain = !count && idle_tiles < retain_frames;
+	bool retain = !pressure && !count && idle_tiles < retain_frames;
 	if (count) {
 		idle_tiles = 0;
 	}
@@ -2622,6 +2691,18 @@ bool ClusterRendererRD::sync_maps() {
 		demand_buffer = rd->storage_buffer_create(size * 4);
 		after.push_back(table_buffer);
 		after.push_back(demand_buffer);
+	}
+	if (count && !owners.is_empty()) {
+		uint32_t target = pressure ? MAX(1u, configured_slots / 4) : configured_slots;
+		if (target != uint32_t(owners.size())) {
+			// The replacement atlas has no resident payloads. Invalidate
+			// every page and reject in-flight reads via the new tile epoch.
+			owners.resize(target);
+			owners.fill(-1);
+			for (int i = 0; i < count; ++i) {
+				tiles.write[i].slot = 0;
+			}
+		}
 	}
 	if (tile_slots != uint32_t(owners.size())) {
 		before.push_back(albedo);
@@ -2756,7 +2837,7 @@ void ClusterRendererRD::finish_texture_jobs(bool p_wait) {
 bool ClusterRendererRD::add_virtual(int p_id, int p_channel, const Ref<Image> &p_image, int p_slots, F4 *r_descriptor) {
 	ERR_FAIL_INDEX_V(p_id, starts.size(), false);
 	bool dynamic = ready && patches.has(p_id) && !r_descriptor;
-	if ((!resources.is_empty() && !dynamic) || (!r_descriptor && (p_channel < 0 ? materials[p_id].w : materials[p_id].maps[p_channel][1])) || p_image.is_null() || p_image->is_empty() || p_slots < 1 || p_slots > 2048 || (!owners.is_empty() && p_slots != owners.size())) {
+	if ((!resources.is_empty() && !dynamic) || (!r_descriptor && (p_channel < 0 ? materials[p_id].w : materials[p_id].maps[p_channel][1])) || p_image.is_null() || p_image->is_empty() || p_slots < 1 || p_slots > 2048 || (!owners.is_empty() && p_slots != int(configured_slots))) {
 		return false;
 	}
 	for (int i = 0; !dynamic && i < texture_ids.size(); i++) {
@@ -2837,6 +2918,7 @@ bool ClusterRendererRD::add_virtual(int p_id, int p_channel, const Ref<Image> &p
 		}
 	}
 	if (owners.is_empty()) {
+		configured_slots = p_slots;
 		owners.resize(p_slots);
 		owners.fill(-1);
 	}
@@ -2962,7 +3044,7 @@ void ClusterRendererRD::update_tiles() {
 	if (!tick) {
 		return;
 	}
-	for (int i = 0; i < tiles.size() && tile_reads.size() < 16; i++) {
+	for (int i = 0; i < tiles.size() && tile_reads.size() < (pressure ? 4 : 16); i++) {
 		if (tile_channels[i] == -2 || tiles[i].slot || age[i] != tick) {
 			continue;
 		}
@@ -3023,7 +3105,7 @@ bool ClusterRendererRD::set_graph(int p_id, const Array &p_nodes) {
 		op.value = F4(Vector3(value.r, value.g, value.b), value.a);
 		if (name == "image") {
 			Ref<Image> image = node.get("image", Variant());
-			int slots = node.get("slots", owners.is_empty() ? 128 : int(owners.size()));
+			int slots = node.get("slots", owners.is_empty() ? 128 : int(configured_slots));
 			if (!add_virtual(p_id, -2, image, slots, &op.value)) {
 				return false;
 			}
