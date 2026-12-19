@@ -19,14 +19,27 @@ var discovered_lights := 0
 var refined_ray_faces := 0
 var scene_builds := 0
 var slot_activations := 0
+var forward_fallbacks := 0
+## Keep unsupported runtime additions in Forward+ when disabled.
+@export var rebuild_on_unsupported := true
 var _free_slots := {}
 var _live_slots := {}
 var _slot_changes := {}
 @export var gpu_hierarchy := false
 @export var animation_margin := 3.0
 @export_range(0,256,1,"or_greater") var dynamic_surfaces := 0
-@export_range(128,4096,64) var dynamic_slot_triangles := 1024
+@export_range(128,65536,64) var dynamic_slot_triangles := 1024
+@export_range(1,3000000) var live_triangle_budget := 1000000
+@export_range(1,64) var max_edge_splits := 8
+## Retain idle output capacity and the texture pool for recurring bursts.
+@export_range(0,600) var retention_frames := 0
+var _waiting_slots := {}
+var _slots_changed := false
 var _slot_faces := 1024
+var _control_used := 0
+var _control_budget := 0
+var _retired_slots := {}
+var _warm_materials := {}
 ## Limit new runtime mesh registrations per frame. Zero drains immediately.
 ## Pending meshes stay in Forward+ until their complete set of slots is ready.
 @export_range(0,128,1,"or_greater") var registrations_per_frame := 0
@@ -350,14 +363,64 @@ func _visibility_changed(uid: int):
 	else:
 		_removed(node)
 
-func _insert_surface(node: MeshInstance3D) -> bool:
+# A shared position ties adjacent triangles to one split rate, including
+# seams with duplicated indices. Disconnected islands can refine separately.
+func _island_root(parent: PackedInt32Array, i: int) -> int:
+	while parent[i]!=i:
+		parent[i]=parent[parent[i]]
+		i=parent[i]
+	return i
+
+func _displaced_clusters(arrays: Array, count: int) -> Array:
+	if count<=3:
+		return [arrays]
+	var indices=arrays[Mesh.ARRAY_INDEX]
+	var vertices: PackedVector3Array=arrays[Mesh.ARRAY_VERTEX]
+	if count==6:
+		for i in 3:
+			for j in range(3,6):
+				if vertices[indices[i] if indices!=null else i]==vertices[indices[j] if indices!=null else j]:
+					return [arrays]
+	var parent := PackedInt32Array()
+	parent.resize(count/3)
+	var seen := {}
+	for face in parent.size():
+		parent[face]=face
+		for k in 3:
+			var at := face*3+k
+			var pos := vertices[indices[at] if indices!=null else at]
+			if seen.has(pos):
+				var a := _island_root(parent,face)
+				var b := _island_root(parent,seen[pos])
+				parent[maxi(a,b)]=mini(a,b)
+			else:
+				seen[pos]=face
+	var groups := {}
+	for face in parent.size():
+		var root := _island_root(parent,face)
+		if not groups.has(root):
+			groups[root]=PackedInt32Array()
+		for k in 3:
+			var at := face*3+k
+			groups[root].append(indices[at] if indices!=null else at)
+	if groups.size()==1:
+		return [arrays]
+	var result := []
+	for group in groups.values():
+		var part := arrays.duplicate()
+		part[Mesh.ARRAY_INDEX]=group
+		result.append(part)
+	return result
+
+func _insert_surface(node: MeshInstance3D, allow_wait := false) -> bool:
 	var mesh := node.mesh
-	if _dynamic.is_empty() or _ray_shaders.has(node) or node.skin or node.get_blend_shape_count() or mesh.get_surface_count()==0:
+	if dynamic_surfaces==0 or _ray_shaders.has(node) or node.skin or node.get_blend_shape_count() or mesh.get_surface_count()==0:
 		return false
 	# Validate the whole mesh before consuming any reservations. A failed
 	# section must leave the pool untouched for ordinary scene registration.
 	var chunks := []
 	var stride := 3*_slot_faces
+	var required := 0
 	for surface in mesh.get_surface_count():
 		if mesh is ArrayMesh and (mesh.surface_get_primitive_type(surface)!=Mesh.PRIMITIVE_TRIANGLES or mesh.surface_get_format(surface)&Mesh.ARRAY_FORMAT_BONES):
 			return false
@@ -369,17 +432,35 @@ func _insert_surface(node: MeshInstance3D) -> bool:
 			return false
 		var indices = arrays[Mesh.ARRAY_INDEX]
 		var count: int=indices.size() if indices!=null else arrays[Mesh.ARRAY_VERTEX].size()
-		if count==0 or count%3!=0 or count>stride*(_dynamic.size()-chunks.size()):
+		if count==0 or count%3!=0:
 			return false
-		# Displaced sections need one common subdivision level across edges.
-		if count>stride and mat and mat.has_meta("cluster_ray_height"):
-			return false
-		for first in range(0,count,stride):
-			chunks.append([arrays,mat,first,mini(stride,count-first)])
+		required+=count/3
+		if mat and mat.has_meta("cluster_ray_height"):
+			var islands := _displaced_clusters(arrays,count)
+			if islands.size()>_dynamic.size()-chunks.size() and count<=stride:
+				islands=[arrays]
+			for island in islands:
+				var section: int=island[Mesh.ARRAY_INDEX].size() if island[Mesh.ARRAY_INDEX]!=null else count
+				if section>stride:
+					return false
+				chunks.append([island,mat,0,section])
+		else:
+			for first in range(0,count,stride):
+				chunks.append([arrays,mat,first,mini(stride,count-first)])
+	if chunks.size()>_dynamic.size() or _control_used+required>_control_budget:
+		# Leave overflow visible in Forward+ until a full mesh can be
+		# admitted. Never trigger a scene rebuild just to wait for a slot.
+		if allow_wait and chunks.size()<=dynamic_surfaces and required<=_control_budget:
+			_waiting_slots[node.get_instance_id()]=true
+			return true
+		return false
 	var slots := []
 	var primary := bool(node.get_meta("cluster_primary",false))
 	for chunk in chunks:
 		var slot: Dictionary=_dynamic.pop_back()
+		slot.faces=int(chunk[3])/3
+		slot.material=chunk[1] if retention_frames>0 else null
+		_control_used+=slot.faces
 		slots.append(slot)
 		var entry: Array=_instances[slot.index]
 		entry[0]=node
@@ -455,11 +536,11 @@ func _pack_surface(slot: Dictionary, arrays: Array, mat: BaseMaterial3D, first: 
 			var normal := (points[k+2]-points[k]).cross(points[k+1]-points[k]).normalized()
 			for j in 3:
 				normals[k+j]=normal
+	slot.images=[]
 	var height: Image
 	if mat and mat.has_meta("cluster_ray_height"):
 		var texture := mat.get_meta("cluster_ray_height") as Texture2D
-		height=_batch_map(texture)
-	slot.images=[]
+		height=_slot_map(slot,texture)
 	var orm := _slot_map(slot,mat.orm_texture) if mat is ORMMaterial3D else null
 	var normal := _slot_map(slot,mat.normal_texture) if mat and mat.normal_enabled else null
 	var albedo := _slot_map(slot,mat.albedo_texture) if mat else null
@@ -477,6 +558,11 @@ func _enqueue_mesh(uid: int):
 		_pending_nodes[uid]=true
 
 func _drain_mesh_queue():
+	if _slots_changed:
+		_slots_changed=false
+		for uid in _waiting_slots:
+			_pending_nodes[uid]=true
+		_waiting_slots.clear()
 	if _pending_nodes.is_empty() or _retiring or _refresh_pending:
 		return
 	var budget := registrations_per_frame if registrations_per_frame>0 else _pending_nodes.size()
@@ -493,6 +579,7 @@ func _drain_mesh_queue():
 			break
 
 func _register_mesh(uid: int):
+	_waiting_slots.erase(uid)
 	var node := instance_from_id(uid) as MeshInstance3D
 	if not node or not is_inside_tree() or not node.is_inside_tree() or _retiring or _tracked.has(uid) or _live_slots.has(uid):
 		return
@@ -519,8 +606,12 @@ func _register_mesh(uid: int):
 				_removed(resident)
 	var key := _batch_key(node)
 	if node.get_meta("cluster_primary",false) or not _free_slots.has(key) or _free_slots[key].is_empty() or targets.has(node) or ray_sources.has(node):
-		if not targets.has(node) and not ray_sources.has(node) and _insert_surface(node):
-			return
+		if not targets.has(node) and not ray_sources.has(node):
+			if _insert_surface(node,true):
+				return
+			if not rebuild_on_unsupported:
+				forward_fallbacks+=1
+				return
 		refresh_scene()
 		return
 	var slot: Dictionary=_free_slots[key].pop_back()
@@ -545,6 +636,7 @@ func _removed(node: Node):
 		return
 	var uid := node.get_instance_id()
 	_pending_nodes.erase(uid)
+	_waiting_slots.erase(uid)
 	if not node.is_inside_tree() or node.is_queued_for_deletion():
 		_known_meshes.erase(uid)
 	if _live_slots.has(uid):
@@ -557,13 +649,41 @@ func _removed(node: Node):
 				_free_slots[slot.key].append(slot)
 			else:
 				_release_images(slot)
+				# Keep a representative alive so Forward+ does not discard the
+				# shared shader between bursts. Bound this to two materials.
+				if slot.material and retention_frames>0:
+					var kind: bool=slot.material is ORMMaterial3D
+					if not _warm_materials.has(kind):
+						_warm_materials[kind]={"material":slot.material}
+					_warm_materials[kind].until=Engine.get_process_frames()+retention_frames
+				slot.material=null
 				_dynamic.append(slot)
-				_uploads[slot.id]=[]
+				_slots_changed=true
+				_control_used-=slot.faces
+				_uploads.erase(slot.id)
+				_retired_slots[slot.id]=true
 		_live_slots.erase(uid)
 		_hidden.erase(uid)
 		discovered_meshes-=1
 	elif _tracked.has(uid):
-		refresh_scene()
+		# A transient node may have been skipped during discovery. Removing
+		# it cannot invalidate GPU state. Rigid entries can be masked in place.
+		if targets.has(node) or ray_sources.has(node) or _pose_copies.has(node):
+			refresh_scene()
+			return
+		for entry in _instances:
+			if entry[0]!=node:
+				continue
+			if entry[4] or entry[5]:
+				refresh_scene()
+				return
+			_show_entry(entry,false)
+			for id in entry[3]:
+				_slot_changes[id]=false
+			entry[0]=null
+			discovered_meshes-=1
+		_tracked.erase(uid)
+		_hidden.erase(uid)
 
 ## Coalesce tree edits. Release after all preceding render calls finish.
 func refresh_scene():
@@ -598,9 +718,14 @@ func _resume_scene():
 	_clear_images()
 	_live_slots.clear()
 	_pending_nodes.clear()
+	_waiting_slots.clear()
+	_slots_changed=false
 	_free_slots.clear()
 	_slot_changes.clear()
 	_dynamic.clear()
+	_warm_materials.clear()
+	_control_used=0
+	_retired_slots.clear()
 	_uploads.clear()
 	_batch_images.clear()
 	_hidden.clear()
@@ -626,10 +751,27 @@ func _resume_scene():
 	_retiring=false
 	_prepare()
 
+# Procedural texture producers can keep a snapshot to avoid waiting for
+# a GPU readback on first registration. Never capture the texture strongly.
+func create_stream_texture(source: Image) -> ImageTexture:
+	if not source or source.is_empty():
+		return null
+	var texture := ImageTexture.create_from_image(source)
+	if texture:
+		texture.set_meta("_cluster_snapshot",source.duplicate())
+		var handle: WeakRef=weakref(texture)
+		texture.changed.connect(func():
+			var owner := handle.get_ref() as ImageTexture
+			if owner:
+				owner.remove_meta("_cluster_snapshot")
+		, CONNECT_ONE_SHOT)
+	return texture
+
 func _read_map(texture: Texture2D) -> Image:
 	if not texture:
 		return null
-	var image := texture.get_image()
+	var snapshot: Image=texture.get_meta("_cluster_snapshot") if texture.has_meta("_cluster_snapshot") else null
+	var image: Image=snapshot.duplicate() if snapshot else texture.get_image()
 	if image and image.is_compressed() and image.decompress()!=OK:
 		return null
 	return image
@@ -651,6 +793,8 @@ func _prepare():
 		push_warning("Shadow capacity must be a power of two from 256 to 8192.")
 		return
 	_gpu.set_budget(raster_budget)
+	_control_budget=clampi(live_triangle_budget,1,3000000)
+	_gpu.set_live_budget(_control_budget,max_edge_splits,retention_frames)
 	_gpu.set_out_of_core(out_of_core)
 	var candidates := targets.duplicate()
 	if automatic_scene:
@@ -684,9 +828,9 @@ func _prepare():
 		if is_instance_valid(light):
 			_tracked[light.get_instance_id()]=true
 	if automatic_scene and dynamic_surfaces>0:
-		_slot_faces=clampi(dynamic_slot_triangles/64,2,64)*64
-		if dynamic_surfaces>65535:
-			push_warning("Dynamic reservations exceed the culling dispatch limit.")
+		_slot_faces=clampi(dynamic_slot_triangles/64,2,1024)*64
+		if dynamic_surfaces>0x7f000000/_slot_faces:
+			push_warning("Logical triangle reservations exceed the counter range.")
 			return
 		for j in dynamic_surfaces:
 			var id: int=_gpu.add_surface_slot(_slot_faces)
@@ -993,6 +1137,9 @@ func _show_cluster(value: bool):
 		_effect.active=value
 
 func _process(_delta):
+	for kind in _warm_materials.keys():
+		if Engine.get_process_frames()>=_warm_materials[kind].until:
+			_warm_materials.erase(kind)
 	var camera := get_viewport().get_camera_3d()
 	if _effect and (_effect.failed or camera!=_camera or not is_instance_valid(_camera) or _camera.compositor!=_compositor):
 		_detach()
@@ -1097,22 +1244,24 @@ func _process(_delta):
 	_quad.layers = camera.cull_mask
 	_quad.global_position = camera.global_position
 	_clip_time+=_delta
-	RenderingServer.call_on_render_thread(_render.bind(camera.get_camera_transform(),fov,pixel_error,pos,power,poses,animations,lights,updates,_slot_changes,_clip_time,_uploads))
+	RenderingServer.call_on_render_thread(_render.bind(camera.get_camera_transform(),fov,pixel_error,pos,power,poses,animations,lights,updates,_slot_changes,_clip_time,_uploads,_retired_slots))
+	_retired_slots={}
 	_uploads={}
 	_batch_images.clear()
 	_slot_changes={}
 	if _bound:
 		_show_cluster(true)
 
-func _render(camera: Transform3D, fov: float, error: float, light: Vector3, power: Color, poses: Array[Transform3D], animations: Array, lights: Array, updates: Array, changes: Dictionary, clip_time: float, uploads: Dictionary):
+func _render(camera: Transform3D, fov: float, error: float, light: Vector3, power: Color, poses: Array[Transform3D], animations: Array, lights: Array, updates: Array, changes: Dictionary, clip_time: float, uploads: Dictionary, retired: Dictionary):
 	if not _started:
 		return
 	_gpu.set_clip_time(clip_time)
+	# Release the whole outgoing batch first. A replacement can consume
+	# capacity returned by another slot in this same frame.
+	for id in retired:
+		_gpu.upload_surface(id,PackedVector3Array(),PackedVector3Array(),PackedVector2Array(),null,0.0,0.0)
 	for id in uploads:
 		var u: Array=uploads[id]
-		if u.is_empty():
-			_gpu.upload_surface(id,PackedVector3Array(),PackedVector3Array(),PackedVector2Array(),null,0.0,0.0)
-			continue
 		if not _gpu.upload_surface(id,u[0],u[1],u[2],u[3],u[4],u[5]):
 			push_error("Dynamic ray surface upload failed")
 			changes[id]=false

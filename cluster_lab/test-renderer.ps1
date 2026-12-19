@@ -12,9 +12,10 @@ try {
     }
     Invoke-ClusterCheck $runtime 'rt-test' 'RT PASS' @('--','--rt','--test')
     Invoke-ClusterCheck $editor 'rt-editor' 'RT PASS' @('--path','demo','--','--rt','--test')
-    foreach ($name in @('stream','scene','card','bounce','animation','rig','filter','graph','world','caster','mirror','coverage','crowd','playback','glass','insert','primary','allocator','maps','volume','automatic','slots')) {
+    foreach ($name in @('stream','scene','card','bounce','animation','rig','filter','graph','world','caster','mirror','coverage','crowd','playback','glass','insert','primary','allocator','detail','dispatch','maps','volume','automatic','slots')) {
         Invoke-ClusterCheck $editor "${name}_test" "$($name.ToUpperInvariant()) PASS" @('--path','demo',"res://${name}_test.tscn",'--','--test')
     }
+    Invoke-ClusterCheck $editor 'tight_budget' 'DETAIL PASS' @('--path','demo','res://detail_test.tscn','--','--test','--tight-budget')
     Invoke-ClusterCheck $editor 'mixed_maps' 'MAPS PASS' @('--path','demo','res://maps_test.tscn','--','--test','--mixed-maps')
     Invoke-ClusterCheck $editor 'streamed_cards' 'CARD PASS' @('--path','demo','res://card_test.tscn','--','--test','--streamed-cards')
     Invoke-ClusterCheck $editor 'dynamic_cards' 'CARD PASS' @('--path','demo','res://card_test.tscn','--','--test','--dynamic-cards')

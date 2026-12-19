@@ -82,7 +82,7 @@ class ClusterRendererRD : public RefCounted {
 	RID joint_buffer;
 	struct Patch {
 		int textures[3] = { -1, -1, -1 };
-		uint32_t limit = 0;
+		uint32_t limit = 0, gpu_split = 0;
 		Cluster page = {};
 		RID control, height, bindings, vertices;
 		uint32_t offset = UINT32_MAX, requested = 0;
@@ -140,6 +140,10 @@ class ClusterRendererRD : public RefCounted {
 	uint32_t fixed_faces = 0, live_capacity = 0, live_count = 0, live_resizes = 0;
 	int append_source(const Transform3D &p_transform, int p_vertices, bool p_slot);
 	bool resize_live_faces(uint32_t p_size);
+	uint32_t live_limit = 1000000, split_limit = 8, retain_frames = 0, quiet_frames = 0, idle_tiles = 0;
+	uint32_t next_revision = 0, lod_updates = 0, lod_discards = 0, admitted = 0;
+	void detail_feedback(PackedByteArray p_bytes, int64_t p_generation, int64_t p_frame);
+	uint32_t last_detail_frame = 0;
 	uint32_t patch_builds = 0;
 	void free_patch(Patch &p_patch);
 	RID make_bindings(RID p_shader, const Vector<RID> &p_inputs);
@@ -286,6 +290,7 @@ public:
 	void set_map(int p_id, int p_channel, const Ref<Image> &p_image);
 	void set_texture(int p_id, const Ref<Image> &p_image);
 	void set_budget(int p_triangles);
+	void set_live_budget(int p_triangles, int p_split, int p_retention);
 	void set_features(int p_mask) { feature_mask = p_mask & 255; }
 	RID get_depth() const { return ready ? depth_out : RID(); }
 	void set_material(int p_id, Color p_color, Color p_emission, float p_roughness);

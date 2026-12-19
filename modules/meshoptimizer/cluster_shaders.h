@@ -83,7 +83,7 @@ layout(std430,binding=4) readonly buffer Geometry { Triangle tri[]; };
 layout(std430,binding=5) writeonly buffer Feedback { uint wants[]; };
 layout(std430,binding=6) readonly buffer Hierarchy { float farthest[]; };
 layout(std430,binding=7) writeonly buffer Micro { uint tiny[]; };
-layout(std430,binding=8) readonly buffer Tessellation { uint generated[]; };
+layout(std430,binding=8) buffer Tessellation { uint generated[]; };
 bool refine(Page p) {
 	float scale=obj[p.material].axis[0].w;
 	float near_z=max(0.01,camera(world_pos(obj[p.material],p.sphere.xyz)).z-p.sphere.w*scale);
@@ -118,14 +118,27 @@ bool small(uint id,Material instance_data) {
 }
 shared uint draw_page;
 void main() {
-	uint id=gl_WorkGroupID.x;
+	uint id=gl_WorkGroupID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x;
+	if(id>=v.clusters) return;
 	uint lane=gl_LocalInvocationID.x;
 	Page page=pages[id];
 	Material instance_data=obj[page.material];
 	if(id>=v.base_pages && page.right!=0xffffffffu && instance_data.maps[1].w!=0u) page.sphere=pages[page.right].sphere;
 	if(id>=v.base_pages && page.error<0.) {
+		uint address=page.first*3u;
+		uint count=generated[address];
+		if(lane==0u && v.mode==10u && page.count>0u && instance_data.axis[1].w<=-2. && instance_data.axis[1].w!=-3.) {
+			float scale=instance_data.axis[0].w;
+			float distance_to_eye=length(world_pos(instance_data,page.sphere.xyz)-v.eye.xyz);
+			float demand=-page.error*scale*v.eye.w/max(0.01,distance_to_eye-page.sphere.w*scale);
+			float prior=round(sqrt(float(count/page.count)));
+			// Retain the current factor within the coarsening dead band.
+			float factor=max(ceil(demand),min(prior,ceil(demand/0.85)));
+			generated[address+1u]=page.left;
+			generated[address+2u]=uint(clamp(factor,1.,float(v.surfaces)));
+		}
 		if(instance_data.axis[1].w!=-2.) return;
-		page.count=generated[page.first];
+		page.count=count;
 		page.source+=uint(instance_data.axis[2].w);
 		if(page.count==0u) return;
 	} else if(instance_data.axis[1].w<0.) return;
@@ -303,7 +316,7 @@ void main() {
 	uint i=gl_GlobalInvocationID.x;
 	if(i>=v.surfaces) return;
 	uint factor=v.surfaces/v.base_pages;
-	if(i==0u) sizes[v.mode]=factor*v.base_pages;
+	if(i==0u) sizes[3u*v.mode]=factor*v.base_pages;
 	uint dst=v.clusters+i;
 	// Invalidate both banks when an output range moves or changes owner.
 	for(uint j=0u;j<8u;j++) cards[dst*8u+j]=vec4(0.);
@@ -493,7 +506,7 @@ Triangle resolve(uint idx) {
 	return t;
 }
 void main() {
-	uint id=gl_GlobalInvocationID.x;
+	uint id=gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*gl_NumWorkGroups.x*64u;
 	if(v.mode==3u) {
 		if(id>=v.clusters) id+=v.pool_size-v.clusters;
 		if(id>=v.pool_size+v.base_pages) return;
@@ -1296,6 +1309,7 @@ void main() {
 		return;
 	}
 	if (v.mode==0u || v.mode==12u || v.mode==13u) {
+		if(v.mode!=0u && v.frame!=0u) i=i*4u+(v.frame&3u);
 		if (i>=v.surfaces) return;
 		Triangle s=ray_face(i);
 		uint start=uint(s.uv[1].z), side=uint(s.uv[1].w);
@@ -1332,7 +1346,7 @@ void main() {
 		n=mapped_normal(m,s,p,n);
 		vec3 radiance=direct_light(p,n,m,vec3(0));
 		radiance=shade_hit(uint(s.p[0].w),s,m,b,p,n,n,radiance,false);
-		if(valid) {
+		if(valid && m.pbr.x<1. && m.emission.w>0. && any(greaterThan(m.color.rgb,vec3(0.)))) {
 			vec3 bounce=vec3(0);
 			for(int j=0;j<8;j++) {
 				vec3 d=diffuse_sample(n,(start+cell)^(extra?0x9e3779b9u:0u),uint(j),8.);

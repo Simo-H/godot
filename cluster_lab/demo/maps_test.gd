@@ -31,7 +31,9 @@ func _ready():
 	light.omni_range=6
 	light.light_energy=4
 	add_child(light)
-	paint.albedo_texture=ImageTexture.create_from_image(field(Color.RED))
+	var source := field(Color.RED)
+	paint.albedo_texture=layer.create_stream_texture(source)
+	source.fill(Color.GREEN)
 	paint.orm_texture=ImageTexture.create_from_image(field(Color(1,1,0)))
 	paint.normal_enabled=true
 	paint.normal_texture=ImageTexture.create_from_image(field(Color(0.5,0.5,1)))
@@ -83,6 +85,7 @@ func _process(_delta):
 		60:
 			# A new snapshot of the same texture must not recolor the resident panel.
 			paint.albedo_texture.update(field(Color.BLUE))
+			good=good and not paint.albedo_texture.has_meta("_cluster_snapshot")
 		90:
 			panels.pop_back().queue_free()
 			spawn(0)

@@ -40,6 +40,7 @@ void ClusterRendererRD::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_surface", "id", "metallic", "specular", "clearcoat", "normal_scale"), &ClusterRendererRD::set_surface);
 	ClassDB::bind_method(D_METHOD("set_map", "id", "channel", "image"), &ClusterRendererRD::set_map);
 	ClassDB::bind_method(D_METHOD("set_texture", "id", "image"), &ClusterRendererRD::set_texture);
+	ClassDB::bind_method(D_METHOD("set_live_budget", "triangles", "max_split", "retention_frames"), &ClusterRendererRD::set_live_budget);
 	ClassDB::bind_method(D_METHOD("set_budget", "triangles"), &ClusterRendererRD::set_budget);
 	ClassDB::bind_method(D_METHOD("set_features", "mask"), &ClusterRendererRD::set_features);
 	ClassDB::bind_method(D_METHOD("get_depth"), &ClusterRendererRD::get_depth);
@@ -151,6 +152,13 @@ int ClusterRendererRD::add_mesh(const Ref<Mesh> &p_mesh, const Transform3D &p_tr
 	}
 	memdelete(mesh);
 	return material;
+}
+
+void ClusterRendererRD::set_live_budget(int p_triangles, int p_split, int p_retention) {
+	ERR_FAIL_COND(!resources.is_empty());
+	live_limit = CLAMP(p_triangles, 1, 3000000);
+	split_limit = CLAMP(p_split, 1, 64);
+	retain_frames = CLAMP(p_retention, 0, 600);
 }
 
 void ClusterRendererRD::set_budget(int p_triangles) {
@@ -502,8 +510,8 @@ bool ClusterRendererRD::set_local_pose(int p_id, const Array &p_pose) {
 // An empty slot owns a material and a logical range, but no source triangles,
 // page hierarchy or backing file records. Adjacent starts may be identical.
 int ClusterRendererRD::add_surface_slot(int p_triangles) {
-	if (loaded || !resources.is_empty() || !clone_pages.is_empty() || p_triangles < 1 || p_triangles > 1000000 ||
-			virtual_faces + p_triangles > 0x7f000000u || pages.size() + patches.size() >= 65535) {
+	if (loaded || !resources.is_empty() || !clone_pages.is_empty() || p_triangles < 1 || p_triangles > 3000000 ||
+			virtual_faces + p_triangles > 0x7f000000u || pages.size() + patches.size() >= 0xffffff) {
 		return -1;
 	}
 	const int material = append_source(Transform3D(), 0, true);
@@ -569,6 +577,7 @@ bool ClusterRendererRD::upload_surface(int p_id, const PackedVector3Array &p_ver
 			moved = true;
 		}
 		patches[p_id].active_faces = 0;
+		admitted -= patches[p_id].count;
 		drop_maps(p_id);
 		free_patch(patches[p_id]);
 		return true;
@@ -581,13 +590,7 @@ bool ClusterRendererRD::upload_surface(int p_id, const PackedVector3Array &p_ver
 	Vector<Triangle> data;
 	// Logical slots may oversubscribe the physical live pool. Guarantee
 	// space for every admitted control triangle before any refinement.
-	uint32_t occupied = 0;
-	for (const KeyValue<int, Patch> &entry : patches) {
-		if (entry.key != p_id) {
-			occupied += entry.value.count;
-		}
-	}
-	if (occupied + p_vertices.size() / 3 > 1000000) {
+	if (admitted - patches[p_id].count + p_vertices.size() / 3 > live_limit) {
 		return false;
 	}
 	data.resize(p_vertices.size() / 3);
@@ -667,11 +670,17 @@ bool ClusterRendererRD::upload_surface(int p_id, const PackedVector3Array &p_ver
 	next.pixels = p_pixels;
 	next.scale = p_height.is_valid() ? p_scale : 0;
 	next.changed = true;
+	admitted = admitted - patch.count + next.count;
 	drop_maps(p_id);
 	free_patch(patch);
 	patch = next;
 	box = box.grow(Math::abs(patch.scale));
 	caster_bounds.write[p_id] = box;
+	// Reserved pages have no tree children. Tag each incarnation so delayed
+	// culling feedback can never refine a replacement using its old owner.
+	patch.page.left = ++next_revision;
+	patch.page.count = patch.count;
+	patch.page.error = patch.pixels > 0 ? -MAX(0.000001f, patch.edge / patch.pixels) : -1.0f;
 	patch.page.sphere = F4(box.get_center(), box.size.length() * 0.5f);
 	rd->buffer_update(metadata, (table.size() + clone_pages.size() + patch.slot) * sizeof(Cluster), sizeof(Cluster), &patch.page);
 	shadow_valid = world_valid = history_valid = false;
@@ -889,7 +898,7 @@ bool ClusterRendererRD::resize_live_faces(uint32_t p_size) {
 bool ClusterRendererRD::initialize(Vector2i p_resolution) {
 	RD *rd = RD::get_singleton();
 	ERR_FAIL_COND_V(!rd || !rd->has_feature(RD::SUPPORTS_RAY_QUERY), false);
-	ERR_FAIL_COND_V(pages.size() + patches.size() + clone_pages.size() > 65535 || !resources.is_empty() || (disk && archive.size() != pages.size()) || (leaves.is_empty() && !virtual_faces) || leaves.size() + proxies.size() > 1000000, false);
+	ERR_FAIL_COND_V(pages.size() + patches.size() + clone_pages.size() > 0xffffff || !resources.is_empty() || (disk && archive.size() != pages.size()) || (leaves.is_empty() && !virtual_faces) || leaves.size() + proxies.size() > 1000000, false);
 	ERR_FAIL_COND_V(p_resolution.x < 1 || p_resolution.y < 1 || p_resolution.x > 2048 || p_resolution.y > 2048 || p_resolution.x * p_resolution.y > 65535 * 64, false);
 	width = p_resolution.x;
 	height = p_resolution.y;
@@ -1131,8 +1140,8 @@ bool ClusterRendererRD::initialize(Vector2i p_resolution) {
 	live_count = live_capacity = live_resizes = 0;
 	live_faces = keep(rd->storage_buffer_create(sizeof(Triangle)));
 	live_cache = keep(rd->storage_buffer_create(8 * sizeof(F4)));
-	tess_counts = keep(rd->storage_buffer_create(MAX(int(patches.size()), 1) * 4));
-	rd->buffer_clear(tess_counts, 0, MAX(int(patches.size()), 1) * 4);
+	tess_counts = keep(rd->storage_buffer_create(MAX(int(patches.size()), 1) * 12));
+	rd->buffer_clear(tess_counts, 0, MAX(int(patches.size()), 1) * 12);
 	if (!patches.is_empty()) {
 		ERR_FAIL_COND_V(!setup_pass(subdivide, ClusterShaders::subdivide, {}), false);
 	}
@@ -1395,13 +1404,39 @@ void ClusterRendererRD::draw(const Push &p_view, bool p_first) {
 }
 
 void ClusterRendererRD::compute(const Pass &p_pass, const Push &p_push, uint32_t p_count) {
+	if (!p_count) {
+		return;
+	}
 	RD *rd = RD::get_singleton();
 	auto list = rd->compute_list_begin();
 	rd->compute_list_bind_compute_pipeline(list, p_pass.pipeline);
 	rd->compute_list_bind_uniform_set(list, p_pass.bindings, 0);
 	rd->compute_list_set_push_constant(list, &p_push, sizeof(Push));
-	rd->compute_list_dispatch(list, (p_count + 63) / 64, 1, 1);
+	uint32_t groups = (p_count + 63) / 64;
+	uint32_t rows = (groups + 65534) / 65535;
+	rd->compute_list_dispatch(list, (groups + rows - 1) / rows, rows, 1);
 	rd->compute_list_end();
+}
+
+void ClusterRendererRD::detail_feedback(PackedByteArray p_bytes, int64_t p_generation, int64_t p_frame) {
+	if (!ready || generation != p_generation || last_detail_frame >= p_frame || p_bytes.size() != patches.size() * 12) {
+		return;
+	}
+	last_detail_frame = p_frame;
+	const uint32_t *data = reinterpret_cast<const uint32_t *>(p_bytes.ptr());
+	for (KeyValue<int, Patch> &entry : patches) {
+		Patch &patch = entry.value;
+		if (!patch.count || patch.pixels <= 0 || !instances[entry.key].mask) {
+			continue;
+		}
+		const uint32_t *result = data + 3 * patch.slot;
+		if (result[1] != patch.page.left || !result[2] || result[2] > split_limit) {
+			lod_discards++;
+			continue;
+		}
+		patch.gpu_split = result[2];
+		lod_updates++;
+	}
 }
 
 RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, Vector3 p_light, Color p_power, int p_mode) {
@@ -1424,6 +1459,11 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 		rd->buffer_clear(requests, 0, table.size() * 4);
 	}
 	rd->buffer_clear(winners, 0, width * height * 8);
+	// Keep the physical texture cache hot across short gaps. Logical
+	// ownership and async results are still retired immediately.
+	if (tiles.is_empty() && tile_slots && retain_frames && ++idle_tiles >= retain_frames) {
+		maps_dirty = true;
+	}
 	uint32_t prior_bakes = baked_maps;
 	finish_texture_jobs(false);
 	ERR_FAIL_COND_V(maps_dirty && !sync_maps(), RID());
@@ -1489,7 +1529,8 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 		dirty.fill(0);
 	}
 	live_count = 0;
-	uint32_t refinement_budget = 1000000;
+	bool needs_detail = false;
+	uint32_t refinement_budget = live_limit;
 	for (const KeyValue<int, Patch> &entry : patches) {
 		if (instances[entry.key].mask) {
 			refinement_budget -= entry.value.count;
@@ -1504,24 +1545,36 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 			patch.offset = UINT32_MAX;
 			continue;
 		}
-		// One uniform split per patch. Choose the level once so the
-		// GPU dispatch and Vulkan build agree without a counter readback.
+		// Seed a new cluster once. Subsequent decisions come from the GPU
+		// without blocking on the exact primitive count required by Vulkan.
 		uint32_t split = 1;
 		if (patch.pixels > 0) {
-			Vector3 center = transforms[id].xform(caster_bounds[id].get_center());
-			Vector3 scale = transforms[id].basis.get_scale().abs();
-			float projected = patch.edge * scale[scale.max_axis_index()] * height * 0.5f / (MAX(0.01f, center.distance_to(p_camera.origin) - patch.page.sphere.w * scale[scale.max_axis_index()]) * Math::tan(Math::deg_to_rad(p_fov * 0.5f)));
-			uint32_t limit = MIN(patch.limit, refinement_budget + patch.count);
-			while (split < 8 && (split + 1) * (split + 1) * patch.count <= limit && projected > patch.pixels * split * (patch.active_faces > split * split * patch.count ? 0.85f : 1.0f)) {
-				split++;
+			needs_detail = true;
+			if (!patch.gpu_split) {
+				Vector3 center = transforms[id].xform(caster_bounds[id].get_center());
+				Vector3 scale = transforms[id].basis.get_scale().abs();
+				float extent = scale[scale.max_axis_index()];
+				float near_distance = MAX(0.01f, center.distance_to(p_camera.origin) - patch.page.sphere.w * extent);
+				float focal = height * 0.5f / Math::tan(Math::deg_to_rad(p_fov * 0.5f));
+				patch.gpu_split = uint32_t(Math::ceil(CLAMP(-patch.page.error * extent * focal / near_distance, 1.0f, float(split_limit))));
 			}
+			uint32_t limit = MIN(patch.limit, refinement_budget + patch.count);
+			split = MIN(patch.gpu_split, uint32_t(Math::sqrt(float(limit / patch.count))));
 		}
 		patch.requested = split * split * patch.count;
 		refinement_budget -= patch.requested - patch.count;
 		live_count += patch.requested;
 	}
-	if (live_count > live_capacity || live_count <= live_capacity / 4) {
-		uint32_t target = live_count ? MIN(MIN(1000000u, control_capacity), Math::next_power_of_2(live_count)) : 0;
+	quiet_frames = live_count <= live_capacity / 4 && live_capacity ? quiet_frames + 1 : 0;
+	if (live_count > live_capacity || quiet_frames > retain_frames) {
+		quiet_frames = 0;
+		uint32_t forecast = live_count;
+		// A burst of similarly sized patches should not force one rebind
+		// per growth step. Limit first-use headroom to 8192 triangles.
+		if (!live_capacity && retain_frames && live_count) {
+			forecast = MAX(forecast, MIN(control_capacity, 8192u));
+		}
+		uint32_t target = live_count ? MIN(MIN(live_limit, control_capacity), Math::next_power_of_2(forecast)) : 0;
 		ERR_FAIL_COND_V(!resize_live_faces(target), RID());
 	}
 	uint32_t cursor = 0;
@@ -1616,6 +1669,7 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 	view.frame = frame++;
 	view.light.w = feature_mask;
 	view.mode = 10;
+	view.surfaces = split_limit;
 	compute(select, view, view.clusters * 64);
 	draw(view, true);
 	if (feature_mask & 1) {
@@ -1628,6 +1682,10 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 	view.mode = 11;
 	compute(select, view, view.clusters * 64);
 	draw(view, false);
+	view.surfaces = fixed_faces + live_count;
+	if (needs_detail) {
+		rd->buffer_get_data_async(tess_counts, callable_mp(this, &ClusterRendererRD::detail_feedback).bind(int64_t(generation), int64_t(frame)));
+	}
 	view.clusters = fixed_faces;
 	// Lighting no longer needs the page count. Refresh textured patches
 	// when feedback replaces fallback samples with resident texels.
@@ -1719,10 +1777,11 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 	if (view.surfaces) {
 		compute(lighting, view, view.surfaces);
 		if (feature_mask & 128) {
+			uint32_t selected = view.frame ? (view.surfaces + 3) / 4 : view.surfaces;
 			view.mode = 12;
-			compute(lighting, view, view.surfaces);
+			compute(lighting, view, selected);
 			view.mode = 13;
-			compute(lighting, view, view.surfaces);
+			compute(lighting, view, selected);
 		}
 	}
 	if (p_mode != 2 && (feature_mask & 48) == 48) {
@@ -1775,7 +1834,11 @@ PackedInt32Array ClusterRendererRD::counters() {
 	PackedByteArray bytes = RD::get_singleton()->buffer_get_data(commands);
 	PackedInt32Array stats;
 	ERR_FAIL_COND_V(bytes.size() != 224, stats);
-	stats.resize(103);
+	stats.resize(107);
+	stats.write[103] = lod_updates;
+	stats.write[104] = lod_discards;
+	stats.write[105] = admitted;
+	stats.write[106] = live_limit;
 	stats.write[99] = baked_maps;
 	stats.write[100] = discarded_maps;
 	stats.write[101] = async_batches;
@@ -1814,12 +1877,12 @@ PackedInt32Array ClusterRendererRD::counters() {
 				fields.insert(item.value.height);
 				stats.write[83] += item.value.height_bytes;
 			}
-			if (item.value.count && instances[item.key].mask && values.size() == patches.size() * 4) {
+			if (item.value.count && instances[item.key].mask && values.size() == patches.size() * 12) {
 				stats.write[78] += item.value.count;
 				if (!ray_only[item.key]) {
-					stats.write[84] += reinterpret_cast<const uint32_t *>(values.ptr())[item.value.slot];
+					stats.write[84] += reinterpret_cast<const uint32_t *>(values.ptr())[3 * item.value.slot];
 				}
-				stats.write[79] += reinterpret_cast<const uint32_t *>(values.ptr())[item.value.slot];
+				stats.write[79] += reinterpret_cast<const uint32_t *>(values.ptr())[3 * item.value.slot];
 			}
 		}
 	}
@@ -1862,6 +1925,7 @@ void ClusterRendererRD::release() {
 	finish_texture_jobs(true);
 	baked_maps = discarded_maps = async_batches = 0;
 	patch_builds = 0;
+	idle_tiles = quiet_frames = admitted = last_detail_frame = lod_updates = lod_discards = 0;
 	for (KeyValue<int, Patch> &item : patches) {
 		if (item.key < instances.size() && instances[item.key].blas.is_valid()) {
 			RD::get_singleton()->free_rid(instances[item.key].blas);
@@ -1905,7 +1969,7 @@ void ClusterRendererRD::release() {
 // Local cache for a matching engine build. Only the index and the coarse
 // ray cut need to be read before the first frame. Fine pages remain on disk.
 bool ClusterRendererRD::save_archive(const String &p_path) {
-	if (!disk || loaded || virtual_faces || !clone_pages.is_empty() || !resources.is_empty() || pages.is_empty() || pages.size() != archive.size() || pages.size() > 65535 || FileAccess::exists(p_path)) {
+	if (!disk || loaded || virtual_faces || !clone_pages.is_empty() || !resources.is_empty() || pages.is_empty() || pages.size() != archive.size() || pages.size() > 0xffffff || FileAccess::exists(p_path)) {
 		return false;
 	}
 	backing->flush();
@@ -1960,7 +2024,7 @@ bool ClusterRendererRD::load_archive(const String &p_path) {
 		return false;
 	}
 	int n = file->get_32(), count = file->get_32();
-	if (n < 1 || n > count || count > 65535) {
+	if (n < 1 || n > count || count > 0xffffff) {
 		return false;
 	}
 	Vector<Transform3D> bases;
@@ -2345,14 +2409,18 @@ bool ClusterRendererRD::sync_maps() {
 	mip_levels.resize(count);
 	tile_channels.resize(count);
 	tile_bases.resize(count);
-	if (!count) {
+	bool retain = !count && idle_tiles < retain_frames;
+	if (count) {
+		idle_tiles = 0;
+	}
+	if (!count && !retain) {
 		tile_file.unref();
 		owners.clear();
 	}
 	uint32_t size = MAX(1u, Math::next_power_of_2(uint32_t(MAX(count, 1))));
 	Vector<RID> before, after;
 	RID table_buffer = tile_table, demand_buffer = tile_requests, atlas = albedo;
-	if (size > tile_capacity || size <= tile_capacity / 4 || !count) {
+	if (!retain && (size > tile_capacity || size <= tile_capacity / 4 || !count)) {
 		before.push_back(tile_table);
 		before.push_back(tile_requests);
 		table_buffer = rd->storage_buffer_create(size * sizeof(Tile));
@@ -2888,7 +2956,7 @@ void ClusterRendererRD::set_ray_only(int p_id, bool p_enabled) {
 int ClusterRendererRD::add_instances(int p_source, const Array &p_transforms) {
 	ERR_FAIL_INDEX_V(p_source, starts.size(), -1);
 	if (!resources.is_empty() || patches.has(p_source) || p_transforms.is_empty() ||
-			pages.size() + clone_pages.size() + p_transforms.size() > 65535) {
+			pages.size() + patches.size() + clone_pages.size() + p_transforms.size() > 0xffffff) {
 		return -1;
 	}
 	int root = -1;
