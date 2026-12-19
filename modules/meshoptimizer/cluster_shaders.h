@@ -304,6 +304,23 @@ void main() {
 }
 )glsl";
 
+static const char *tess_schedule = R"glsl(
+layout(local_size_x=64) in;
+layout(std430,binding=0) readonly buffer Jobs { uvec4 jobs[]; };
+layout(std430,binding=1) writeonly buffer Dispatch { uint commands[]; };
+void main() {
+	uint i=gl_GlobalInvocationID.x;
+	if(i>=v.surfaces) return;
+	uvec4 job=jobs[i];
+	uint side=job.z;
+	uint faces=job.y*(side*side-job.w*(side-1u));
+	uint pos=job.x*3u;
+	commands[pos]=(faces+63u)/64u;
+	commands[pos+1u]=1u;
+	commands[pos+2u]=1u;
+}
+)glsl";
+
 static const char *subdivide = R"glsl(
 layout(local_size_x=64) in;
 layout(std430,binding=0) readonly buffer InputFaces { Triangle control[]; };
@@ -325,13 +342,39 @@ void main() {
 	// Build integer barycentrics first so neighboring faces agree on edges.
 	uint local=i%factor;
 	int side=int(round(sqrt(float(factor))));
-	int row=int(floor(sqrt(float(local))));
-	int part=int(local)-row*row, col=part/2;
-	ivec3 a=ivec3(side-row,row-col,col);
-	ivec3 b=a+ivec3(-1,1,0), c=a+ivec3(-1,0,1);
-	if((part&1)!=0) {
-		b=c;
-		c=a+ivec3(0,-1,1);
+	// An anchored patch never introduces edge vertices. Its inner
+	// triangular grid joins each original edge with a fan. Neighboring
+	// patches can therefore change resolution independently, even across
+	// duplicated UVs and hard normals. The outer corners stay undisplaced.
+	bool anchored=v.sun!=0u;
+	int grid=anchored ? max(0,side-2) : side;
+	ivec3 a,b,c;
+	if(anchored && side==1) {
+		a=ivec3(1,0,0); b=ivec3(0,1,0); c=ivec3(0,0,1);
+	} else if(anchored && int(local)>=grid*grid) {
+		int strip=int(local)-grid*grid;
+		int edge=strip/(grid+1), segment=strip%(grid+1);
+		int next=(edge+1)%3;
+		side+=1;
+		a=ivec3(0); a[edge]=side;
+		b=ivec3(1); c=ivec3(1);
+		if(segment==0) {
+			b=ivec3(0); b[next]=side;
+			c[next]+=grid;
+		} else {
+			b[edge]+=segment-1; b[next]+=grid-segment+1;
+			c[edge]+=segment; c[next]+=grid-segment;
+		}
+	} else {
+		int row=int(floor(sqrt(float(local))));
+		int part=int(local)-row*row, col=part/2;
+		a=ivec3(grid-row,row-col,col);
+		if(anchored) { a+=ivec3(1); side+=1; }
+		b=a+ivec3(-1,1,0); c=a+ivec3(-1,0,1);
+		if((part&1)!=0) {
+			b=c;
+			c=a+ivec3(0,-1,1);
+		}
 	}
 	Triangle result;
 	result.uv[1]=vec4(0.,0.,float(dst*4u),2.);
@@ -342,7 +385,7 @@ void main() {
 		vec3 n=t.n[0].xyz*w.x+t.n[1].xyz*w.y+t.n[2].xyz*w.z;
 		n=dot(n,n)>1e-10?normalize(n):vec3(0,1,0);
 		uvec2 tex=uvec2(fract(uv)*256.);
-		if(v.eye.x!=0.) pos+=n*v.eye.x*elevation[tex.y*256u+tex.x];
+		if(v.eye.x!=0. && (!anchored || all(greaterThan(w,vec3(0.))))) pos+=n*v.eye.x*elevation[tex.y*256u+tex.x];
 		result.p[j]=vec4(pos,t.p[0].w);
 		result.n[j]=vec4(n,0);
 		if(j==0) result.uv[0].xy=uv;

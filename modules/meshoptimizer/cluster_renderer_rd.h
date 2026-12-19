@@ -75,7 +75,9 @@ class ClusterRendererRD : public RefCounted {
 	HashMap<int, Track> tracks;
 	Vector<Channel> channels;
 	Vector<Bone> samples;
-	Pass playback, hierarchy, subdivide;
+	Pass playback, hierarchy, subdivide, tess_schedule;
+	RID mask_buffer, tess_plan, tess_queue;
+	uint32_t live_masks = 0;
 	struct Rig { int offset, count; float margin; };
 	HashMap<int, Rig> rigs;
 	Vector<Bone> locals, bindings;
@@ -95,6 +97,7 @@ class ClusterRendererRD : public RefCounted {
 		int count = 0;
 		float scale = 0, pixels = 0, edge = 0;
 		bool changed = false;
+		bool glass = false, volume = false, stitched = false, blas_glass = false;
 	};
 	HashMap<int, Patch> patches;
 	uint32_t virtual_faces = 0;
@@ -269,6 +272,7 @@ public:
 	bool set_local_pose(int p_id, const Array &p_pose);
 	int add_surface_slot(int p_triangles);
 	bool reserve_surface(int p_id);
+	bool configure_patch(int p_id, bool p_stitched, float p_opacity, Color p_tint, float p_ior, float p_thickness, bool p_volume);
 	bool upload_surface(int p_id, const PackedVector3Array &p_vertices, const PackedVector3Array &p_normals, const PackedVector2Array &p_uv, const Ref<Image> &p_height, float p_scale, float p_pixels);
 	bool set_ray_volume(int p_id);
 	bool set_pose_track(int p_id, const Array &p_frames, float p_rate, float p_phase);

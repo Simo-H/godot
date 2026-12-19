@@ -40,6 +40,9 @@ var _control_used := 0
 var _control_budget := 0
 var _retired_slots := {}
 var _warm_materials := {}
+var _primitive_arrays := {}
+## Keep frequently spawned material variants compiled for this layer's lifetime.
+@export var preload_materials: Array[BaseMaterial3D]=[]
 ## Limit new runtime mesh registrations per frame. Zero drains immediately.
 ## Pending meshes stay in Forward+ until their complete set of slots is ready.
 @export_range(0,128,1,"or_greater") var registrations_per_frame := 0
@@ -285,6 +288,9 @@ void fragment() {
 """
 
 func _ready():
+	for material in preload_materials:
+		if material:
+			material.get_rid()
 	set_process(false)
 	if not ClassDB.class_exists("ClusterRendererRD") or RenderingServer.get_rendering_device() == null:
 		return
@@ -412,6 +418,28 @@ func _displaced_clusters(arrays: Array, count: int) -> Array:
 		result.append(part)
 	return result
 
+# PrimitiveMesh.surface_get_arrays goes through the rendering server.
+# Share one snapshot per simple layout, even across distinct resources.
+# Only geometry is shared. Materials and transforms remain per instance.
+func _slot_arrays(mesh: Mesh, surface: int) -> Array:
+	if surface!=0 or mesh.get_script()!=null or not mesh is PrimitiveMesh:
+		return mesh.surface_get_arrays(surface)
+	var layout := []
+	var kind := mesh.get_class()
+	if kind in ["QuadMesh","PlaneMesh"] and mesh.subdivide_width==0 and mesh.subdivide_depth==0:
+		layout=[mesh.size,mesh.center_offset,mesh.orientation]
+	elif kind=="BoxMesh" and mesh.subdivide_width==0 and mesh.subdivide_depth==0 and mesh.subdivide_height==0:
+		layout=[mesh.size]
+	else:
+		return mesh.surface_get_arrays(surface)
+	layout.append_array([mesh.flip_faces,mesh.add_uv2,mesh.uv2_padding])
+	if _primitive_arrays.has(kind) and _primitive_arrays[kind][0]==layout:
+		return _primitive_arrays[kind][1]
+	var arrays := mesh.surface_get_arrays(surface)
+	if arrays.size()==Mesh.ARRAY_MAX:
+		_primitive_arrays[kind]=[layout,arrays]
+	return arrays
+
 func _insert_surface(node: MeshInstance3D, allow_wait := false) -> bool:
 	var mesh := node.mesh
 	if dynamic_surfaces==0 or _ray_shaders.has(node) or node.skin or node.get_blend_shape_count() or mesh.get_surface_count()==0:
@@ -421,13 +449,26 @@ func _insert_surface(node: MeshInstance3D, allow_wait := false) -> bool:
 	var chunks := []
 	var stride := 3*_slot_faces
 	var required := 0
+	var glass := false
+	var group := clampi(int(node.get_meta("cluster_adaptive_faces",0)),0,_slot_faces)
 	for surface in mesh.get_surface_count():
 		if mesh is ArrayMesh and (mesh.surface_get_primitive_type(surface)!=Mesh.PRIMITIVE_TRIANGLES or mesh.surface_get_format(surface)&Mesh.ARRAY_FORMAT_BONES):
 			return false
 		var mat := node.get_active_material(surface)
-		if mat and (not mat is BaseMaterial3D or mat.transparency!=BaseMaterial3D.TRANSPARENCY_DISABLED):
+		if mat and not mat is BaseMaterial3D:
 			return false
-		var arrays := mesh.surface_get_arrays(surface)
+		if mat and mat.transparency!=BaseMaterial3D.TRANSPARENCY_DISABLED:
+			# The live record supports uniform alpha. Textured masks still
+			# need the static coverage atlas. Keep a volume in one BLAS.
+			if mesh.get_surface_count()!=1 or mat.transparency!=BaseMaterial3D.TRANSPARENCY_ALPHA or mat.albedo_texture or not mat.has_meta("cluster_ray_ior"):
+				return false
+			var ior := float(mat.get_meta("cluster_ray_ior"))
+			var thickness := float(mat.get_meta("cluster_ray_thickness",0.01))
+			if not is_finite(ior) or ior<1 or ior>4 or not is_finite(thickness) or thickness<=0 or thickness>100:
+				return false
+			glass=true
+			group=0
+		var arrays := _slot_arrays(mesh,surface)
 		if arrays.size()!=Mesh.ARRAY_MAX or not arrays[Mesh.ARRAY_VERTEX] is PackedVector3Array:
 			return false
 		var indices = arrays[Mesh.ARRAY_INDEX]
@@ -435,7 +476,14 @@ func _insert_surface(node: MeshInstance3D, allow_wait := false) -> bool:
 		if count==0 or count%3!=0:
 			return false
 		required+=count/3
-		if mat and mat.has_meta("cluster_ray_height"):
+		if glass:
+			if count>stride:
+				return false
+			chunks.append([arrays,mat,0,count])
+		elif group>0:
+			for first in range(0,count,3*group):
+				chunks.append([arrays,mat,first,mini(3*group,count-first)])
+		elif mat and mat.has_meta("cluster_ray_height"):
 			var islands := _displaced_clusters(arrays,count)
 			if islands.size()>_dynamic.size()-chunks.size() and count<=stride:
 				islands=[arrays]
@@ -455,7 +503,7 @@ func _insert_surface(node: MeshInstance3D, allow_wait := false) -> bool:
 			return true
 		return false
 	var slots := []
-	var primary := bool(node.get_meta("cluster_primary",false))
+	var primary := not glass and bool(node.get_meta("cluster_primary",false))
 	for chunk in chunks:
 		var slot: Dictionary=_dynamic.pop_back()
 		slot.faces=int(chunk[3])/3
@@ -470,6 +518,12 @@ func _insert_surface(node: MeshInstance3D, allow_wait := false) -> bool:
 		_slot_changes[slot.id]=true
 		_uploads[slot.id]=_pack_surface(slot,chunk[0],chunk[1],chunk[2],chunk[3])
 		_uploads[slot.id].append(primary)
+		var optics := []
+		if glass:
+			var pane: BaseMaterial3D=chunk[1]
+			optics=[pane.albedo_color.a,pane.get_meta("cluster_ray_tint",Color.WHITE),pane.get_meta("cluster_ray_ior"),pane.get_meta("cluster_ray_thickness",0.01),pane.get_meta("cluster_ray_volume",false)]
+		_uploads[slot.id].append(optics)
+		_uploads[slot.id].append(group>0)
 	_live_slots[node.get_instance_id()]=slots
 	if primary:
 		_show_entry(_instances[slots[0].index],_enabled)
@@ -724,6 +778,7 @@ func _resume_scene():
 	_slot_changes.clear()
 	_dynamic.clear()
 	_warm_materials.clear()
+	_primitive_arrays.clear()
 	_control_used=0
 	_retired_slots.clear()
 	_uploads.clear()
@@ -1267,6 +1322,14 @@ func _render(camera: Transform3D, fov: float, error: float, light: Vector3, powe
 			changes[id]=false
 			continue
 		_gpu.set_ray_only(id,not u[17])
+		var optics: Array=u[18]
+		if not optics.is_empty():
+			if not _gpu.configure_patch(id,u[3]!=null,optics[0],optics[1],optics[2],optics[3],optics[4]):
+				push_error("Invalid live glass parameters")
+				changes[id]=false
+				continue
+		elif u[19]:
+			_gpu.configure_patch(id,true,1.0,Color.WHITE,0.0,0.0,false)
 		if u[13] and not _gpu.set_virtual_texture(id,u[13],u[16]):
 			push_warning("Dynamic albedo exceeds the virtual texture budget")
 		for channel in 2:

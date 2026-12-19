@@ -23,6 +23,7 @@ void ClusterRendererRD::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_local_pose", "id", "pose"), &ClusterRendererRD::set_local_pose);
 	ClassDB::bind_method(D_METHOD("add_surface_slot", "triangles"), &ClusterRendererRD::add_surface_slot);
 	ClassDB::bind_method(D_METHOD("reserve_surface", "id"), &ClusterRendererRD::reserve_surface);
+	ClassDB::bind_method(D_METHOD("configure_patch", "id", "stitched", "opacity", "tint", "ior", "thickness", "volume"), &ClusterRendererRD::configure_patch);
 	ClassDB::bind_method(D_METHOD("upload_surface", "id", "vertices", "normals", "uv", "height", "scale", "pixels"), &ClusterRendererRD::upload_surface);
 	ClassDB::bind_method(D_METHOD("set_ray_volume", "id"), &ClusterRendererRD::set_ray_volume);
 	ClassDB::bind_method(D_METHOD("set_pose_track", "id", "frames", "rate", "phase"), &ClusterRendererRD::set_pose_track);
@@ -564,8 +565,34 @@ void ClusterRendererRD::free_patch(Patch &p_patch) {
 	p_patch.height_snapshot.clear();
 	p_patch.height_bytes = 0;
 	p_patch.bindings = p_patch.control = p_patch.height = p_patch.vertices = RID();
+	p_patch.glass = p_patch.volume = p_patch.stitched = false;
 	p_patch.offset = UINT32_MAX;
 	p_patch.bytes = p_patch.count = 0;
+}
+
+// Each reserved slot has a private optical record. A zero address denotes
+// opaque geometry. Update the index as well as the record on slot reuse.
+bool ClusterRendererRD::configure_patch(int p_id, bool p_stitched, float p_opacity, Color p_tint, float p_ior, float p_thickness, bool p_volume) {
+	if (!ready || !patches.has(p_id) || !patches[p_id].count || !Math::is_finite(p_ior) ||
+			!Math::is_finite(p_opacity) || p_opacity < 0 || p_opacity > 1 ||
+			!Vector3(p_tint.r, p_tint.g, p_tint.b).is_finite() || !Math::is_finite(p_thickness) ||
+			(p_ior != 0 && (p_ior < 1 || p_ior > 4 || p_thickness <= 0 || p_thickness > 100))) {
+		return false;
+	}
+	Patch &patch = patches[p_id];
+	patch.stitched = p_stitched;
+	patch.glass = p_ior != 0;
+	patch.volume = patch.glass && p_volume;
+	patch.changed = true;
+	RD *rd = RD::get_singleton();
+	float address = patch.glass ? live_masks + 9 * patch.slot : 0;
+	if (patch.glass) {
+		float data[9] = { p_opacity, 0, 0, 0, p_ior, p_volume ? -1.0f : p_thickness,
+			CLAMP(p_tint.r, 0.0f, 1.0f), CLAMP(p_tint.g, 0.0f, 1.0f), CLAMP(p_tint.b, 0.0f, 1.0f) };
+		rd->buffer_update(mask_buffer, uint32_t(address) * sizeof(float), sizeof(data), data);
+	}
+	rd->buffer_update(mask_buffer, p_id * sizeof(float), sizeof(float), &address);
+	return true;
 }
 
 bool ClusterRendererRD::upload_surface(int p_id, const PackedVector3Array &p_vertices, const PackedVector3Array &p_normals, const PackedVector2Array &p_uv, const Ref<Image> &p_height, float p_scale, float p_pixels) {
@@ -578,6 +605,10 @@ bool ClusterRendererRD::upload_surface(int p_id, const PackedVector3Array &p_ver
 		}
 		patches[p_id].active_faces = 0;
 		admitted -= patches[p_id].count;
+		if (patches[p_id].glass) {
+			float zero = 0;
+			RD::get_singleton()->buffer_update(mask_buffer, p_id * sizeof(float), sizeof(float), &zero);
+		}
 		drop_maps(p_id);
 		free_patch(patches[p_id]);
 		return true;
@@ -662,6 +693,7 @@ bool ClusterRendererRD::upload_surface(int p_id, const PackedVector3Array &p_ver
 	next.offset = patch.offset;
 	next.page = patch.page;
 	next.active_faces = patch.active_faces;
+	next.blas_glass = patch.blas_glass;
 	next.slot = patch.slot;
 	next.limit = patch.limit;
 	next.bytes = data.size() * sizeof(Triangle);
@@ -671,6 +703,10 @@ bool ClusterRendererRD::upload_surface(int p_id, const PackedVector3Array &p_ver
 	next.scale = p_height.is_valid() ? p_scale : 0;
 	next.changed = true;
 	admitted = admitted - patch.count + next.count;
+	if (patch.glass) {
+		float zero = 0;
+		rd->buffer_update(mask_buffer, p_id * sizeof(float), sizeof(float), &zero);
+	}
 	drop_maps(p_id);
 	free_patch(patch);
 	patch = next;
@@ -771,7 +807,7 @@ bool ClusterRendererRD::setup_pass(Pass &p_pass, const char *p_code, const Vecto
 			}
 			code = code.replace("/*POOL_SIZE*/", itos(shadow_capacity) + "u");
 			code = code.replace("/*RAY_CASES*/", snippets);
-			code = code.replace("/*GLASS*/", glass_count ? "true" : "false");
+			code = code.replace("/*GLASS*/", (glass_count || !patches.is_empty()) ? "true" : "false");
 		}
 		stage.spirv = rd->shader_compile_spirv_from_source(stage.shader_stage, code, RD::SHADER_LANGUAGE_GLSL, &error);
 		ERR_FAIL_COND_V_MSG(stage.spirv.is_empty(), false, error);
@@ -1056,7 +1092,14 @@ bool ClusterRendererRD::initialize(Vector2i p_resolution) {
 		masks.write[i] = coverage_info.has(source) ? materials.size() + coverage_info[source] : 0;
 	}
 	masks.append_array(coverage);
-	RID mask_buffer = keep(rd->storage_buffer_create(masks.size() * sizeof(float), masks.to_byte_array()));
+	live_masks = masks.size();
+	// Coverage addresses are exact integers stored in float32.
+	ERR_FAIL_COND_V(uint64_t(live_masks) + 9 * patches.size() > 0x1000000, false);
+	masks.resize(live_masks + 9 * patches.size());
+	if (!patches.is_empty()) {
+		memset(masks.ptrw() + live_masks, 0, 9 * patches.size() * sizeof(float));
+	}
+	mask_buffer = keep(rd->storage_buffer_create(masks.size() * sizeof(float), masks.to_byte_array()));
 	geom.vertex_count = points.size();
 	geom.vertex_stride = sizeof(F4);
 	geom.vertex_format = RD::DATA_FORMAT_R32G32B32_SFLOAT;
@@ -1143,6 +1186,9 @@ bool ClusterRendererRD::initialize(Vector2i p_resolution) {
 	tess_counts = keep(rd->storage_buffer_create(MAX(int(patches.size()), 1) * 12));
 	rd->buffer_clear(tess_counts, 0, MAX(int(patches.size()), 1) * 12);
 	if (!patches.is_empty()) {
+		tess_plan = keep(rd->storage_buffer_create(patches.size() * 16));
+		tess_queue = keep(rd->storage_buffer_create(patches.size() * 12, {}, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT));
+		ERR_FAIL_COND_V(!setup_pass(tess_schedule, ClusterShaders::tess_schedule, { tess_plan, tess_queue }), false);
 		ERR_FAIL_COND_V(!setup_pass(subdivide, ClusterShaders::subdivide, {}), false);
 	}
 	code_buffer = keep(rd->storage_buffer_create(MAX(1, int(program.size())) * sizeof(Op), program.to_byte_array()));
@@ -1561,7 +1607,8 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 			uint32_t limit = MIN(patch.limit, refinement_budget + patch.count);
 			split = MIN(patch.gpu_split, uint32_t(Math::sqrt(float(limit / patch.count))));
 		}
-		patch.requested = split * split * patch.count;
+		// Stitched triangles have an inner grid and three edge strips.
+		patch.requested = (split * split - (patch.stitched ? split - 1 : 0)) * patch.count;
 		refinement_budget -= patch.requested - patch.count;
 		live_count += patch.requested;
 	}
@@ -1577,7 +1624,31 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 		uint32_t target = live_count ? MIN(MIN(live_limit, control_capacity), Math::next_power_of_2(forecast)) : 0;
 		ERR_FAIL_COND_V(!resize_live_faces(target), RID());
 	}
+	// Schedule only dirty ranges. Upload one compact batch without touching
+	// the indirect command buffer from the host.
+	struct Task {
+		uint32_t slot, count, split, stitched;
+	};
+	LocalVector<Task> tasks;
 	uint32_t cursor = 0;
+	for (const KeyValue<int, Patch> &item : patches) {
+		const Patch &patch = item.value;
+		if (!patch.requested) {
+			continue;
+		}
+		if (patch.changed || patch.requested != patch.active_faces || patch.offset != cursor || patch.bindings.is_null()) {
+			uint32_t split = uint32_t(Math::round(Math::sqrt(float(patch.requested / patch.count))));
+			tasks.push_back({ uint32_t(patch.slot), uint32_t(patch.count), split, uint32_t(patch.stitched) });
+		}
+		cursor += patch.requested;
+	}
+	if (!tasks.is_empty()) {
+		rd->buffer_update(tess_plan, 0, tasks.size() * sizeof(Task), tasks.ptr());
+		Push plan = {};
+		plan.surfaces = tasks.size();
+		compute(tess_schedule, plan, plan.surfaces);
+	}
+	cursor = 0;
 	for (KeyValue<int, Patch> &item : patches) {
 		int id = item.key;
 		Patch &patch = item.value;
@@ -1586,14 +1657,14 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 		}
 		uint32_t offset = cursor;
 		cursor += patch.requested;
-		bool resized = patch.requested != patch.active_faces;
+		bool resized = patch.requested != patch.active_faces || patch.glass != patch.blas_glass;
 		bool rebuild = resized || patch.changed;
 		if (!rebuild && offset == patch.offset && patch.bindings.is_valid()) {
 			continue;
 		}
 		if (resized) {
 			RD::AccelerationStructureGeometry geom;
-			geom.flags = RD::ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT;
+			geom.flags = patch.glass ? 0 : RD::ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT;
 			geom.vertex_format = RD::DATA_FORMAT_R32G32B32_SFLOAT;
 			geom.vertex_stride = sizeof(F4);
 			geom.vertex_count = 3 * patch.requested;
@@ -1618,6 +1689,7 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 			patch.vertices = geom.vertex_buffer;
 			instances.write[id].blas = next;
 			patch.active_faces = patch.requested;
+			patch.blas_glass = patch.glass;
 			history_valid = false;
 		}
 		if (patch.bindings.is_null()) {
@@ -1637,9 +1709,13 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 		job.eye.x = patch.scale;
 		job.surfaces = patch.requested;
 		job.frame = rebuild ? 1 : 0;
-		Pass dispatch = subdivide;
-		dispatch.bindings = patch.bindings;
-		compute(dispatch, job, job.surfaces);
+		job.sun = patch.stitched;
+		auto list = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(list, subdivide.pipeline);
+		rd->compute_list_bind_uniform_set(list, patch.bindings, 0);
+		rd->compute_list_set_push_constant(list, &job, sizeof(Push));
+		rd->compute_list_dispatch_indirect(list, tess_queue, patch.slot * 12);
+		rd->compute_list_end();
 		if (rebuild) {
 			ERR_FAIL_COND_V(rd->blas_build(instances[id].blas) != OK, RID());
 			patch_builds++;
@@ -1834,7 +1910,8 @@ PackedInt32Array ClusterRendererRD::counters() {
 	PackedByteArray bytes = RD::get_singleton()->buffer_get_data(commands);
 	PackedInt32Array stats;
 	ERR_FAIL_COND_V(bytes.size() != 224, stats);
-	stats.resize(107);
+	stats.resize(111);
+	stats.write[107] = stats.write[108] = stats.write[109] = stats.write[110] = 0;
 	stats.write[103] = lod_updates;
 	stats.write[104] = lod_discards;
 	stats.write[105] = admitted;
@@ -1879,6 +1956,10 @@ PackedInt32Array ClusterRendererRD::counters() {
 			}
 			if (item.value.count && instances[item.key].mask && values.size() == patches.size() * 12) {
 				stats.write[78] += item.value.count;
+				stats.write[107] += item.value.glass;
+				stats.write[108] += item.value.volume;
+				stats.write[109] += item.value.stitched;
+				stats.write[110] += item.value.glass && item.value.scale != 0;
 				if (!ray_only[item.key]) {
 					stats.write[84] += reinterpret_cast<const uint32_t *>(values.ptr())[3 * item.value.slot];
 				}
@@ -1888,7 +1969,8 @@ PackedInt32Array ClusterRendererRD::counters() {
 	}
 	stats.write[73] = tracks.size();
 	stats.write[74] = channels.size();
-	stats.write[75] = glass_count;
+	stats.write[75] = glass_count + stats[107];
+	stats.write[77] += stats[108];
 	stats.write[70] = 0;
 	if (!bones.is_empty()) {
 		PackedByteArray jobs = RD::get_singleton()->buffer_get_data(animation_queue, 0, 4);
@@ -1896,8 +1978,8 @@ PackedInt32Array ClusterRendererRD::counters() {
 			memcpy(stats.ptrw() + 70, jobs.ptr(), 4);
 		}
 	}
-	stats.write[71] = coverage_info.size();
-	stats.write[72] = displaced;
+	stats.write[71] = coverage_info.size() + stats[107];
+	stats.write[72] = displaced + stats[110];
 	stats.write[67] = independent_count;
 	stats.write[68] = shadow_capacity;
 	stats.write[69] = ray_shaders.size();
