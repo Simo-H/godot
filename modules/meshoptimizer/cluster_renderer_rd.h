@@ -183,6 +183,7 @@ public:
 	bool initialize(Vector2i p_resolution);
 	~ClusterRendererRD() { finish_reads(); }
 	void set_out_of_core(bool p_enabled);
+	void set_instance_enabled(int p_id, bool p_enabled);
 	void set_instance_transform(int p_id, Transform3D p_transform);
 	void deform(int p_id, const PackedVector3Array &p_positions, const PackedVector3Array &p_normals);
 	void set_lights(const Array &p_lights);

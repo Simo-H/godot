@@ -26,8 +26,11 @@ func _ready():
 	add_child(blue)
 	layer.ray_sources.append(blue)
 	ok=layer.set_ray_shader(blue,0,"if (reflection) radiance=vec3(0.,0.,4.);")
-	var white := Image.create(1,1,false,Image.FORMAT_RGBA8)
-	white.fill(Color.WHITE)
+	# All four original vertices sample zero height. Only new vertices
+	# inside the quad can move ahead of the blue receiver.
+	var white := Image.create(16,16,false,Image.FORMAT_RGBA8)
+	white.fill(Color.BLACK)
+	white.fill_rect(Rect2i(1,1,14,14),Color.WHITE)
 	var stripes := Image.create(4,1,false,Image.FORMAT_RGBA8)
 	stripes.fill(Color.WHITE)
 	stripes.set_pixel(1,0,Color(1,1,1,0))
@@ -37,6 +40,7 @@ func _ready():
 	cutout.albedo_texture=ImageTexture.create_from_image(stripes)
 	cutout.set_meta("cluster_ray_height",ImageTexture.create_from_image(white))
 	cutout.set_meta("cluster_ray_scale",-2.0)
+	cutout.set_meta("cluster_ray_edge",0.095)
 	mask.mesh=QuadMesh.new()
 	mask.position.z=6
 	mask.material_override=cutout
@@ -59,7 +63,7 @@ func _process(_delta):
 		var pixel := image.get_pixelv(image.get_size()/2)
 		var stats := layer.last_stats
 		print("coverage center=",pixel," frame=",frame)
-		ok=ok and layer.is_native() and stats.size()>=73 and stats[71]==2 and stats[72]==1
+		ok=ok and layer.is_native() and stats.size()>=73 and stats[71]==2 and stats[72]==1 and layer.refined_ray_faces>2
 		ok=ok and mask.layers!=0 and glass.layers!=0
 		if frame==26:
 			ok=ok and pixel.b>pixel.r+0.3

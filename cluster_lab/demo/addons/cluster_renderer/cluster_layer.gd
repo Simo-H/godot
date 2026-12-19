@@ -14,6 +14,18 @@ var discovered_lights := 0
 ## Preserve original geometry in Godot's shadow pass while clustered.
 @export var share_shadows := false
 @export var batch_rigid_meshes := false
+## Spare copies per eligible rigid batch, capped at 256 slots per layer.
+@export_range(0,64) var spare_instances := 4
+var refined_ray_faces := 0
+var scene_builds := 0
+var slot_activations := 0
+var _free_slots := {}
+var _live_slots := {}
+var _slot_changes := {}
+var _hidden := {}
+var _known_meshes := {}
+var _slot_ids := []
+var _lights_pending := false
 @export var virtual_sun_shadows := false
 ## Include point and spot lights from Extra Lights in the shared eight-map pool.
 @export var virtual_local_shadows := false
@@ -237,15 +249,123 @@ func _added(node: Node):
 		return
 	if node.get_viewport()!=get_viewport():
 		return
-	if node is MeshInstance3D:
-		if geometry_root and not geometry_root.is_ancestor_of(node):
-			return
-		if static_bodies_only and not node.get_parent() is StaticBody3D:
-			return
-	refresh_scene()
+	if node is Light3D:
+		_queue_lights()
+		return
+	if geometry_root and not geometry_root.is_ancestor_of(node):
+		return
+	if static_bodies_only and not node.get_parent() is StaticBody3D:
+		return
+	_register_mesh.call_deferred(node.get_instance_id())
+
+func _queue_lights():
+	if not _lights_pending:
+		_lights_pending=true
+		_scan_lights.call_deferred()
+
+func _scan_lights():
+	_lights_pending=false
+	if not is_inside_tree():
+		return
+	var scene := get_tree().current_scene
+	if not scene:
+		scene=get_parent()
+	extra_lights=extra_lights.duplicate()
+	extra_lights.clear()
+	discovered_lights=0
+	for light in _explicit_lights:
+		if is_instance_valid(light) and light.is_inside_tree():
+			extra_lights.append(light)
+	for light in scene.find_children("*","Light3D",true,false):
+		if extra_lights.size()>=32:
+			break
+		if light.get_viewport()==get_viewport() and not light.is_in_group("cluster_exclude") and light!=key_light and not extra_lights.has(light):
+			extra_lights.append(light)
+			discovered_lights+=1
+
+func _batch_key(node: MeshInstance3D) -> Array:
+	var mesh := node.mesh
+	if not mesh or mesh.get_surface_count()!=1 or node.skin or node.get_blend_shape_count() or _ray_shaders.has(node):
+		return []
+	if mesh is ArrayMesh and (mesh.surface_get_format(0)&Mesh.ARRAY_FORMAT_BONES):
+		return []
+	var material := node.get_active_material(0)
+	if material and (not material is BaseMaterial3D or material.transparency!=BaseMaterial3D.TRANSPARENCY_DISABLED or material.has_meta("cluster_ray_height")):
+		return []
+	if mesh is BoxMesh and mesh.subdivide_width==0 and mesh.subdivide_height==0 and mesh.subdivide_depth==0:
+		return ["box",material]
+	return [mesh,material]
+
+func _watch_visibility(node: MeshInstance3D):
+	var callback := _visibility_changed.bind(node.get_instance_id())
+	if not node.visibility_changed.is_connected(callback):
+		node.visibility_changed.connect(callback)
+
+func _visibility_changed(uid: int):
+	var node := instance_from_id(uid) as MeshInstance3D
+	if not node or not node.is_inside_tree() or not is_inside_tree() or _retiring:
+		return
+	# Original meshes retain their allocation and toggle GPU masks in _process.
+	if _tracked.has(uid):
+		return
+	if node.is_visible_in_tree():
+		_register_mesh.call_deferred(uid)
+	else:
+		_removed(node)
+
+func _register_mesh(uid: int):
+	var node := instance_from_id(uid) as MeshInstance3D
+	if not node or not is_inside_tree() or not node.is_inside_tree() or _retiring or _tracked.has(uid) or _live_slots.has(uid):
+		return
+	var scene := get_tree().current_scene
+	var root: Node=geometry_root if geometry_root else (scene if scene else get_parent())
+	if node.get_viewport()!=get_viewport() or (static_bodies_only and not node.get_parent() is StaticBody3D):
+		return
+	if not root.is_ancestor_of(node) or node.is_in_group("cluster_exclude"):
+		return
+	_watch_visibility(node)
+	if not node.is_visible_in_tree() or not node.mesh:
+		return
+	if node.layers==0 or node.cast_shadow==GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY:
+		return
+	var key := _batch_key(node)
+	if not _free_slots.has(key) or _free_slots[key].is_empty() or targets.has(node) or ray_sources.has(node):
+		refresh_scene()
+		return
+	var slot: Dictionary=_free_slots[key].pop_back()
+	var scale_basis := Transform3D.IDENTITY
+	if key[0] is String:
+		scale_basis.basis=Basis.from_scale(node.mesh.size)
+	var entry: Array=_instances[slot.index]
+	entry[0]=node
+	entry[1]=slot.basis*scale_basis.affine_inverse()
+	entry[2]=node.layers
+	entry[10]=node.cast_shadow
+	_live_slots[uid]=slot
+	_slot_changes[slot.id]=true
+	discovered_meshes+=1
+	slot_activations+=1
+	_show_entry(entry,_enabled)
 
 func _removed(node: Node):
-	if _tracked.has(node.get_instance_id()):
+	if node is Light3D:
+		_light_history.erase(node)
+		_queue_lights()
+		return
+	var uid := node.get_instance_id()
+	if not node.is_inside_tree() or node.is_queued_for_deletion():
+		_known_meshes.erase(uid)
+	if _live_slots.has(uid):
+		var slot: Dictionary=_live_slots[uid]
+		var entry: Array=_instances[slot.index]
+		_show_entry(entry,false)
+		entry[0]=null
+		_slot_changes[slot.id]=false
+		_free_slots[slot.key].append(slot)
+		_live_slots.erase(uid)
+		_hidden.erase(uid)
+		discovered_meshes-=1
+	elif _tracked.has(uid):
 		refresh_scene()
 
 ## Coalesce tree edits. Release after all preceding render calls finish.
@@ -278,6 +398,11 @@ func _resume_scene():
 	_color=Texture2DRD.new()
 	_depth=Texture2DRD.new()
 	_instances.clear()
+	_live_slots.clear()
+	_free_slots.clear()
+	_slot_changes.clear()
+	_hidden.clear()
+	_slot_ids.clear()
 	_last_poses.clear()
 	_tracked.clear()
 	_light_history.clear()
@@ -315,6 +440,8 @@ func _map(id: int, channel: int, texture: Texture2D):
 func _prepare():
 	if not is_inside_tree():
 		return
+	refined_ray_faces=0
+	scene_builds+=1
 	_gpu = ClassDB.instantiate("ClusterRendererRD")
 	var features := 7 | (8 if virtual_sun_shadows or virtual_local_shadows else 0) | (16 if adaptive_probes or world_radiance else 0) | (32 if world_radiance else 0)
 	_gpu.set_features(features)
@@ -333,20 +460,18 @@ func _prepare():
 		if root is MeshInstance3D:
 			descendants.push_front(root)
 		for node in descendants:
-			if node==_quad or node.get_viewport()!=get_viewport() or node.is_in_group("cluster_exclude") or not node.is_visible_in_tree():
+			if node==_quad or node.get_viewport()!=get_viewport() or node.is_in_group("cluster_exclude"):
 				continue
 			if static_bodies_only and not node.get_parent() is StaticBody3D:
 				continue
+			_watch_visibility(node)
+			if not node.is_visible_in_tree() and not _known_meshes.has(node.get_instance_id()):
+				continue
 			if not candidates.has(node) and not ray_sources.has(node) and node.layers!=0 and node.cast_shadow!=GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY:
 				candidates.append(node)
+				_known_meshes[node.get_instance_id()]=true
 				discovered_meshes+=1
-		extra_lights=extra_lights.duplicate()
-		for light in scene.find_children("*","Light3D",true,false):
-			if extra_lights.size()>=32:
-				break
-			if light.get_viewport()==get_viewport() and not light.is_in_group("cluster_exclude") and light!=key_light and not extra_lights.has(light):
-				extra_lights.append(light)
-				discovered_lights+=1
+		_scan_lights()
 	elif candidates.is_empty():
 		for n in find_children("*","MeshInstance3D",true,false):
 			candidates.append(n)
@@ -358,7 +483,7 @@ func _prepare():
 			_tracked[light.get_instance_id()]=true
 	var batches := {}
 	for node in candidates:
-		if not is_instance_valid(node) or not node.is_visible_in_tree() or node.mesh == null:
+		if not is_instance_valid(node) or not node.is_inside_tree() or node.mesh == null or (not node.is_visible_in_tree() and not _known_meshes.has(node.get_instance_id())):
 			continue
 		_tracked[node.get_instance_id()]=true
 		var mesh: Mesh = node.mesh
@@ -409,7 +534,7 @@ func _prepare():
 			continue
 		var batch_key := []
 		var scale_basis := Transform3D.IDENTITY
-		if batch_rigid_meshes and not skinned and not morph and not proxy_only and mesh.get_surface_count()==1 and graphs.is_empty():
+		if batch_rigid_meshes and not skinned and not morph and not proxy_only and mesh.get_surface_count()==1 and graphs.is_empty() and not _ray_shaders.has(node):
 			var material: Material = node.get_active_material(0)
 			if mesh is BoxMesh and mesh.subdivide_width==0 and mesh.subdivide_height==0 and mesh.subdivide_depth==0:
 				batch_key=["box",material]
@@ -430,10 +555,15 @@ func _prepare():
 			var weights = channels[Mesh.ARRAY_WEIGHTS]
 			channels[Mesh.ARRAY_BONES] = null
 			channels[Mesh.ARRAY_WEIGHTS] = null
-			subset.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,channels)
 			var m := overrides.get(s,node.get_active_material(s)) as BaseMaterial3D
 			if proxy_only and not m and not graphs.has(s) and node.get_active_material(s) is ShaderMaterial:
 				m=ray_material_override
+			if proxy_only and not skinned and not morph and m and m.has_meta("cluster_ray_height") and m.has_meta("cluster_ray_edge"):
+				var refined := preload("res://addons/cluster_renderer/ray_subdivision.gd").refine(channels,node.global_basis,m.get_meta("cluster_ray_edge"))
+				if not is_same(refined,channels):
+					refined_ray_faces+=int(refined[Mesh.ARRAY_INDEX].size()/3)
+					channels=refined
+			subset.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,channels)
 			var glow := Color.BLACK
 			if m and m.emission_enabled:
 				glow = m.emission.srgb_to_linear()*m.emission_energy_multiplier
@@ -529,13 +659,23 @@ func _prepare():
 			if first_id<0:
 				push_warning("Animated instance budget exceeded.")
 				return
-	for batch in batches.values():
-		if batch.copies.is_empty():
+	for key in batches:
+		var batch: Dictionary=batches[key]
+		var reserve := mini(clampi(spare_instances,0,64),256-_slot_ids.size()) if automatic_scene else 0
+		if batch.copies.is_empty() and reserve==0:
 			continue
 		var deltas := []
 		for item in batch.copies:
 			deltas.append(item[0].global_transform*item[1]*batch.basis.affine_inverse())
+		for j in reserve:
+			deltas.append(Transform3D.IDENTITY)
 		var first: int=_gpu.add_instances(batch.id,deltas)
+		if first<0 and reserve>0:
+			deltas.resize(batch.copies.size())
+			reserve=0
+			if deltas.is_empty():
+				continue
+			first=_gpu.add_instances(batch.id,deltas)
 		if first<0:
 			push_warning("Instance batch exceeds renderer limits. Keeping Forward+ meshes.")
 			return
@@ -544,6 +684,13 @@ func _prepare():
 			var copy: MeshInstance3D=item[0]
 			_instances.append([copy,batch.basis*item[1].affine_inverse(),copy.layers,[first+k],false,false,null,null,null,false,copy.cast_shadow])
 			_last_poses.append(deltas[k])
+		_free_slots[key]=[]
+		for j in reserve:
+			var id: int=first+batch.copies.size()+j
+			_slot_ids.append(id)
+			_free_slots[key].append({"key":key,"id":id,"index":_instances.size(),"basis":batch.basis})
+			_instances.append([null,batch.basis,0,[id],false,false,null,null,null,false,0])
+			_last_poses.append(Transform3D.IDENTITY)
 	_images.clear()
 	if _instances.is_empty():
 		return
@@ -584,16 +731,22 @@ func _start():
 		_started = _gpu.initialize(_resolution)
 	if not _started:
 		set_process.call_deferred(false)
+	else:
+		for id in _slot_ids:
+			_gpu.set_instance_enabled(id,false)
+
+func _show_entry(entry: Array, value: bool):
+	if is_instance_valid(entry[0]) and not entry[9]:
+		var shadow_only := share_shadows and int(entry[10])!=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		entry[0].cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY if value and shadow_only else entry[10]
+		entry[0].layers = 0 if value and not shadow_only else entry[2]
 
 func _show_cluster(value: bool):
 	if _enabled == value:
 		return
 	_enabled = value
 	for entry in _instances:
-		if is_instance_valid(entry[0]) and not entry[9]:
-			var shadow_only := share_shadows and int(entry[10])!=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-			entry[0].cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY if value and shadow_only else entry[10]
-			entry[0].layers = 0 if value and not shadow_only else entry[2]
+		_show_entry(entry,value)
 	if is_instance_valid(_quad):
 		_quad.visible = value and not _effect
 	if _effect:
@@ -615,11 +768,26 @@ func _process(_delta):
 	var poses: Array[Transform3D] = []
 	var animations := []
 	for entry in _instances:
+		if typeof(entry[0])==TYPE_NIL:
+			poses.append(Transform3D.IDENTITY)
+			continue
 		if not is_instance_valid(entry[0]):
 			_show_cluster(false)
 			return
 		var n := entry[0] as MeshInstance3D
-		if not is_instance_valid(n) or not n.is_visible_in_tree() or is_zero_approx(n.global_basis.determinant()) or ((camera.cull_mask & entry[2]) == 0 and not (entry[9] and entry[2]==0)):
+		var shown: bool = n.is_visible_in_tree() and ((camera.cull_mask & entry[2])!=0 or (entry[9] and entry[2]==0))
+		var uid := n.get_instance_id()
+		if _hidden.has(uid)==shown:
+			if shown:
+				_hidden.erase(uid)
+			else:
+				_hidden[uid]=true
+			for id in entry[3]:
+				_slot_changes[id]=shown
+		if not shown:
+			poses.append(Transform3D.IDENTITY)
+			continue
+		if is_zero_approx(n.global_basis.determinant()):
 			_show_cluster(false)
 			return
 		poses.append(n.global_transform*entry[1].affine_inverse())
@@ -675,13 +843,16 @@ func _process(_delta):
 		pos = key_light.global_position
 	_quad.layers = camera.cull_mask
 	_quad.global_position = camera.global_position
-	RenderingServer.call_on_render_thread(_render.bind(camera.get_camera_transform(),fov,pixel_error,pos,power,poses,animations,lights,updates))
+	RenderingServer.call_on_render_thread(_render.bind(camera.get_camera_transform(),fov,pixel_error,pos,power,poses,animations,lights,updates,_slot_changes))
+	_slot_changes={}
 	if _bound:
 		_show_cluster(true)
 
-func _render(camera: Transform3D, fov: float, error: float, light: Vector3, power: Color, poses: Array[Transform3D], animations: Array, lights: Array, updates: Array):
+func _render(camera: Transform3D, fov: float, error: float, light: Vector3, power: Color, poses: Array[Transform3D], animations: Array, lights: Array, updates: Array, changes: Dictionary):
 	if not _started:
 		return
+	for id in changes:
+		_gpu.set_instance_enabled(id,changes[id])
 	for i in poses.size():
 		if not poses[i].is_equal_approx(_last_poses[i]):
 			for id in _instances[i][3]:

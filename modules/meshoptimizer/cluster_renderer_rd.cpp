@@ -24,6 +24,7 @@ void ClusterRendererRD::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("load_archive", "path"), &ClusterRendererRD::load_archive);
 	ClassDB::bind_method(D_METHOD("save_archive", "path"), &ClusterRendererRD::save_archive);
 	ClassDB::bind_method(D_METHOD("set_out_of_core", "enabled"), &ClusterRendererRD::set_out_of_core);
+	ClassDB::bind_method(D_METHOD("set_instance_enabled", "id", "enabled"), &ClusterRendererRD::set_instance_enabled);
 	ClassDB::bind_method(D_METHOD("set_instance_transform", "id", "transform"), &ClusterRendererRD::set_instance_transform);
 	ClassDB::bind_method(D_METHOD("deform", "id", "positions", "normals"), &ClusterRendererRD::deform);
 	ClassDB::bind_method(D_METHOD("set_lights", "lights"), &ClusterRendererRD::set_lights);
@@ -192,6 +193,21 @@ void ClusterRendererRD::set_offset(int p_id, Vector3 p_offset) {
 	set_instance_transform(p_id, delta);
 }
 
+// Keep the BLAS and page references alive while an instance is hidden.
+// Hide its raster page and exclude the instance from every ray query.
+void ClusterRendererRD::set_instance_enabled(int p_id, bool p_enabled) {
+	ERR_FAIL_INDEX(p_id, instances.size());
+	ERR_FAIL_COND(!ready);
+	if (bool(instances[p_id].mask) == p_enabled) {
+		return;
+	}
+	instances.write[p_id].mask = p_enabled ? 0xff : 0;
+	set_instance_transform(p_id, transforms[p_id]);
+	shadow_valid = false;
+	world_valid = false;
+	history_valid = false;
+}
+
 void ClusterRendererRD::set_instance_transform(int p_id, Transform3D p_transform) {
 	ERR_FAIL_INDEX(p_id, transforms.size());
 	ERR_FAIL_COND(!p_transform.is_finite() || Math::is_zero_approx(p_transform.basis.determinant()));
@@ -219,7 +235,7 @@ void ClusterRendererRD::set_instance_transform(int p_id, Transform3D p_transform
 		int source = pages[clone_pages[p_id - starts.size()]].material;
 		m.axes[2].w = -float(bone_base[p_id] - bone_base[source]);
 	}
-	if (ray_only[p_id]) {
+	if (ray_only[p_id] || (ready && !instances[p_id].mask)) {
 		m.axes[1].w = -1;
 	}
 	if (ready) {
