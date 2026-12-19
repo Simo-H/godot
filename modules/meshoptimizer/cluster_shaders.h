@@ -296,8 +296,7 @@ layout(std430,binding=4) writeonly buffer Stats { uint sizes[]; };
 void main() {
 	uint i=gl_GlobalInvocationID.x;
 	if(i>=v.surfaces) return;
-	uint factor=1u;
-	if(v.eye.z>0.) while(factor<64u && factor*4u*v.base_pages<=v.surfaces && v.eye.y>v.eye.z*sqrt(float(factor))) factor*=4u;
+	uint factor=v.surfaces/v.base_pages;
 	if(i==0u) sizes[v.mode]=factor*v.base_pages;
 	uint dst=v.clusters+i;
 	Triangle t=control[min(i/factor,v.base_pages-1u)];
@@ -314,7 +313,6 @@ void main() {
 	result.uv[1]=faces[dst].uv[1];
 	for(int j=0;j<3;j++) {
 		vec3 w=j==0?a:(j==1?b:c);
-		if(i>=factor*v.base_pages) w=a;
 		vec2 uv=t.uv[0].xy*w.x+t.uv[0].zw*w.y+t.uv[1].xy*w.z;
 		vec3 pos=t.p[0].xyz*w.x+t.p[1].xyz*w.y+t.p[2].xyz*w.z;
 		vec3 n=t.n[0].xyz*w.x+t.n[1].xyz*w.y+t.n[2].xyz*w.z;
@@ -425,7 +423,9 @@ void main() {
 		return;
 	}
 	i=jobs[gl_WorkGroupID.x]*64u+gl_LocalInvocationIndex;
-	if(i<v.surfaces) {
+	// A scheduled group may straddle the boundary between an actor and
+	// a cached patch. Never overwrite an unskinned neighbor.
+	if(i<v.surfaces && mat[uint(ray[i].p[0].w)].maps[1].w!=0u) {
 		Triangle t=deform(ray[i]);
 		surfaces[i]=t;
 		for(uint j=0u;j<3u;j++) points[3u*i+j]=t.p[j];
@@ -1266,6 +1266,8 @@ void main() {
 	if (v.mode==0u) {
 		if (i>=v.surfaces) return;
 		Triangle s=tri[i];
+		Material owner=mat[uint(s.p[0].w)];
+		if(owner.axis[1].w==-3. || (owner.axis[1].w<=-2. && float(i)>=owner.axis[2].w)) return;
 		uint start=uint(s.uv[1].z), side=uint(s.uv[1].w);
 		// Update one quarter of the world-space charts per frame.
 		if (v.frame>0u && (i&3u)!=(v.frame&3u)) {

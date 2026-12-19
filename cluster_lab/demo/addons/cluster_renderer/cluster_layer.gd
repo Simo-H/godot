@@ -24,7 +24,14 @@ var _live_slots := {}
 var _slot_changes := {}
 @export var gpu_hierarchy := false
 @export var animation_margin := 3.0
-@export_range(0,32) var dynamic_surfaces := 0
+@export_range(0,256,1,"or_greater") var dynamic_surfaces := 0
+@export_range(128,4096,64) var dynamic_slot_triangles := 1024
+var _slot_faces := 1024
+## Limit new runtime mesh registrations per frame. Zero drains immediately.
+## Pending meshes stay in Forward+ until their complete set of slots is ready.
+@export_range(0,128,1,"or_greater") var registrations_per_frame := 0
+var _pending_nodes := {}
+var _reclaimed_frame := -1
 var _uploads := {}
 var _height_images := {}
 var _dynamic := []
@@ -283,7 +290,7 @@ func _added(node: Node):
 		return
 	if static_bodies_only and not node.get_parent() is StaticBody3D:
 		return
-	_register_mesh.call_deferred(node.get_instance_id())
+	_enqueue_mesh.call_deferred(node.get_instance_id())
 
 func _queue_lights():
 	if not _lights_pending:
@@ -336,7 +343,7 @@ func _visibility_changed(uid: int):
 	if _tracked.has(uid):
 		return
 	if node.is_visible_in_tree():
-		_register_mesh.call_deferred(uid)
+		_enqueue_mesh.call_deferred(uid)
 	else:
 		_removed(node)
 
@@ -347,6 +354,7 @@ func _insert_surface(node: MeshInstance3D) -> bool:
 	# Validate the whole mesh before consuming any reservations. A failed
 	# section must leave the pool untouched for ordinary scene registration.
 	var chunks := []
+	var stride := 3*_slot_faces
 	for surface in mesh.get_surface_count():
 		if mesh is ArrayMesh and (mesh.surface_get_primitive_type(surface)!=Mesh.PRIMITIVE_TRIANGLES or mesh.surface_get_format(surface)&Mesh.ARRAY_FORMAT_BONES):
 			return false
@@ -358,13 +366,13 @@ func _insert_surface(node: MeshInstance3D) -> bool:
 			return false
 		var indices = arrays[Mesh.ARRAY_INDEX]
 		var count: int=indices.size() if indices!=null else arrays[Mesh.ARRAY_VERTEX].size()
-		if count==0 or count%3!=0 or count>3072*(_dynamic.size()-chunks.size()):
+		if count==0 or count%3!=0 or count>stride*(_dynamic.size()-chunks.size()):
 			return false
 		# Displaced sections need one common subdivision level across edges.
-		if count>3072 and mat and mat.has_meta("cluster_ray_height"):
+		if count>stride and mat and mat.has_meta("cluster_ray_height"):
 			return false
-		for first in range(0,count,3072):
-			chunks.append([arrays,mat,first,mini(3072,count-first)])
+		for first in range(0,count,stride):
+			chunks.append([arrays,mat,first,mini(stride,count-first)])
 	var slots := []
 	var primary := bool(node.get_meta("cluster_primary",false))
 	for chunk in chunks:
@@ -413,6 +421,28 @@ func _pack_surface(arrays: Array, mat: BaseMaterial3D, first: int, count: int) -
 		mat.get_meta("cluster_ray_pixels",12.0) if height else 0.0,mat.albedo_color.srgb_to_linear() if mat else Color.WHITE,
 		mat.emission.srgb_to_linear()*mat.emission_energy_multiplier if mat and mat.emission_enabled else Color.BLACK,mat.roughness if mat else 0.8]
 
+func _enqueue_mesh(uid: int):
+	if registrations_per_frame<=0:
+		_register_mesh(uid)
+	elif not _retiring and is_instance_id_valid(uid) and not _live_slots.has(uid) and not _tracked.has(uid):
+		_pending_nodes[uid]=true
+
+func _drain_mesh_queue():
+	if _pending_nodes.is_empty() or _retiring or _refresh_pending:
+		return
+	var budget := registrations_per_frame if registrations_per_frame>0 else _pending_nodes.size()
+	# Dictionary iteration retains insertion order. Erase outside iteration.
+	var batch: Array[int]=[]
+	for uid in _pending_nodes:
+		batch.append(uid)
+		if batch.size()>=budget:
+			break
+	for uid in batch:
+		_pending_nodes.erase(uid)
+		_register_mesh(uid)
+		if _refresh_pending:
+			break
+
 func _register_mesh(uid: int):
 	var node := instance_from_id(uid) as MeshInstance3D
 	if not node or not is_inside_tree() or not node.is_inside_tree() or _retiring or _tracked.has(uid) or _live_slots.has(uid):
@@ -432,10 +462,12 @@ func _register_mesh(uid: int):
 	# first so same-frame replacements can reuse their slots.
 	if node.is_queued_for_deletion():
 		return
-	for resident_id in _live_slots.keys():
-		var resident := instance_from_id(resident_id) as MeshInstance3D
-		if resident and resident.is_queued_for_deletion():
-			_removed(resident)
+	if _reclaimed_frame!=Engine.get_process_frames():
+		_reclaimed_frame=Engine.get_process_frames()
+		for resident_id in _live_slots.keys():
+			var resident := instance_from_id(resident_id) as MeshInstance3D
+			if resident and resident.is_queued_for_deletion():
+				_removed(resident)
 	var key := _batch_key(node)
 	if node.get_meta("cluster_primary",false) or not _free_slots.has(key) or _free_slots[key].is_empty() or targets.has(node) or ray_sources.has(node):
 		if not targets.has(node) and not ray_sources.has(node) and _insert_surface(node):
@@ -463,6 +495,7 @@ func _removed(node: Node):
 		_queue_lights()
 		return
 	var uid := node.get_instance_id()
+	_pending_nodes.erase(uid)
 	if not node.is_inside_tree() or node.is_queued_for_deletion():
 		_known_meshes.erase(uid)
 	if _live_slots.has(uid):
@@ -513,6 +546,7 @@ func _resume_scene():
 	_depth=Texture2DRD.new()
 	_instances.clear()
 	_live_slots.clear()
+	_pending_nodes.clear()
 	_free_slots.clear()
 	_slot_changes.clear()
 	_dynamic.clear()
@@ -598,10 +632,37 @@ func _prepare():
 	for light in extra_lights:
 		if is_instance_valid(light):
 			_tracked[light.get_instance_id()]=true
+	if automatic_scene and dynamic_surfaces>0:
+		_slot_faces=clampi(dynamic_slot_triangles/64,2,64)*64
+		if dynamic_surfaces>1000000/_slot_faces:
+			push_warning("Dynamic reservations exceed the scene ray triangle budget.")
+			return
+		_gpu.set_features(features|64)
+		var pool := PlaneMesh.new()
+		pool.subdivide_width=31
+		pool.subdivide_depth=_slot_faces/64-1
+		for j in dynamic_surfaces:
+			var id: int=_gpu.add_mesh(pool,Transform3D.IDENTITY,Color.WHITE,Color.BLACK,1.0)
+			if id<0:
+				return
+			_gpu.set_ray_only(id,true)
+			if not _gpu.reserve_surface(id):
+				return
+			_dynamic.append({"id":id,"index":_instances.size()})
+			_slot_ids.append(id)
+			_instances.append([null,Transform3D.IDENTITY,0,[id],false,false,null,null,null,true,0])
+			_last_poses.append(Transform3D.IDENTITY)
+		_gpu.set_features(features)
 	var batches := {}
 	for node in candidates:
 		if not is_instance_valid(node) or not node.is_inside_tree() or node.mesh == null or (not node.is_visible_in_tree() and not _known_meshes.has(node.get_instance_id())):
 			continue
+		# Route tagged scene-authored surfaces through the same allocator
+		# as later arrivals. Fall through to ordinary registration on overflow.
+		if automatic_scene and node.get_meta("cluster_primary",false) and not targets.has(node) and not ray_sources.has(node) and not _pose_copies.has(node) and node.is_visible_in_tree():
+			if _insert_surface(node):
+				discovered_meshes-=1
+				continue
 		_tracked[node.get_instance_id()]=true
 		var mesh: Mesh = node.mesh
 		var morph: bool = node.get_blend_shape_count() > 0
@@ -772,22 +833,6 @@ func _prepare():
 			batches[batch_key]={"id":ids[0],"copies":[],"basis":node.global_transform*scale_basis}
 		_instances.append([node,node.global_transform,node.layers,ids,morph,skinned,rig,skin,binds,proxy_only,node.cast_shadow])
 		_last_poses.append(Transform3D.IDENTITY)
-	if automatic_scene and dynamic_surfaces>0:
-		_gpu.set_features(features|64)
-		var pool := PlaneMesh.new()
-		pool.subdivide_width=31
-		pool.subdivide_depth=15
-		for j in mini(dynamic_surfaces,32):
-			var id: int=_gpu.add_mesh(pool,Transform3D.IDENTITY,Color.WHITE,Color.BLACK,1.0)
-			if id<0:
-				return
-			_gpu.set_ray_only(id,true)
-			if not _gpu.reserve_surface(id):
-				return
-			_dynamic.append({"id":id,"index":_instances.size()})
-			_slot_ids.append(id)
-			_instances.append([null,Transform3D.IDENTITY,0,[id],false,false,null,null,null,true,0])
-			_last_poses.append(Transform3D.IDENTITY)
 	_gpu.set_features(features)
 	for entry in _instances:
 		if not _pose_copies.has(entry[0]) or not (entry[4] or entry[5]):
@@ -813,7 +858,7 @@ func _prepare():
 					return
 	for key in batches:
 		var batch: Dictionary=batches[key]
-		var reserve := mini(clampi(spare_instances,0,64),256-_slot_ids.size()) if automatic_scene else 0
+		var reserve := mini(clampi(spare_instances,0,64),maxi(0,256-(_slot_ids.size()-dynamic_surfaces))) if automatic_scene else 0
 		if batch.copies.is_empty() and reserve==0:
 			continue
 		var deltas := []
@@ -917,6 +962,7 @@ func _process(_delta):
 	if not _update_segments():
 		_show_cluster(false)
 		return
+	_drain_mesh_queue()
 	var poses: Array[Transform3D] = []
 	var animations := []
 	for entry in _instances:

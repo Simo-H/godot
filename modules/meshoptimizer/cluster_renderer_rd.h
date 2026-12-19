@@ -83,7 +83,10 @@ class ClusterRendererRD : public RefCounted {
 		Cluster page = {};
 		RID control, height, bindings;
 		Ref<Image> batch_image;
-		uint32_t bytes = 0, height_bytes = 0;
+		Vector<uint8_t> height_snapshot;
+		Vector2i image_size;
+		Image::Format image_format = Image::FORMAT_MAX;
+		uint32_t bytes = 0, height_bytes = 0, active_faces = 0;
 		int slot = 0;
 		int count = 0;
 		float scale = 0, pixels = 0, edge = 0;
@@ -92,6 +95,7 @@ class ClusterRendererRD : public RefCounted {
 	HashMap<int, Patch> patches;
 	uint32_t control_capacity = 0, cached_faces = 0, cache_hits = 0;
 	RID tess_counts;
+	uint32_t patch_builds = 0;
 	void free_patch(Patch &p_patch);
 	RID make_bindings(RID p_shader, const Vector<RID> &p_inputs);
 	int volume_count = 0;

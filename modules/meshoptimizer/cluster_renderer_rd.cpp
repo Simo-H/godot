@@ -245,8 +245,12 @@ void ClusterRendererRD::set_instance_transform(int p_id, Transform3D p_transform
 	}
 	// Negative scale hides the original hierarchy. -2 enables only its
 	// tessellated alias page while the corresponding TLAS instance is live.
-	if (patches.has(p_id) && !ray_only[p_id] && ready && instances[p_id].mask) {
-		m.axes[1].w = -2;
+	if (patches.has(p_id)) {
+		// Slots do not carry a skin or normal map. Encode the active card
+		// range for the GI pass, including ray-only patches.
+		const Patch &patch = patches[p_id];
+		m.axes[1].w = !ready || !instances[p_id].mask || !patch.active_faces ? -3 : (ray_only[p_id] ? -4 : -2);
+		m.axes[2].w = starts[p_id] + patch.active_faces;
 	} else if (ray_only[p_id] || (ready && !instances[p_id].mask)) {
 		m.axes[1].w = -1;
 	}
@@ -491,7 +495,7 @@ bool ClusterRendererRD::set_local_pose(int p_id, const Array &p_pose) {
 }
 
 bool ClusterRendererRD::reserve_surface(int p_id) {
-	if (!resources.is_empty() || p_id < 0 || p_id >= starts.size() || !ray_only[p_id] || bone_count[p_id] || patches.has(p_id) || patches.size() >= 32 || extra_triangles + source_count(p_id) > 2000000) {
+	if (!resources.is_empty() || p_id < 0 || p_id >= starts.size() || !ray_only[p_id] || bone_count[p_id] || patches.has(p_id) || extra_triangles + source_count(p_id) > 2000000) {
 		return false;
 	}
 	Patch patch;
@@ -499,6 +503,7 @@ bool ClusterRendererRD::reserve_surface(int p_id) {
 	extra_triangles += source_count(p_id);
 	control_capacity += source_count(p_id);
 	patches.insert(p_id, patch);
+	set_instance_transform(p_id, transforms[p_id]);
 	return true;
 }
 
@@ -522,6 +527,7 @@ void ClusterRendererRD::free_patch(Patch &p_patch) {
 		}
 	}
 	p_patch.batch_image.unref();
+	p_patch.height_snapshot.clear();
 	p_patch.height_bytes = 0;
 	p_patch.bindings = p_patch.control = p_patch.height = RID();
 	p_patch.bytes = p_patch.count = 0;
@@ -530,6 +536,12 @@ void ClusterRendererRD::free_patch(Patch &p_patch) {
 bool ClusterRendererRD::upload_surface(int p_id, const PackedVector3Array &p_vertices, const PackedVector3Array &p_normals, const PackedVector2Array &p_uv, const Ref<Image> &p_height, float p_scale, float p_pixels) {
 	if (ready && patches.has(p_id) && p_vertices.is_empty() && p_normals.is_empty() && p_uv.is_empty()) {
 		set_instance_enabled(p_id, false);
+		if (instances[p_id].blas.is_valid()) {
+			RD::get_singleton()->free_rid(instances[p_id].blas);
+			instances.write[p_id].blas = RID();
+			moved = true;
+		}
+		patches[p_id].active_faces = 0;
 		free_patch(patches[p_id]);
 		return true;
 	}
@@ -564,12 +576,25 @@ bool ClusterRendererRD::upload_surface(int p_id, const PackedVector3Array &p_ver
 	Patch next;
 	next.control = rd->storage_buffer_create(data.size() * sizeof(Triangle), data.to_byte_array());
 	next.batch_image = p_height;
-	// A batch sees one immutable snapshot per Image. Existing patches keep
-	// their field alive after the CPU references are dropped at render time.
+	// Retain a bounded copy-on-write snapshot for small source maps. A
+	// texture can change between frames without changing its resource ID.
+	if (p_height.is_valid() && p_height->get_data_size() <= 256 * 1024) {
+		next.height_snapshot = p_height->get_data();
+		next.image_size = p_height->get_size();
+		next.image_format = p_height->get_format();
+	}
 	for (const KeyValue<int, Patch> &other : patches) {
-		if (p_height.is_valid() && &other.value != &patch && other.value.batch_image == p_height) {
-			next.height = other.value.height;
-			next.height_bytes = other.value.height_bytes;
+		const Patch &candidate = other.value;
+		if (&candidate == &patch || candidate.height.is_null() || p_height.is_null()) {
+			continue;
+		}
+		bool same = !next.height_snapshot.is_empty() && candidate.image_format == next.image_format &&
+				candidate.image_size == next.image_size && candidate.height_snapshot.size() == next.height_snapshot.size() &&
+				memcmp(candidate.height_snapshot.ptr(), next.height_snapshot.ptr(), next.height_snapshot.size()) == 0;
+		if (same || (next.height_snapshot.is_empty() && candidate.batch_image == p_height)) {
+			next.height = candidate.height;
+			next.height_bytes = candidate.height_bytes;
+			next.height_snapshot = candidate.height_snapshot;
 			break;
 		}
 	}
@@ -594,6 +619,7 @@ bool ClusterRendererRD::upload_surface(int p_id, const PackedVector3Array &p_ver
 		return false;
 	}
 	next.page = patch.page;
+	next.active_faces = patch.active_faces;
 	next.slot = patch.slot;
 	next.bytes = data.size() * sizeof(Triangle);
 	next.count = data.size();
@@ -907,6 +933,12 @@ bool ClusterRendererRD::initialize(Vector2i p_resolution) {
 			box.expand_to(pos);
 		}
 		caster_bounds.push_back(box);
+		if (patches.has(i)) {
+			// Keep a stable TLAS instance index without a placeholder BLAS.
+			instance.mask = 0;
+			instances.push_back(instance);
+			continue;
+		}
 		instance.blas = keep(rd->blas_create(Span<RD::AccelerationStructureGeometry>(&geom, 1), RD::ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT));
 		ERR_FAIL_COND_V(instance.blas.is_null() || rd->blas_build(instance.blas) != OK, false);
 		instances.push_back(instance);
@@ -1311,29 +1343,54 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 		int id = item.key;
 		Patch &patch = item.value;
 		patch.batch_image.unref();
-		if (!patch.count || !instances[id].mask || (!patch.changed && patch.pixels <= 0 && bones.is_empty())) {
+		if (!patch.count || !instances[id].mask) {
 			continue;
 		}
 		Push job = {};
 		job.clusters = starts[id];
-		job.surfaces = source_count(id);
 		job.base_pages = patch.count;
 		job.mode = patch.slot;
-		job.frame = 0;
 		job.eye.x = patch.scale;
-		Vector3 center = transforms[id].xform(caster_bounds[id].get_center());
-		Vector3 scale = transforms[id].basis.get_scale().abs();
-		job.eye.y = patch.edge * scale[scale.max_axis_index()] * height * 0.5f / (MAX(0.01f, center.distance_to(p_camera.origin)) * Math::tan(Math::deg_to_rad(p_fov * 0.5f)));
-		job.eye.z = patch.pixels;
+		// One uniform split per patch. Choose the level once so the
+		// GPU dispatch and Vulkan build agree without a counter readback.
+		uint32_t split = 1;
+		if (patch.pixels > 0) {
+			Vector3 center = transforms[id].xform(caster_bounds[id].get_center());
+			Vector3 scale = transforms[id].basis.get_scale().abs();
+			float projected = patch.edge * scale[scale.max_axis_index()] * height * 0.5f / (MAX(0.01f, center.distance_to(p_camera.origin)) * Math::tan(Math::deg_to_rad(p_fov * 0.5f)));
+			while (split < 8 && split * split * 4 * patch.count <= source_count(id) && projected > patch.pixels * split) {
+				split *= 2;
+			}
+		}
+		job.surfaces = split * split * patch.count;
+		if (!patch.changed && job.surfaces == patch.active_faces) {
+			continue;
+		}
+		if (job.surfaces != patch.active_faces) {
+			RD::AccelerationStructureGeometry geom;
+			geom.flags = RD::ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT;
+			geom.vertex_format = RD::DATA_FORMAT_R32G32B32_SFLOAT;
+			geom.vertex_buffer = rt_vertices;
+			geom.vertex_offset = starts[id] * 3 * sizeof(F4);
+			geom.vertex_stride = sizeof(F4);
+			geom.vertex_count = 3 * job.surfaces;
+			RID next = rd->blas_create(Span<RD::AccelerationStructureGeometry>(&geom, 1), RD::ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT);
+			ERR_FAIL_COND_V(next.is_null(), RID());
+			if (instances[id].blas.is_valid()) {
+				rd->free_rid(instances[id].blas);
+			}
+			instances.write[id].blas = next;
+			patch.active_faces = job.surfaces;
+			set_instance_transform(id, transforms[id]);
+		}
 		Pass dispatch = subdivide;
 		dispatch.bindings = patch.bindings;
 		compute(dispatch, job, job.surfaces);
 		ERR_FAIL_COND_V(rd->blas_build(instances[id].blas) != OK, RID());
+		patch_builds++;
 		moved = true;
 		patch.changed = false;
-		if (patch.pixels > 0) {
-			shadow_valid = false;
-		}
+		shadow_valid = false;
 	}
 	if (moved) {
 		ERR_FAIL_COND_V(rd->tlas_build(world, instances) != OK, RID());
@@ -1499,7 +1556,9 @@ PackedInt32Array ClusterRendererRD::counters() {
 	PackedByteArray bytes = RD::get_singleton()->buffer_get_data(commands);
 	PackedInt32Array stats;
 	ERR_FAIL_COND_V(bytes.size() != 224, stats);
-	stats.resize(85);
+	stats.resize(88);
+	stats.write[85] = stats.write[86] = 0;
+	stats.write[87] = patch_builds;
 	stats.write[83] = stats.write[84] = 0;
 	stats.write[80] = cache_hits;
 	stats.write[81] = cached_faces;
@@ -1512,6 +1571,10 @@ PackedInt32Array ClusterRendererRD::counters() {
 		PackedByteArray values = RD::get_singleton()->buffer_get_data(tess_counts);
 		for (const KeyValue<int, Patch> &item : patches) {
 			stats.write[83] += item.value.bytes;
+			if (instances[item.key].blas.is_valid()) {
+				stats.write[85]++;
+				stats.write[86] += item.value.active_faces;
+			}
 			if (item.value.height.is_valid() && !fields.has(item.value.height)) {
 				fields.insert(item.value.height);
 				stats.write[83] += item.value.height_bytes;
@@ -1561,7 +1624,12 @@ PackedInt32Array ClusterRendererRD::counters() {
 
 void ClusterRendererRD::release() {
 	finish_reads();
+	patch_builds = 0;
 	for (KeyValue<int, Patch> &item : patches) {
+		if (item.key < instances.size() && instances[item.key].blas.is_valid()) {
+			RD::get_singleton()->free_rid(instances[item.key].blas);
+		}
+		item.value.active_faces = 0;
 		free_patch(item.value);
 	}
 	RD *rd = RD::get_singleton();
@@ -2332,7 +2400,7 @@ void ClusterRendererRD::set_ray_only(int p_id, bool p_enabled) {
 // transform is relative to the geometry supplied to add_mesh.
 int ClusterRendererRD::add_instances(int p_source, const Array &p_transforms) {
 	ERR_FAIL_INDEX_V(p_source, starts.size(), -1);
-	if (!resources.is_empty() || p_transforms.is_empty() ||
+	if (!resources.is_empty() || patches.has(p_source) || p_transforms.is_empty() ||
 			pages.size() + clone_pages.size() + p_transforms.size() > 65535) {
 		return -1;
 	}
