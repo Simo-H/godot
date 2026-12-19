@@ -419,7 +419,9 @@ func _pack_surface(arrays: Array, mat: BaseMaterial3D, first: int, count: int) -
 			height=_height_images[texture]
 	return [points,normals,uv,height,mat.get_meta("cluster_ray_scale",1.0) if height else 0.0,
 		mat.get_meta("cluster_ray_pixels",12.0) if height else 0.0,mat.albedo_color.srgb_to_linear() if mat else Color.WHITE,
-		mat.emission.srgb_to_linear()*mat.emission_energy_multiplier if mat and mat.emission_enabled else Color.BLACK,mat.roughness if mat else 0.8]
+		mat.emission.srgb_to_linear()*mat.emission_energy_multiplier if mat and mat.emission_enabled else Color.BLACK,mat.roughness if mat else 0.8,
+		mat.metallic if mat else 0.0,mat.metallic_specular if mat else 0.5,
+		mat.clearcoat if mat and mat.clearcoat_enabled else 0.0]
 
 func _enqueue_mesh(uid: int):
 	if registrations_per_frame<=0:
@@ -637,22 +639,14 @@ func _prepare():
 		if dynamic_surfaces>1000000/_slot_faces:
 			push_warning("Dynamic reservations exceed the scene ray triangle budget.")
 			return
-		_gpu.set_features(features|64)
-		var pool := PlaneMesh.new()
-		pool.subdivide_width=31
-		pool.subdivide_depth=_slot_faces/64-1
 		for j in dynamic_surfaces:
-			var id: int=_gpu.add_mesh(pool,Transform3D.IDENTITY,Color.WHITE,Color.BLACK,1.0)
+			var id: int=_gpu.add_surface_slot(_slot_faces)
 			if id<0:
-				return
-			_gpu.set_ray_only(id,true)
-			if not _gpu.reserve_surface(id):
 				return
 			_dynamic.append({"id":id,"index":_instances.size()})
 			_slot_ids.append(id)
 			_instances.append([null,Transform3D.IDENTITY,0,[id],false,false,null,null,null,true,0])
 			_last_poses.append(Transform3D.IDENTITY)
-		_gpu.set_features(features)
 	var batches := {}
 	for node in candidates:
 		if not is_instance_valid(node) or not node.is_inside_tree() or node.mesh == null or (not node.is_visible_in_tree() and not _known_meshes.has(node.get_instance_id())):
@@ -1074,7 +1068,9 @@ func _render(camera: Transform3D, fov: float, error: float, light: Vector3, powe
 			push_error("Dynamic ray surface upload failed")
 			changes[id]=false
 			continue
-		_gpu.set_ray_only(id,not u[9])
+		_gpu.set_ray_only(id,not u[12])
+		# A recycled slot must overwrite all scalar PBR parameters.
+		_gpu.set_surface(id,u[9],u[10],u[11],1.0)
 		_gpu.set_material(id,u[6],u[7],u[8])
 	for id in changes:
 		_gpu.set_instance_enabled(id,changes[id])

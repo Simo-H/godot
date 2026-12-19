@@ -24,7 +24,7 @@ func _ready():
 	add_child(backdrop)
 	add_child(layer)
 
-func spawn_panel(raised: bool):
+func spawn_panel(raised: bool, metallic := -1.0):
 	panel=MeshInstance3D.new()
 	panel.mesh=QuadMesh.new()
 	panel.set_meta("cluster_primary",true)
@@ -32,6 +32,9 @@ func spawn_panel(raised: bool):
 	mat.emission_enabled=true
 	mat.emission=Color.RED
 	mat.emission_energy_multiplier=8
+	if metallic>=0:
+		mat.metallic=metallic
+		mat.roughness=0.0
 	if raised:
 		var img := Image.create(16,16,false,Image.FORMAT_RGBA8)
 		img.fill(Color.WHITE)
@@ -43,7 +46,7 @@ func spawn_panel(raised: bool):
 
 func _process(_delta):
 	frame+=1
-	if frame not in [20,40,60,80,100,120,140,160,180,200,220,240]:
+	if frame not in [20,40,60,80,100,120,140,160,180,200,220,240,260,280,300]:
 		return
 	var im := get_viewport().get_texture().get_image()
 	var span := 0
@@ -110,5 +113,17 @@ func _process(_delta):
 				row[2].queue_free()
 		240:
 			ok=ok and c[90]==0 and c[85]==0
+			spawn_panel(true,1.0)
+		260:
+			# The mirror reflects the sky at normal incidence. Reuse its
+			# displaced slot with a dielectric and verify the red returns.
+			ok=ok and c[88]==128 and span<flat/4
+			panel.queue_free()
+			spawn_panel(true,0.0)
+		280:
+			ok=ok and c[88]==128 and span>flat
+			panel.queue_free()
+		300:
+			ok=ok and c[90]==0 and c[94]==0
 			print("PRIMARY PASS" if ok else "PRIMARY FAIL")
 			get_tree().quit(0 if ok else 1)

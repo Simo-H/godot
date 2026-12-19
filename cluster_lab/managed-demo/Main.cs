@@ -29,6 +29,10 @@ public partial class Main : TextureRect
             !gpu.SetGraph(body, graph)) { GetTree().Quit(2); return; }
         var ground = new BoxMesh { Size = new Vector3(10,0.2f,10) };
         gpu.AddMesh(ground,new Transform3D(Basis.Identity,new Vector3(0,-1.4f,0)),new Color(0.48f,0.5f,0.58f),Colors.Black,0.38f);
+        if (test && gpu.AddSurfaceSlot(1024) < 0) {
+            GetTree().Quit(1);
+            return;
+        }
         RenderingServer.CallOnRenderThread(Callable.From(Start));
     }
 
@@ -71,7 +75,7 @@ public partial class Main : TextureRect
             var data = RenderingServer.GetRenderingDevice().TextureGetData(rid,0);
             Image.CreateFromData(960,540,false,Image.Format.Rgba8,data).SavePng("res://managed.png");
         }
-        bool ok = c[31]==2 && c[0]>0 && c[7]>0 && c[27]>0 && (i==24 ? firstHits!=c[7] : firstHits==c[7]);
+        bool ok = c[25]==c[92]+1024 && c[94]==0 && c[31]==2 && c[0]>0 && c[7]>0 && c[27]>0 && (i==24 ? firstHits!=c[7] : firstHits==c[7]);
         if (!ok || i==40) {
             GD.Print(ok ? "CSHARP PASS" : "CSHARP FAIL");
             Callable.From(() => GetTree().Quit(ok ? 0 : 2)).CallDeferred();

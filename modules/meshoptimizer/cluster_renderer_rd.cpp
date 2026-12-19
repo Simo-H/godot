@@ -21,6 +21,7 @@ void ClusterRendererRD::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_virtual_texture", "id", "image", "slots"), &ClusterRendererRD::set_virtual_texture);
 	ClassDB::bind_method(D_METHOD("set_joint_tree", "id", "parents", "indices", "inverse_binds", "margin"), &ClusterRendererRD::set_joint_tree);
 	ClassDB::bind_method(D_METHOD("set_local_pose", "id", "pose"), &ClusterRendererRD::set_local_pose);
+	ClassDB::bind_method(D_METHOD("add_surface_slot", "triangles"), &ClusterRendererRD::add_surface_slot);
 	ClassDB::bind_method(D_METHOD("reserve_surface", "id"), &ClusterRendererRD::reserve_surface);
 	ClassDB::bind_method(D_METHOD("upload_surface", "id", "vertices", "normals", "uv", "height", "scale", "pixels"), &ClusterRendererRD::upload_surface);
 	ClassDB::bind_method(D_METHOD("set_ray_volume", "id"), &ClusterRendererRD::set_ray_volume);
@@ -51,6 +52,24 @@ void ClusterRendererRD::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("release"), &ClusterRendererRD::release);
 }
 
+int ClusterRendererRD::append_source(const Transform3D &p_transform, int p_vertices, bool p_slot) {
+	const int material = materials.size();
+	starts.push_back(leaves.size());
+	full_detail.push_back(p_slot || (feature_mask & 64) != 0);
+	ray_only.push_back(p_slot);
+	transforms.push_back(Transform3D());
+	original.push_back(p_transform);
+	vertex_counts.push_back(p_vertices);
+	materials.push_back(MaterialData());
+	bone_base.push_back(0);
+	bone_count.push_back(0);
+	texture_ids.push_back(ObjectID());
+	images.push_back(Ref<Image>());
+	set_instance_transform(material, Transform3D());
+	set_surface(material, 0, 0.5f, 0, 1);
+	return material;
+}
+
 int ClusterRendererRD::add_mesh(const Ref<Mesh> &p_mesh, const Transform3D &p_transform, Color p_color, Color p_emission, float p_roughness) {
 	ERR_FAIL_COND_V(loaded || !clone_pages.is_empty() || !resources.is_empty() || p_mesh.is_null() || Math::is_zero_approx(p_transform.basis.determinant()), -1);
 	VirtualMesh3D *mesh = memnew(VirtualMesh3D);
@@ -60,20 +79,7 @@ int ClusterRendererRD::add_mesh(const Ref<Mesh> &p_mesh, const Transform3D &p_tr
 		memdelete(mesh);
 		return -1;
 	}
-	const int material = materials.size();
-	starts.push_back(leaves.size());
-	full_detail.push_back((feature_mask & 64) != 0);
-	ray_only.push_back(0);
-	transforms.push_back(Transform3D());
-	original.push_back(p_transform);
-	vertex_counts.push_back(PackedVector3Array(mesh->arrays[Mesh::ARRAY_VERTEX]).size());
-	materials.push_back(MaterialData());
-	bone_base.push_back(0);
-	bone_count.push_back(0);
-	texture_ids.push_back(ObjectID());
-	images.push_back(Ref<Image>());
-	set_instance_transform(material, Transform3D());
-	set_surface(material, 0, 0.5f, 0, 1);
+	const int material = append_source(p_transform, PackedVector3Array(mesh->arrays[Mesh::ARRAY_VERTEX]).size(), false);
 	const PackedVector2Array texcoords = mesh->arrays[Mesh::ARRAY_TEX_UV];
 	set_material(material, p_color, p_emission, p_roughness);
 	const PackedVector3Array vertices = mesh->arrays[Mesh::ARRAY_VERTEX];
@@ -495,12 +501,33 @@ bool ClusterRendererRD::set_local_pose(int p_id, const Array &p_pose) {
 	return true;
 }
 
+// An empty slot owns a material and a logical range, but no source triangles,
+// page hierarchy or backing file records. Adjacent starts may be identical.
+int ClusterRendererRD::add_surface_slot(int p_triangles) {
+	if (loaded || !resources.is_empty() || !clone_pages.is_empty() || p_triangles < 1 || p_triangles > 1000000 ||
+			leaves.size() + proxies.size() + virtual_faces + p_triangles > 1000000 || pages.size() + patches.size() >= 65535) {
+		return -1;
+	}
+	const int material = append_source(Transform3D(), 0, true);
+	set_material(material, Color(1, 1, 1), Color(), 1.0f);
+	Patch patch;
+	patch.slot = patches.size();
+	patch.limit = p_triangles;
+	virtual_faces += p_triangles;
+	control_capacity += p_triangles;
+	extra_triangles += p_triangles;
+	patches.insert(material, patch);
+	set_instance_transform(material, Transform3D());
+	return material;
+}
+
 bool ClusterRendererRD::reserve_surface(int p_id) {
 	if (!resources.is_empty() || p_id < 0 || p_id >= starts.size() || !ray_only[p_id] || bone_count[p_id] || patches.has(p_id) || extra_triangles + source_count(p_id) > 2000000) {
 		return false;
 	}
 	Patch patch;
 	patch.slot = patches.size();
+	patch.limit = source_count(p_id);
 	extra_triangles += source_count(p_id);
 	control_capacity += source_count(p_id);
 	patches.insert(p_id, patch);
@@ -547,7 +574,7 @@ bool ClusterRendererRD::upload_surface(int p_id, const PackedVector3Array &p_ver
 		free_patch(patches[p_id]);
 		return true;
 	}
-	if (!ready || !patches.has(p_id) || p_vertices.is_empty() || p_vertices.size() % 3 || p_vertices.size() / 3 > source_count(p_id) ||
+	if (!ready || !patches.has(p_id) || p_vertices.is_empty() || p_vertices.size() % 3 || p_vertices.size() / 3 > patches[p_id].limit ||
 			p_vertices.size() != p_normals.size() || p_uv.size() != p_vertices.size() || !Math::is_finite(p_scale) || !Math::is_finite(p_pixels) ||
 			(p_height.is_valid() && (p_height->is_empty() || p_height->is_compressed()))) {
 		return false;
@@ -623,6 +650,7 @@ bool ClusterRendererRD::upload_surface(int p_id, const PackedVector3Array &p_ver
 	next.page = patch.page;
 	next.active_faces = patch.active_faces;
 	next.slot = patch.slot;
+	next.limit = patch.limit;
 	next.bytes = data.size() * sizeof(Triangle);
 	next.count = data.size();
 	next.edge = edge;
@@ -774,16 +802,29 @@ bool ClusterRendererRD::resize_live_faces(uint32_t p_size) {
 	RD *rd = RD::get_singleton();
 	RID buffer = rd->storage_buffer_create(MAX(1u, p_size) * sizeof(Triangle));
 	ERR_FAIL_COND_V(buffer.is_null(), false);
+	RID charts = rd->storage_buffer_create(MAX(1u, p_size) * 8 * sizeof(F4));
+	if (charts.is_null()) {
+		rd->free_rid(buffer);
+		return false;
+	}
 	Pass *passes[] = { &raster, &temporal, &lighting };
 	RID sets[3];
+	Vector<RID> updated[3];
 	for (int i = 0; i < 3; i++) {
-		Vector<RID> inputs = passes[i]->inputs;
-		inputs.write[inputs.size() - 1] = buffer;
+		Vector<RID> &inputs = updated[i];
+		inputs = passes[i]->inputs;
+		if (passes[i] == &lighting) {
+			inputs.write[inputs.size() - 2] = buffer;
+			inputs.write[inputs.size() - 1] = charts;
+		} else {
+			inputs.write[inputs.size() - 1] = buffer;
+		}
 		sets[i] = make_bindings(passes[i]->shader, inputs);
 		if (sets[i].is_null()) {
 			for (int j = 0; j < i; j++) {
 				rd->free_rid(sets[j]);
 			}
+			rd->free_rid(charts);
 			rd->free_rid(buffer);
 			return false;
 		}
@@ -793,7 +834,7 @@ bool ClusterRendererRD::resize_live_faces(uint32_t p_size) {
 		resources.write[resources.find(pass.bindings)] = sets[i];
 		rd->free_rid(pass.bindings);
 		pass.bindings = sets[i];
-		pass.inputs.write[pass.inputs.size() - 1] = buffer;
+		pass.inputs = updated[i];
 	}
 	for (KeyValue<int, Patch> &item : patches) {
 		if (item.value.bindings.is_valid()) {
@@ -804,6 +845,9 @@ bool ClusterRendererRD::resize_live_faces(uint32_t p_size) {
 	resources.write[resources.find(live_faces)] = buffer;
 	rd->free_rid(live_faces);
 	live_faces = buffer;
+	resources.write[resources.find(live_cache)] = charts;
+	rd->free_rid(live_cache);
+	live_cache = charts;
 	live_capacity = p_size;
 	live_resizes++;
 	return true;
@@ -812,7 +856,7 @@ bool ClusterRendererRD::resize_live_faces(uint32_t p_size) {
 bool ClusterRendererRD::initialize(Vector2i p_resolution) {
 	RD *rd = RD::get_singleton();
 	ERR_FAIL_COND_V(!rd || !rd->has_feature(RD::SUPPORTS_RAY_QUERY), false);
-	ERR_FAIL_COND_V(pages.size() + patches.size() + clone_pages.size() > 65535 || !resources.is_empty() || (disk && archive.size() != pages.size()) || leaves.is_empty() || leaves.size() + proxies.size() > 1000000, false);
+	ERR_FAIL_COND_V(pages.size() + patches.size() + clone_pages.size() > 65535 || !resources.is_empty() || (disk && archive.size() != pages.size()) || (leaves.is_empty() && !virtual_faces) || leaves.size() + proxies.size() + virtual_faces > 1000000, false);
 	ERR_FAIL_COND_V(p_resolution.x < 1 || p_resolution.y < 1 || p_resolution.x > 2048 || p_resolution.y > 2048 || p_resolution.x * p_resolution.y > 65535 * 64, false);
 	width = p_resolution.x;
 	height = p_resolution.y;
@@ -827,7 +871,7 @@ bool ClusterRendererRD::initialize(Vector2i p_resolution) {
 	}
 	wanted.resize(pages.size());
 	wanted.fill(0);
-	if (disk && !loaded) {
+	if (disk && !loaded && backing.is_valid()) {
 		backing->flush();
 		ERR_FAIL_COND_V(backing->get_error() != OK, false);
 	}
@@ -844,10 +888,10 @@ bool ClusterRendererRD::initialize(Vector2i p_resolution) {
 		}
 	}
 	ERR_FAIL_COND_V(roots > 1000000, false);
-	capacity = MIN(MAX(roots, budget), uint32_t(MIN(total, uint64_t(1000000))));
+	capacity = total ? MIN(MAX(roots, budget), uint32_t(MIN(total, uint64_t(1000000)))) : 1u;
 	// Allocate a square radiance chart per leaf triangle. Increase density on
 	// larger textured surfaces, reserving a 2x2 chart for every triangle.
-	card_texels = leaves.size() * 4;
+	card_texels = (leaves.size() + virtual_faces) * 4;
 	uint32_t remaining = 4000000u - card_texels;
 	card_texels = 0;
 	for (int i = 0; i < leaves.size(); i++) {
@@ -891,9 +935,9 @@ bool ClusterRendererRD::initialize(Vector2i p_resolution) {
 	material_buffer = keep(rd->storage_buffer_create(materials.size() * sizeof(MaterialData), materials.to_byte_array()));
 	commands = keep(rd->storage_buffer_create(224, {}, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT));
 	visible = keep(rd->storage_buffer_create((capacity + extra_triangles) * sizeof(uint32_t)));
-	cache = keep(rd->storage_buffer_create(card_texels * 2 * sizeof(F4)));
+	cache = keep(rd->storage_buffer_create(MAX(1u, card_texels) * 2 * sizeof(F4)));
 	raster_pages = keep(rd->storage_buffer_create(capacity * sizeof(Triangle)));
-	requests = keep(rd->storage_buffer_create(table.size() * 4));
+	requests = keep(rd->storage_buffer_create(MAX(1, int(table.size())) * 4));
 	pyramid = keep(rd->storage_buffer_create(((width + 3) / 4 * ((height + 3) / 4) * 5 + 64) * 4));
 	micro_ids = keep(rd->storage_buffer_create(capacity * 4));
 	winners = keep(rd->storage_buffer_create(width * height * 8));
@@ -924,7 +968,7 @@ bool ClusterRendererRD::initialize(Vector2i p_resolution) {
 		if (animated) {
 			// Draw directly from the already posed BLAS triangle stream.
 			uint32_t source = page.material;
-			page.first = bone_count[starts.size() + i] ? copy_first[i] - control_capacity : ray_offsets[source];
+			page.first = bone_count[starts.size() + i] ? copy_first[i] - (control_capacity - virtual_faces) : ray_offsets[source];
 			page.count = source_count(source);
 			page.left = 0;
 			page.right = bone_count[starts.size() + i] ? UINT32_MAX : uint32_t(clone_pages[i]);
@@ -950,7 +994,7 @@ bool ClusterRendererRD::initialize(Vector2i p_resolution) {
 		page.first = patch.slot;
 		page.material = item.key;
 		page.source = capacity + refs.size() / 2;
-		for (uint32_t j = 0; j < source_count(item.key); j++) {
+		for (uint32_t j = 0; j < patch.limit; j++) {
 			refs.push_back(j | 0x40000000u);
 			refs.push_back(item.key);
 		}
@@ -1012,7 +1056,7 @@ bool ClusterRendererRD::initialize(Vector2i p_resolution) {
 		auto instance = instances[source];
 		if (bone_count[starts.size() + i]) {
 			geom.flags = coverage_info.has(source) ? 0 : RD::ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT;
-			instance.id = copy_first[i] - control_capacity;
+			instance.id = copy_first[i] - (control_capacity - virtual_faces);
 			geom.vertex_offset = instance.id * 3 * sizeof(F4);
 			geom.vertex_count = 3 * source_count(source);
 			instance.blas = keep(rd->blas_create(Span<RD::AccelerationStructureGeometry>(&geom, 1), RD::ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT));
@@ -1055,6 +1099,7 @@ bool ClusterRendererRD::initialize(Vector2i p_resolution) {
 	}
 	live_count = live_capacity = live_resizes = 0;
 	live_faces = keep(rd->storage_buffer_create(sizeof(Triangle)));
+	live_cache = keep(rd->storage_buffer_create(8 * sizeof(F4)));
 	tess_counts = keep(rd->storage_buffer_create(MAX(int(patches.size()), 1) * 4));
 	rd->buffer_clear(tess_counts, 0, MAX(int(patches.size()), 1) * 4);
 	if (!patches.is_empty()) {
@@ -1106,7 +1151,7 @@ bool ClusterRendererRD::initialize(Vector2i p_resolution) {
 			setup_pass(raster, ClusterShaders::vertex, { raster_pages, visible, material_buffer, aliases, triangles, live_faces }, ClusterShaders::fragment) &&
 			setup_pass(reduce, ClusterShaders::reduce, { gbuffer, pyramid }) &&
 			setup_pass(tiny, ClusterShaders::micro, { raster_pages, material_buffer, micro_ids, commands, winners, gbuffer, depth_out }) &&
-			setup_pass(lighting, ClusterShaders::trace, { triangles, material_buffer, cache, world, gbuffer, output, commands, indirect, raster_pages, albedo, light_buffer, tile_table, tile_requests, code_buffer, motion, spec_history, hdr, aliases, shadow_table, shadow_pool, probes, shadow_changes, world_probes, mask_buffer, live_faces });
+			setup_pass(lighting, ClusterShaders::trace, { triangles, material_buffer, cache, world, gbuffer, output, commands, indirect, raster_pages, albedo, light_buffer, tile_table, tile_requests, code_buffer, motion, spec_history, hdr, aliases, shadow_table, shadow_pool, probes, shadow_changes, world_probes, mask_buffer, live_faces, live_cache });
 	return ready;
 }
 
@@ -1334,7 +1379,7 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 	uint32_t args[56] = {};
 	args[55] = animated_copies;
 	args[24] = disk_reads;
-	args[25] = leaves.size();
+	args[25] = leaves.size() + virtual_faces;
 	args[26] = input_faces;
 	args[27] = uint32_t(archive_bytes);
 	args[1] = args[13] = args[17] = 1;
@@ -1343,7 +1388,9 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 	args[21] = uploads;
 	args[22] = evictions;
 	args[23] = capacity;
-	rd->buffer_clear(requests, 0, table.size() * 4);
+	if (!table.is_empty()) {
+		rd->buffer_clear(requests, 0, table.size() * 4);
+	}
 	rd->buffer_clear(winners, 0, width * height * 8);
 	if (!owners.is_empty()) {
 		update_tiles();
@@ -1422,7 +1469,7 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 			Vector3 center = transforms[id].xform(caster_bounds[id].get_center());
 			Vector3 scale = transforms[id].basis.get_scale().abs();
 			float projected = patch.edge * scale[scale.max_axis_index()] * height * 0.5f / (MAX(0.01f, center.distance_to(p_camera.origin)) * Math::tan(Math::deg_to_rad(p_fov * 0.5f)));
-			while (split < 8 && split * split * 4 * patch.count <= source_count(id) && projected > patch.pixels * split) {
+			while (split < 8 && split * split * 4 * patch.count <= patch.limit && projected > patch.pixels * split) {
 				split *= 2;
 			}
 		}
@@ -1477,7 +1524,7 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 			history_valid = false;
 		}
 		if (patch.bindings.is_null()) {
-			patch.bindings = make_bindings(subdivide.shader, { patch.control, patch.height, live_faces, patch.vertices, tess_counts });
+			patch.bindings = make_bindings(subdivide.shader, { patch.control, patch.height, live_faces, patch.vertices, tess_counts, live_cache });
 			ERR_FAIL_COND_V(patch.bindings.is_null(), RID());
 		}
 		if (resized || patch.offset != offset) {
@@ -1490,7 +1537,6 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 		job.base_pages = patch.count;
 		job.mode = patch.slot;
 		job.eye.x = patch.scale;
-		job.eye.y = leaves[starts[id]].uv[1].z;
 		job.surfaces = patch.requested;
 		job.frame = rebuild ? 1 : 0;
 		Pass dispatch = subdivide;
@@ -1515,7 +1561,7 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 	view.up = F4(p_camera.basis.get_column(1), height);
 	view.forward = F4(-p_camera.basis.get_column(2), MAX(p_error, 0.001f));
 	view.light = F4(p_light, 0);
-	view.tint = F4(Vector3(p_power.r, p_power.g, p_power.b), card_texels);
+	view.tint = F4(Vector3(p_power.r, p_power.g, p_power.b), MAX(1u, card_texels));
 	view.clusters = pages.size() + clone_pages.size() + patches.size();
 	view.pool_size = capacity;
 	view.base_pages = pages.size();
@@ -1538,8 +1584,10 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 	compute(select, view, view.clusters * 64);
 	draw(view, false);
 	view.clusters = fixed_faces;
-	rd->buffer_get_data_async(requests, callable_mp(this, &ClusterRendererRD::feedback).bind(int64_t(generation)));
-	if (feature_mask & 2) {
+	if (!table.is_empty()) {
+		rd->buffer_get_data_async(requests, callable_mp(this, &ClusterRendererRD::feedback).bind(int64_t(generation)));
+	}
+	if (resident && (feature_mask & 2)) {
 		for (int phase = 0; phase < 2; phase++) {
 			view.mode = phase;
 			compute(tiny, view, resident);
@@ -1671,7 +1719,10 @@ PackedInt32Array ClusterRendererRD::counters() {
 	PackedByteArray bytes = RD::get_singleton()->buffer_get_data(commands);
 	PackedInt32Array stats;
 	ERR_FAIL_COND_V(bytes.size() != 224, stats);
-	stats.resize(92);
+	stats.resize(95);
+	stats.write[94] = live_capacity * 8 * sizeof(F4);
+	stats.write[92] = leaves.size();
+	stats.write[93] = pages.size();
 	stats.write[88] = live_count;
 	stats.write[89] = live_capacity;
 	stats.write[90] = live_capacity * sizeof(Triangle);
@@ -1786,7 +1837,7 @@ void ClusterRendererRD::release() {
 // Local cache for a matching engine build. Only the index and the coarse
 // ray cut need to be read before the first frame. Fine pages remain on disk.
 bool ClusterRendererRD::save_archive(const String &p_path) {
-	if (!disk || loaded || !clone_pages.is_empty() || !resources.is_empty() || pages.is_empty() || pages.size() != archive.size() || pages.size() > 65535 || FileAccess::exists(p_path)) {
+	if (!disk || loaded || virtual_faces || !clone_pages.is_empty() || !resources.is_empty() || pages.is_empty() || pages.size() != archive.size() || pages.size() > 65535 || FileAccess::exists(p_path)) {
 		return false;
 	}
 	backing->flush();
@@ -1833,7 +1884,7 @@ bool ClusterRendererRD::save_archive(const String &p_path) {
 }
 
 bool ClusterRendererRD::load_archive(const String &p_path) {
-	if (!pages.is_empty() || !resources.is_empty()) {
+	if (!starts.is_empty() || !resources.is_empty()) {
 		return false;
 	}
 	Ref<FileAccess> file = FileAccess::open(p_path, FileAccess::READ);
@@ -2000,7 +2051,7 @@ bool ClusterRendererRD::load_archive(const String &p_path) {
 bool ClusterRendererRD::set_skin(int p_id, const PackedInt32Array &p_indices, const PackedFloat32Array &p_weights, int p_bones) {
 	ERR_FAIL_INDEX_V(p_id, starts.size(), false);
 	int count = vertex_counts[p_id];
-	if (!resources.is_empty() || !clone_pages.is_empty() || bone_count[p_id] || p_bones < 1 || p_bones > 4096 || count > 2000000 - influences.size() ||
+	if (!resources.is_empty() || !clone_pages.is_empty() || bone_count[p_id] || patches.has(p_id) || p_bones < 1 || p_bones > 4096 || count > 2000000 - influences.size() ||
 			(p_indices.size() != 4 * count && p_indices.size() != 8 * count) || p_weights.size() != p_indices.size()) {
 		return false;
 	}
@@ -2559,7 +2610,7 @@ int ClusterRendererRD::add_instances(int p_source, const Array &p_transforms) {
 		}
 		poses.push_back(t);
 	}
-	if (unique && (leaves.size() + proxies.size() + uint64_t(unique) * count > 1000000 ||
+	if (unique && (leaves.size() + proxies.size() + virtual_faces + uint64_t(unique) * count > 1000000 ||
 			bones.size() + uint64_t(unique) * bone_count[p_source] > 2000000)) {
 		return -1;
 	}

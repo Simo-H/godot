@@ -5,6 +5,7 @@ var panels: Array[MeshInstance3D]=[]
 var frame := 0
 var ok := true
 var builds := 0
+var refreshed := false
 
 func _ready():
 	var camera := Camera3D.new()
@@ -43,13 +44,21 @@ func _process(_delta):
 		if frame==123:
 			ok=ok and added>0 and added<30 and panels[30].layers==1
 			panels[30].queue_free()
+	# A newly populated buffer must shade every card once before switching
+	# to the normal quarter-rate update, even long after frame zero.
+	if frame>80 and frame<=100 and layer.last_stats.size()>=95:
+		var stats := layer.last_stats
+		if stats[88]==128 and stats[5]==128:
+			refreshed=true
 	if frame not in [20,40,60,80,100,120,140,150,160,180]:
 		return
 	var c := layer.last_stats
 	var im := get_viewport().get_texture().get_image()
 	var color := im.get_pixelv(im.get_size()/2)
-	print("allocator frame=",frame," active=",c[85]," faces=",c[86]," builds=",c[87]," bytes=",c[83]," output=",c.slice(88,92)," center=",color)
+	print("allocator frame=",frame," active=",c[85]," faces=",c[86]," builds=",c[87]," bytes=",c[83]," output=",c.slice(88,92)," updated=",c[5]," charts=",c[94]," center=",color)
 	ok=ok and layer.is_native() and layer.scene_builds==1 and c[82]==48*128 and c[84]==c[86]
+	ok=ok and c[94]==128*c[89] and c[19]==0
+	ok=ok and c[92]==0 and c[93]==0 and c[25]==c[82] and c[26]==0
 	ok=ok and c[88]==c[86] and c[89]>=c[88] and c[89]<=c[82]
 	ok=ok and c[90]==c[89]*128+c[86]*48
 	if c[85]==0:
@@ -71,7 +80,7 @@ func _process(_delta):
 			panels[0].position.z=0
 			panels[0].show()
 		100:
-			ok=ok and c[85]==1 and c[86]==128 and c[89]==128 and color.g>color.r+0.4
+			ok=ok and c[85]==1 and c[86]==128 and c[89]==128 and refreshed and c[5]==32 and color.g>color.r+0.4
 			panels[0].queue_free()
 		120:
 			ok=ok and c[83]==0 and c[85]==0 and c[87]==builds+2

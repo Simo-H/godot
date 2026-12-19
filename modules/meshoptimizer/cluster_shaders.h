@@ -295,12 +295,15 @@ layout(std430,binding=1) readonly buffer Field { float elevation[]; };
 layout(std430,binding=2) buffer Faces { Triangle faces[]; };
 layout(std430,binding=3) writeonly buffer Vertices { vec4 points[]; };
 layout(std430,binding=4) writeonly buffer Stats { uint sizes[]; };
+layout(std430,binding=5) writeonly buffer LiveCards { vec4 cards[]; };
 void main() {
 	uint i=gl_GlobalInvocationID.x;
 	if(i>=v.surfaces) return;
 	uint factor=v.surfaces/v.base_pages;
 	if(i==0u) sizes[v.mode]=factor*v.base_pages;
 	uint dst=v.clusters+i;
+	// Invalidate both banks when an output range moves or changes owner.
+	for(uint j=0u;j<8u;j++) cards[dst*8u+j]=vec4(0.);
 	Triangle t=control[min(i/factor,v.base_pages-1u)];
 	vec3 a=vec3(1,0,0), b=vec3(0,1,0), c=vec3(0,0,1);
 	for(uint k=1u;k<factor;k*=4u) {
@@ -312,7 +315,7 @@ void main() {
 		else { a=ab; b=bc; c=ca; }
 	}
 	Triangle result;
-	result.uv[1]=vec4(0.,0.,v.eye.y+float(i*4u),2.);
+	result.uv[1]=vec4(0.,0.,float(dst*4u),2.);
 	for(int j=0;j<3;j++) {
 		vec3 w=j==0?a:(j==1?b:c);
 		vec2 uv=t.uv[0].xy*w.x+t.uv[0].zw*w.y+t.uv[1].xy*w.z;
@@ -595,6 +598,7 @@ layout(std430,binding=21) readonly buffer ShadowChanges { vec4 changes[]; };
 struct WorldProbe { vec4 anchor; vec4 lobe[6]; };
 layout(std430,binding=22) buffer RadianceVolume { WorldProbe volume[]; };
 layout(std430,binding=24) readonly buffer LiveGeometry { Triangle live_faces[]; };
+layout(std430,binding=25) buffer LiveCards { vec4 cards[]; };
 Triangle ray_face(uint idx) {
 	if(idx<v.clusters) return tri[idx];
 	return live_faces[idx-v.clusters];
@@ -1168,8 +1172,18 @@ vec3 shade_hit(uint object_id,Triangle surface,Material material,vec2 bary,vec3 
 	}
 	return clamp(radiance,vec3(0.),vec3(65504.));
 }
+// Static cards use two contiguous banks. Dynamic cards interleave banks
+// per texel so a patch can invalidate its history during subdivision.
+vec4 read_card(uint face,uint index,uint bank) {
+	if(face<v.clusters) return cache[bank+index];
+	return cards[index*2u+uint(bank!=0u)];
+}
+void write_card(uint face,uint index,uint bank,vec4 value) {
+	if(face<v.clusters) cache[bank+index]=value;
+	else cards[index*2u+uint(bank!=0u)]=value;
+}
 vec3 lookup(int hit,uint slot) {
-	return hit<0 ? vec3(0.07,0.09,0.14) : cache[slot+card_index(ray_face(uint(hit)),hit_bary)].rgb;
+	return hit<0 ? vec3(0.07,0.09,0.14) : read_card(uint(hit),card_index(ray_face(uint(hit)),hit_bary),slot).rgb;
 }
 )glsl"
 R"glsl(
@@ -1284,8 +1298,9 @@ void main() {
 		Triangle s=ray_face(i);
 		uint start=uint(s.uv[1].z), side=uint(s.uv[1].w);
 		// Update one quarter of the world-space charts per frame.
-		if (v.frame>0u && (i&3u)!=(v.frame&3u)) {
-			for(uint j=0u;j<side*side;j++) cache[slot+start+j]=cache[prev+start+j];
+		bool valid=v.frame>0u && (i<v.clusters || read_card(i,start,prev).a>0.);
+		if (valid && (i&3u)!=(v.frame&3u)) {
+			for(uint j=0u;j<side*side;j++) write_card(i,start+j,slot,read_card(i,start+j,prev));
 			return;
 		}
 		s=transform_triangle(mat[uint(s.p[0].w)],s);
@@ -1298,16 +1313,16 @@ void main() {
 		n=mapped_normal(m,s,p,n);
 		vec3 radiance=direct_light(p,n,m,vec3(0));
 		radiance=shade_hit(uint(s.p[0].w),s,m,b,p,n,n,radiance,false);
-		if(v.frame>0u) {
+		if(valid) {
 			vec3 bounce=vec3(0);
 			for(int j=0;j<8;j++) {
 				vec3 d=diffuse_sample(n,start+cell,uint(j),8.);
 				bounce+=lookup(trace_ray(p+n*0.008,d,1000.0),prev);
 			}
 			radiance+=0.38*m.emission.w*(1.0-m.pbr.x)*m.color.rgb*bounce/8.0;
-			radiance=mix(cache[prev+start+cell].rgb,radiance,0.65);
+			radiance=mix(read_card(i,start+cell,prev).rgb,radiance,0.65);
 		}
-		cache[slot+start+cell]=vec4(min(radiance,vec3(32.0)),1.0);
+		write_card(i,start+cell,slot,vec4(min(radiance,vec3(32.0)),1.0));
 		}
 		atomicAdd(counts[5],1u);
 		return;

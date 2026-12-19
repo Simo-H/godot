@@ -81,6 +81,7 @@ class ClusterRendererRD : public RefCounted {
 	Vector<Bone> locals, bindings;
 	RID joint_buffer;
 	struct Patch {
+		uint32_t limit = 0;
 		Cluster page = {};
 		RID control, height, bindings, vertices;
 		uint32_t offset = UINT32_MAX, requested = 0;
@@ -95,10 +96,12 @@ class ClusterRendererRD : public RefCounted {
 		bool changed = false;
 	};
 	HashMap<int, Patch> patches;
+	uint32_t virtual_faces = 0;
 	uint32_t control_capacity = 0, cached_faces = 0, cache_hits = 0;
-	RID tess_counts, live_faces;
+	RID tess_counts, live_faces, live_cache;
 	Vector<uint32_t> ray_offsets;
 	uint32_t fixed_faces = 0, live_capacity = 0, live_count = 0, live_resizes = 0;
+	int append_source(const Transform3D &p_transform, int p_vertices, bool p_slot);
 	bool resize_live_faces(uint32_t p_size);
 	uint32_t patch_builds = 0;
 	void free_patch(Patch &p_patch);
@@ -223,6 +226,7 @@ public:
 	bool set_virtual_texture(int p_id, const Ref<Image> &p_image, int p_slots);
 	bool set_joint_tree(int p_id, const PackedInt32Array &p_parents, const PackedInt32Array &p_indices, const Array &p_inverse, float p_margin);
 	bool set_local_pose(int p_id, const Array &p_pose);
+	int add_surface_slot(int p_triangles);
 	bool reserve_surface(int p_id);
 	bool upload_surface(int p_id, const PackedVector3Array &p_vertices, const PackedVector3Array &p_normals, const PackedVector2Array &p_uv, const Ref<Image> &p_height, float p_scale, float p_pixels);
 	bool set_ray_volume(int p_id);

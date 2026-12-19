@@ -4,6 +4,7 @@ extends Node
 const SIZE := Vector2i(480,270)
 var gpu := ClusterRendererRD.new()
 var divided := OS.get_cmdline_user_args().has("--divided")
+var dynamic := OS.get_cmdline_user_args().has("--dynamic-cards")
 var frame := 0
 var red := -1
 var blue := -1
@@ -19,6 +20,22 @@ func panel(x: float, tint: Color) -> int:
 	gpu.set_texture(id,albedo)
 	return id
 
+func upload_panel(id: int, x: float, tint: Color):
+	var a := Vector3(x-2.4,-3,1.35)
+	var b := Vector3(x+2.4,-3,1.35)
+	var c := Vector3(x+2.4,3,1.35)
+	var d := Vector3(x-2.4,3,1.35)
+	var normals := PackedVector3Array()
+	normals.resize(6)
+	normals.fill(Vector3.FORWARD)
+	var uv := PackedVector2Array()
+	uv.resize(6)
+	if not gpu.upload_surface(id,PackedVector3Array([a,b,c,a,c,d]),normals,uv,null,0.0,0.0):
+		good=false
+		return
+	gpu.set_material(id,Color.BLACK,tint*3.0,1)
+	gpu.set_instance_enabled(id,true)
+
 func _ready():
 	if divided:
 		gpu.set_features(7|16|32)
@@ -28,8 +45,13 @@ func _ready():
 	var wall := BoxMesh.new()
 	wall.size = Vector3(10,6,0.12)
 	gpu.add_mesh(wall,Transform3D(Basis.IDENTITY,Vector3(0,0,-2)),Color.WHITE,Color.BLACK,1)
-	red = panel(-2.4,Color.RED)
-	blue = panel(2.4,Color.BLUE)
+	if dynamic:
+		gpu.set_features(3)
+		red=gpu.add_surface_slot(1024)
+		blue=gpu.add_surface_slot(1024)
+	else:
+		red = panel(-2.4,Color.RED)
+		blue = panel(2.4,Color.BLUE)
 	RenderingServer.call_on_render_thread(start)
 
 func start():
@@ -45,11 +67,16 @@ func _process(_delta):
 func draw_frame(i: int):
 	if not ready_to_render:
 		return
-	if i == 13:
+	if dynamic and i in [1,13]:
+		# Same offsets and sizes, different owners. Check the first frame
+		# after replacement so quarter-rate refresh cannot hide stale cards.
+		upload_panel(red,-2.4,Color.RED if i==1 else Color.BLUE)
+		upload_panel(blue,2.4,Color.BLUE if i==1 else Color.RED)
+	elif i == 13:
 		gpu.set_offset(red,Vector3(4.8,0,0))
 		gpu.set_offset(blue,Vector3(-4.8,0,0))
 	var out := gpu.render(Transform3D(Basis.IDENTITY,Vector3(0,0,1)),64,0.5,Vector3(0,0,0),Color.BLACK if divided else Color(12,12,12),3)
-	if i in [12,28]:
+	if i in [12,28] or (dynamic and i==13):
 		var c := gpu.counters()
 		var pixels := RenderingServer.get_rendering_device().texture_get_data(out,0)
 		var image := Image.create_from_data(SIZE.x,SIZE.y,false,Image.FORMAT_RGBA8,pixels)
@@ -64,7 +91,11 @@ func draw_frame(i: int):
 				right += b.r-b.b
 		print("frame=",i," cached texels=",c[19]," left red minus blue=",left," right=",right)
 		var expected := 1 if i == 12 else -1
-		good = good and c[19]>4*36 and left*expected>100 and right*expected< -100
+		good = good and left*expected>100 and right*expected< -100
+		if dynamic:
+			good=good and c[88]==4 and c[94]==512 and c[92]==12
+		else:
+			good=good and c[19]>4*36
 		if divided:
 			var near_left := 0.0
 			var near_right := 0.0
