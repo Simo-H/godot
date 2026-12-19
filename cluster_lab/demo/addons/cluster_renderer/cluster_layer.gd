@@ -24,7 +24,7 @@ var _live_slots := {}
 var _slot_changes := {}
 @export var gpu_hierarchy := false
 @export var animation_margin := 3.0
-@export_range(0,8) var dynamic_surfaces := 0
+@export_range(0,32) var dynamic_surfaces := 0
 var _uploads := {}
 var _dynamic := []
 var _hidden := {}
@@ -341,22 +341,49 @@ func _visibility_changed(uid: int):
 
 func _insert_surface(node: MeshInstance3D) -> bool:
 	var mesh := node.mesh
-	if _dynamic.is_empty() or node.skin or node.get_blend_shape_count() or mesh.get_surface_count()!=1:
+	if _dynamic.is_empty() or _ray_shaders.has(node) or node.skin or node.get_blend_shape_count() or mesh.get_surface_count()==0:
 		return false
-	if mesh is ArrayMesh and (mesh.surface_get_primitive_type(0)!=Mesh.PRIMITIVE_TRIANGLES or mesh.surface_get_format(0)&Mesh.ARRAY_FORMAT_BONES):
-		return false
-	var mat := node.get_active_material(0)
-	if mat and (not mat is BaseMaterial3D or mat.transparency!=BaseMaterial3D.TRANSPARENCY_DISABLED):
-		return false
-	var arrays := mesh.surface_get_arrays(0)
+	# Validate the whole mesh before consuming any reservations. A failed
+	# section must leave the pool untouched for ordinary scene registration.
+	var chunks := []
+	for surface in mesh.get_surface_count():
+		if mesh is ArrayMesh and (mesh.surface_get_primitive_type(surface)!=Mesh.PRIMITIVE_TRIANGLES or mesh.surface_get_format(surface)&Mesh.ARRAY_FORMAT_BONES):
+			return false
+		var mat := node.get_active_material(surface)
+		if mat and (not mat is BaseMaterial3D or mat.transparency!=BaseMaterial3D.TRANSPARENCY_DISABLED):
+			return false
+		var arrays := mesh.surface_get_arrays(surface)
+		if arrays.size()!=Mesh.ARRAY_MAX or not arrays[Mesh.ARRAY_VERTEX] is PackedVector3Array:
+			return false
+		var indices = arrays[Mesh.ARRAY_INDEX]
+		var count: int=indices.size() if indices!=null else arrays[Mesh.ARRAY_VERTEX].size()
+		if count==0 or count%3!=0 or count>3072*(_dynamic.size()-chunks.size()):
+			return false
+		# Displaced sections need one common subdivision level across edges.
+		if count>3072 and mat and mat.has_meta("cluster_ray_height"):
+			return false
+		for first in range(0,count,3072):
+			chunks.append([arrays,mat,first,mini(3072,count-first)])
+	var slots := []
+	for chunk in chunks:
+		var slot: Dictionary=_dynamic.pop_back()
+		slots.append(slot)
+		var entry: Array=_instances[slot.index]
+		entry[0]=node
+		entry[2]=node.layers
+		_slot_changes[slot.id]=true
+		_uploads[slot.id]=_pack_surface(chunk[0],chunk[1],chunk[2],chunk[3])
+	_live_slots[node.get_instance_id()]=slots
+	discovered_meshes+=1
+	slot_activations+=slots.size()
+	return true
+
+func _pack_surface(arrays: Array, mat: BaseMaterial3D, first: int, count: int) -> Array:
 	var indices = arrays[Mesh.ARRAY_INDEX]
-	var count: int=indices.size() if indices!=null else arrays[Mesh.ARRAY_VERTEX].size()
-	if count==0 or count>3072 or count%3!=0:
-		return false
 	var points := PackedVector3Array()
 	var normals := PackedVector3Array()
 	var uv := PackedVector2Array()
-	for k in count:
+	for k in range(first,first+count):
 		var j: int=indices[k] if indices!=null else k
 		points.append(arrays[Mesh.ARRAY_VERTEX][j])
 		normals.append(arrays[Mesh.ARRAY_NORMAL][j] if arrays[Mesh.ARRAY_NORMAL]!=null else Vector3.ZERO)
@@ -367,18 +394,9 @@ func _insert_surface(node: MeshInstance3D) -> bool:
 			for j in 3:
 				normals[k+j]=normal
 	var height := _read_map(mat.get_meta("cluster_ray_height")) if mat and mat.has_meta("cluster_ray_height") else null
-	var slot: Dictionary=_dynamic.pop_back()
-	var entry: Array=_instances[slot.index]
-	entry[0]=node
-	entry[2]=node.layers
-	_live_slots[node.get_instance_id()]=slot
-	_slot_changes[slot.id]=true
-	_uploads[slot.id]=[points,normals,uv,height,mat.get_meta("cluster_ray_scale",1.0) if height else 0.0,
+	return [points,normals,uv,height,mat.get_meta("cluster_ray_scale",1.0) if height else 0.0,
 		mat.get_meta("cluster_ray_pixels",12.0) if height else 0.0,mat.albedo_color.srgb_to_linear() if mat else Color.WHITE,
 		mat.emission.srgb_to_linear()*mat.emission_energy_multiplier if mat and mat.emission_enabled else Color.BLACK,mat.roughness if mat else 0.8]
-	discovered_meshes+=1
-	slot_activations+=1
-	return true
 
 func _register_mesh(uid: int):
 	var node := instance_from_id(uid) as MeshInstance3D
@@ -395,6 +413,14 @@ func _register_mesh(uid: int):
 		return
 	if node.layers==0 or node.cast_shadow==GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY:
 		return
+	# Deferred additions run before queue_free drains. Reclaim dying nodes
+	# first so same-frame replacements can reuse their slots.
+	if node.is_queued_for_deletion():
+		return
+	for resident_id in _live_slots.keys():
+		var resident := instance_from_id(resident_id) as MeshInstance3D
+		if resident and resident.is_queued_for_deletion():
+			_removed(resident)
 	var key := _batch_key(node)
 	if not _free_slots.has(key) or _free_slots[key].is_empty() or targets.has(node) or ray_sources.has(node):
 		if not targets.has(node) and not ray_sources.has(node) and _insert_surface(node):
@@ -410,7 +436,7 @@ func _register_mesh(uid: int):
 	entry[1]=slot.basis*scale_basis.affine_inverse()
 	entry[2]=node.layers
 	entry[10]=node.cast_shadow
-	_live_slots[uid]=slot
+	_live_slots[uid]=[slot]
 	_slot_changes[slot.id]=true
 	discovered_meshes+=1
 	slot_activations+=1
@@ -425,16 +451,16 @@ func _removed(node: Node):
 	if not node.is_inside_tree() or node.is_queued_for_deletion():
 		_known_meshes.erase(uid)
 	if _live_slots.has(uid):
-		var slot: Dictionary=_live_slots[uid]
-		var entry: Array=_instances[slot.index]
-		_show_entry(entry,false)
-		entry[0]=null
-		_slot_changes[slot.id]=false
-		if slot.has("key"):
-			_free_slots[slot.key].append(slot)
-		else:
-			_dynamic.append(slot)
-			_uploads.erase(slot.id)
+		for slot in _live_slots[uid]:
+			var entry: Array=_instances[slot.index]
+			_show_entry(entry,false)
+			entry[0]=null
+			_slot_changes[slot.id]=false
+			if slot.has("key"):
+				_free_slots[slot.key].append(slot)
+			else:
+				_dynamic.append(slot)
+				_uploads.erase(slot.id)
 		_live_slots.erase(uid)
 		_hidden.erase(uid)
 		discovered_meshes-=1
@@ -735,7 +761,7 @@ func _prepare():
 		var pool := PlaneMesh.new()
 		pool.subdivide_width=31
 		pool.subdivide_depth=15
-		for j in mini(dynamic_surfaces,8):
+		for j in mini(dynamic_surfaces,32):
 			var id: int=_gpu.add_mesh(pool,Transform3D.IDENTITY,Color.WHITE,Color.BLACK,1.0)
 			if id<0:
 				return
@@ -892,8 +918,12 @@ func _process(_delta):
 				_hidden.erase(uid)
 			else:
 				_hidden[uid]=true
-			for id in entry[3]:
-				_slot_changes[id]=shown
+			if _live_slots.has(uid):
+				for slot in _live_slots[uid]:
+					_slot_changes[slot.id]=shown
+			else:
+				for id in entry[3]:
+					_slot_changes[id]=shown
 		if not shown:
 			poses.append(Transform3D.IDENTITY)
 			continue

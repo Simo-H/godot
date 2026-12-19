@@ -58,7 +58,8 @@ func check_frame(i: int):
 		if i==16:
 			first_reads=c[24]
 		if i==52:
-			good = good and c[24]>first_reads and first_reads>0
+			print("Reused pages=",c[80])
+			good = good and c[24]==first_reads and first_reads>0 and c[80]>0
 	if i==2:
 		initial = c[0]
 	if i==3:

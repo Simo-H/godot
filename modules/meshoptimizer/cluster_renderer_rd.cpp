@@ -492,6 +492,8 @@ bool ClusterRendererRD::reserve_surface(int p_id) {
 	}
 	Patch patch;
 	patch.slot = patches.size();
+	patch.first = control_capacity;
+	control_capacity += source_count(p_id);
 	patches.insert(p_id, patch);
 	return true;
 }
@@ -529,7 +531,7 @@ bool ClusterRendererRD::upload_surface(int p_id, const PackedVector3Array &p_ver
 	patch.changed = true;
 	caster_bounds.write[p_id] = box.grow(Math::abs(patch.scale));
 	RD *rd = RD::get_singleton();
-	rd->buffer_update(control_mesh, starts[p_id] * sizeof(Triangle), data.size() * sizeof(Triangle), data.ptr());
+	rd->buffer_update(control_mesh, patch.first * sizeof(Triangle), data.size() * sizeof(Triangle), data.ptr());
 	if (p_height.is_valid()) {
 		Vector<float> field;
 		field.resize(256 * 256);
@@ -866,7 +868,7 @@ bool ClusterRendererRD::initialize(Vector2i p_resolution) {
 		ERR_FAIL_COND_V(!setup_pass(skin, ClusterShaders::skin, { bind_pages, bind_rays, raster_pages, triangles, rt_vertices, material_buffer, weights, palette, shapes, morph_buffer, jobs }), false);
 	}
 	if (!patches.is_empty()) {
-		control_mesh = keep(rd->storage_buffer_create(leaves.size() * sizeof(Triangle)));
+		control_mesh = keep(rd->storage_buffer_create(control_capacity * sizeof(Triangle)));
 		heights = keep(rd->storage_buffer_create(patches.size() * 256 * 256 * 4));
 		tess_counts = keep(rd->storage_buffer_create(patches.size() * 4));
 		ERR_FAIL_COND_V(!setup_pass(subdivide, ClusterShaders::subdivide, { control_mesh, heights, triangles, rt_vertices, tess_counts }), false);
@@ -1062,12 +1064,25 @@ void ClusterRendererRD::stream() {
 			used += table[child].count;
 		}
 	}
+	// Keep a second, CPU-only working set of recently evicted immutable pages.
+	// Never pin GPU slots or charge the fallback roots against this cache.
+	Vector<uint64_t> cold_pages;
+	cached_faces = 0;
 	bool changed = false;
 	resident = used;
 	for (int i = 0; i < table.size(); i++) {
 		Cluster &page = table.write[i];
-		if (disk && page.parent >= 0 && !keep_page[i]) {
-			archive.write[i].raw.clear();
+		if (disk && page.parent >= 0 && !archive[i].raw.is_empty()) {
+			DiskPage &entry = archive.write[i];
+			if (keep_page[i]) {
+				cache_hits += entry.cold ? 1 : 0;
+				entry.cold = false;
+				entry.last_used = frame;
+			} else {
+				entry.cold = true;
+				cached_faces += page.count;
+				cold_pages.push_back((uint64_t(frame - entry.last_used) << 32) | uint32_t(i));
+			}
 		}
 		if (page.first == offsets[i]) {
 			continue;
@@ -1086,6 +1101,15 @@ void ClusterRendererRD::stream() {
 		}
 		rd->buffer_update(bind_pages.is_valid() ? bind_pages : raster_pages, page.first * sizeof(Triangle), page.count * sizeof(Triangle), source);
 		uploads++;
+	}
+	if (cached_faces > capacity) {
+		cold_pages.sort();
+		for (int i = cold_pages.size() - 1; cached_faces > capacity && i >= 0; --i) {
+			int index = int(uint32_t(cold_pages[i]));
+			cached_faces -= table[index].count;
+			archive.write[index].raw.clear();
+			archive.write[index].cold = false;
+		}
 	}
 	if (task < 0 && !reads.is_empty()) {
 		task = WorkerThreadPool::get_singleton()->add_task(callable_mp(this, &ClusterRendererRD::read_batch), false, "Cluster page reads");
@@ -1205,6 +1229,7 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 		job.surfaces = source_count(id);
 		job.base_pages = patch.count;
 		job.mode = patch.slot;
+		job.frame = patch.first;
 		job.eye.x = patch.scale;
 		Vector3 center = transforms[id].xform(caster_bounds[id].get_center());
 		Vector3 scale = transforms[id].basis.get_scale().abs();
@@ -1382,7 +1407,10 @@ PackedInt32Array ClusterRendererRD::counters() {
 	PackedByteArray bytes = RD::get_singleton()->buffer_get_data(commands);
 	PackedInt32Array stats;
 	ERR_FAIL_COND_V(bytes.size() != 224, stats);
-	stats.resize(80);
+	stats.resize(83);
+	stats.write[80] = cache_hits;
+	stats.write[81] = cached_faces;
+	stats.write[82] = control_capacity;
 	stats.write[76] = locals.size();
 	stats.write[77] = volume_count;
 	stats.write[78] = stats.write[79] = 0;

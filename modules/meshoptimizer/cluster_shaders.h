@@ -295,7 +295,7 @@ void main() {
 	if(v.eye.z>0.) while(factor<64u && factor*4u*v.base_pages<=v.surfaces && v.eye.y>v.eye.z*sqrt(float(factor))) factor*=4u;
 	if(i==0u) sizes[v.mode]=factor*v.base_pages;
 	uint dst=v.clusters+i;
-	Triangle t=control[v.clusters+min(i/factor,v.base_pages-1u)];
+	Triangle t=control[v.frame+min(i/factor,v.base_pages-1u)];
 	vec3 a=vec3(1,0,0), b=vec3(0,1,0), c=vec3(0,0,1);
 	for(uint k=1u;k<factor;k*=4u) {
 		uint part=(i/k)%4u;
@@ -1127,6 +1127,17 @@ vec3 hemisphere(vec3 n,float seed) {
 	float u=fract(seed*0.75487767);
 	return (x*cos(t)+cross(n,x)*sin(t))*sqrt(u)+n*sqrt(1.0-u);
 }
+// One sample per equal-area annulus of the cosine-weighted disk. Rotate
+// each sequence independently so adjacent cards and probes decorrelate.
+vec3 diffuse_sample(vec3 n, uint id, uint j, float count) {
+	uint h=id*747796405u+v.frame*2891336453u;
+	h=((h>>((h>>28u)+4u))^h)*277803737u;
+	h=(h>>22u)^h;
+	float u=(float(j)+(float(h&65535u)+0.5)/65536.)/count;
+	float t=6.2831853*fract(float(h>>16u)/65536.+float(j)*0.61803399);
+	vec3 x=normalize(cross(n,abs(n.z)<0.95?vec3(0,0,1):vec3(0,1,0)));
+	return (x*cos(t)+cross(n,x)*sin(t))*sqrt(u)+n*sqrt(1.-u);
+}
 // Inline trusted project hit programs into the ray query compute pipeline.
 vec3 shade_hit(uint object_id,Triangle surface,Material material,vec2 bary,vec3 position,vec3 normal,vec3 outgoing,vec3 radiance,bool reflection) {
 	vec2 uv=surface.uv[0].xy*(1.-bary.x-bary.y)+surface.uv[0].zw*bary.x+surface.uv[1].xy*bary.y;
@@ -1165,7 +1176,7 @@ void update_world(uint i,uint slot) {
 		axis[k/2]=(k&1)==0?1.:-1.;
 		vec3 energy=vec3(0);
 		for(int j=0;j<6;j++) {
-			vec3 dir=hemisphere(axis,float(j)*1.37+float((id+v.frame*17u)%4096u));
+			vec3 dir=diffuse_sample(axis,id*6u+uint(k),uint(j),6.);
 			energy+=lookup(trace_ray(anchor,dir,1000.),slot);
 		}
 		energy=min(energy/6.,vec3(16.));
@@ -1269,7 +1280,7 @@ void main() {
 		if(v.frame>0u) {
 			vec3 bounce=vec3(0);
 			for(int j=0;j<8;j++) {
-				vec3 d=hemisphere(n,float(j)*1.37+float(i%4096u)+float(v.frame%1024u));
+				vec3 d=diffuse_sample(n,start+cell,uint(j),8.);
 				bounce+=lookup(trace_ray(p+n*0.008,d,1000.0),prev);
 			}
 			radiance+=0.38*m.emission.w*(1.0-m.pbr.x)*m.color.rgb*bounce/8.0;

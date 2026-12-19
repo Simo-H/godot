@@ -41,6 +41,8 @@ class ClusterRendererRD : public RefCounted {
 		uint64_t offset = 0;
 		uint32_t length = 0;
 		PackedByteArray raw;
+		uint32_t last_used = 0;
+		bool cold = false;
 	};
 	struct ReadJob {
 		int page;
@@ -78,12 +80,14 @@ class ClusterRendererRD : public RefCounted {
 	Vector<Bone> locals, bindings;
 	RID joint_buffer;
 	struct Patch {
+		uint32_t first = 0;
 		int slot = 0;
 		int count = 0;
 		float scale = 0, pixels = 0, edge = 0;
 		bool changed = false;
 	};
 	HashMap<int, Patch> patches;
+	uint32_t control_capacity = 0, cached_faces = 0, cache_hits = 0;
 	RID control_mesh, heights, tess_counts;
 	int volume_count = 0;
 	float clip_time = 0;

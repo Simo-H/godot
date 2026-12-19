@@ -8,6 +8,8 @@ var ok := true
 var reads := 0
 var start_count := 0
 var cold := 0.0
+var cached_set := 0
+var first_hits := 0
 
 func cook(path: String) -> bool:
 	gpu.set_out_of_core(true)
@@ -62,7 +64,7 @@ func start():
 
 func _process(_delta):
 	frame+=1
-	if frame<=78:
+	if frame<=130:
 		RenderingServer.call_on_render_thread(draw_frame.bind(frame))
 
 func draw_frame(i: int):
@@ -72,11 +74,11 @@ func draw_frame(i: int):
 	var x := 0.75 if i<=26 else -0.75
 	var pose := Transform3D(Basis.IDENTITY,Vector3(x/0.75,0,0))
 	ok = gpu.set_pose(0,[Transform3D.IDENTITY,pose]) and ok
-	gpu.set_offset(0,Vector3(12 if second else 0,0,0))
+	gpu.set_offset(0,Vector3(12 if second or (i>78 and i<=104) else 0,0,0))
 	gpu.set_offset(1,Vector3(0 if second else 12,0,0))
 	var camera := Transform3D(Basis.IDENTITY,Vector3(0,0,3))
 	var out := gpu.render(camera,60,0.02,Vector3(0,0,3),Color(12,12,12),2)
-	if i not in [1,26,52,78]:
+	if i not in [1,26,52,78,104,130]:
 		return
 	var c := gpu.counters()
 	var data := RenderingServer.get_rendering_device().texture_get_data(out,0)
@@ -91,20 +93,32 @@ func draw_frame(i: int):
 		low=minf(low,channel)
 		high=maxf(high,channel)
 	print("frame=",i," reads=",c[24]," triangles=",c[0]/3," evictions=",c[22]," tile uploads=",c[28]," replaced=",c[29]," bones=",c[30]," nodes=",c[31]," center=",sample," contrast=",high-low)
-	print("Animated ray triangles=",c[58])
+	print("Animated ray triangles=",c[58]," cache hits=",c[80]," cached triangles=",c[81])
+	ok = ok and c[81]<=c[23]
 	ok = ok and c[58]==9408 and c[30]==2 and c[31]==4 and c[20]<=c[23]
 	if i==1:
 		cold=high-low
 		start_count=c[0]
 		return
 	image.save_png("res://residency-%d.png"%i)
-	ok = ok and c[24]>reads and c[0]>start_count and c[28]>0 and high-low>cold+0.25
+	if i==104:
+		# Both working sets are offscreen. Together they exceed the cold budget.
+		ok = ok and c[81]>cached_set and c[81]<2*cached_set and c[24]==reads
+		return
+	if i==78 or i==130:
+		ok = ok and c[24]==reads and c[80]>first_hits
+		first_hits=c[80]
+	else:
+		ok = ok and c[24]>reads
+	ok = ok and c[0]>start_count and c[28]>0 and high-low>cold+0.25
 	reads=c[24]
 	if second:
 		ok = ok and sample.g<0.2 and c[29]>0
 	else:
 		ok = ok and sample.g>0.55 and image.get_pixel(320,180).g<0.2
 	if i==78:
+		cached_set=c[81]
+	if i==130:
 		finish.call_deferred(ok and c[22]>0 and c[29]>=8)
 
 func finish(success: bool):
