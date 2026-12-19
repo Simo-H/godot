@@ -48,8 +48,12 @@ func _process(_delta):
 	var c := layer.last_stats
 	var im := get_viewport().get_texture().get_image()
 	var color := im.get_pixelv(im.get_size()/2)
-	print("allocator frame=",frame," active=",c[85]," faces=",c[86]," builds=",c[87]," bytes=",c[83]," center=",color)
+	print("allocator frame=",frame," active=",c[85]," faces=",c[86]," builds=",c[87]," bytes=",c[83]," output=",c.slice(88,92)," center=",color)
 	ok=ok and layer.is_native() and layer.scene_builds==1 and c[82]==48*128 and c[84]==c[86]
+	ok=ok and c[88]==c[86] and c[89]>=c[88] and c[89]<=c[82]
+	ok=ok and c[90]==c[89]*128+c[86]*48
+	if c[85]==0:
+		ok=ok and c[90]==0
 	match frame:
 		20:
 			ok=ok and c[85]==40 and c[86]==5120 and c[83]==262144+40*256 and color.g>color.r+0.4
@@ -67,7 +71,7 @@ func _process(_delta):
 			panels[0].position.z=0
 			panels[0].show()
 		100:
-			ok=ok and c[85]==1 and c[86]==128 and color.g>color.r+0.4
+			ok=ok and c[85]==1 and c[86]==128 and c[89]==128 and color.g>color.r+0.4
 			panels[0].queue_free()
 		120:
 			ok=ok and c[83]==0 and c[85]==0 and c[87]==builds+2
@@ -89,7 +93,7 @@ func _process(_delta):
 			for i in range(1,30):
 				panels[i].queue_free()
 		160:
-			ok=ok and c[85]==1 and c[83]==262144+256
+			ok=ok and c[85]==1 and c[83]==262144+256 and c[90]==22528 and c[87]==72
 			panels[31].queue_free()
 		180:
 			ok=ok and c[85]==0 and c[83]==0 and layer._dynamic.size()==48

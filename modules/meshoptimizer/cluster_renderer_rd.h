@@ -36,6 +36,7 @@ class ClusterRendererRD : public RefCounted {
 	};
 	struct Pass {
 		RID shader, pipeline, bindings;
+		Vector<RID> inputs;
 	};
 	struct DiskPage {
 		uint64_t offset = 0;
@@ -81,7 +82,8 @@ class ClusterRendererRD : public RefCounted {
 	RID joint_buffer;
 	struct Patch {
 		Cluster page = {};
-		RID control, height, bindings;
+		RID control, height, bindings, vertices;
+		uint32_t offset = UINT32_MAX, requested = 0;
 		Ref<Image> batch_image;
 		Vector<uint8_t> height_snapshot;
 		Vector2i image_size;
@@ -94,7 +96,10 @@ class ClusterRendererRD : public RefCounted {
 	};
 	HashMap<int, Patch> patches;
 	uint32_t control_capacity = 0, cached_faces = 0, cache_hits = 0;
-	RID tess_counts;
+	RID tess_counts, live_faces;
+	Vector<uint32_t> ray_offsets;
+	uint32_t fixed_faces = 0, live_capacity = 0, live_count = 0, live_resizes = 0;
+	bool resize_live_faces(uint32_t p_size);
 	uint32_t patch_builds = 0;
 	void free_patch(Patch &p_patch);
 	RID make_bindings(RID p_shader, const Vector<RID> &p_inputs);

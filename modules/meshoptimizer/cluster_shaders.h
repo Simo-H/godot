@@ -238,6 +238,7 @@ layout(std430,binding=1) readonly buffer Visible { uint ids[]; };
 layout(std430,binding=2) readonly buffer Objects { Material obj[]; };
 layout(std430,binding=3) readonly buffer Aliases { uvec2 refs[]; };
 layout(std430,binding=4) readonly buffer Posed { Triangle posed[]; };
+layout(std430,binding=5) readonly buffer LiveGeometry { Triangle live_faces[]; };
 layout(location=0) out vec3 position;
 layout(location=1) flat out uint triangle;
 void main() {
@@ -247,6 +248,7 @@ void main() {
 	else ref=uvec2(triangle,uint(tri[triangle].p[0].w));
 	vec3 local;
 	if((ref.x&0x80000000u)!=0u) local=posed[ref.x&0x7fffffffu].p[gl_VertexIndex%3].xyz;
+	else if((ref.x&0x40000000u)!=0u) local=live_faces[uint(obj[ref.y].axis[2].w)+(ref.x&0x3fffffffu)].p[gl_VertexIndex%3].xyz;
 	else local=tri[ref.x].p[gl_VertexIndex%3].xyz;
 	position=world_pos(obj[ref.y],local);
 	vec3 p = camera(position);
@@ -310,7 +312,7 @@ void main() {
 		else { a=ab; b=bc; c=ca; }
 	}
 	Triangle result;
-	result.uv[1]=faces[dst].uv[1];
+	result.uv[1]=vec4(0.,0.,v.eye.y+float(i*4u),2.);
 	for(int j=0;j<3;j++) {
 		vec3 w=j==0?a:(j==1?b:c);
 		vec2 uv=t.uv[0].xy*w.x+t.uv[0].zw*w.y+t.uv[1].xy*w.z;
@@ -324,7 +326,7 @@ void main() {
 		if(j==0) result.uv[0].xy=uv;
 		if(j==1) result.uv[0].zw=uv;
 		if(j==2) result.uv[1].xy=uv;
-		points[3u*dst+uint(j)]=result.p[j];
+		if(v.frame!=0u) points[3u*i+uint(j)]=result.p[j];
 	}
 	faces[dst]=result;
 }
@@ -469,11 +471,13 @@ layout(std430,binding=7) buffer LastFrame { vec4 points[]; };
 layout(binding=8,rgba32f) uniform writeonly image2D velocity;
 layout(std430,binding=9) readonly buffer Aliases { uvec2 refs[]; };
 layout(std430,binding=10) readonly buffer Posed { Triangle posed[]; };
+layout(std430,binding=11) readonly buffer LiveGeometry { Triangle live_faces[]; };
 Triangle resolve(uint idx) {
 	if(idx<v.pool_size) return pages[idx];
 	uvec2 ref=refs[idx-v.pool_size];
 	Triangle t;
 	if((ref.x&0x80000000u)!=0u) t=posed[ref.x&0x7fffffffu];
+	else if((ref.x&0x40000000u)!=0u) t=live_faces[uint(objects[ref.y].axis[2].w)+(ref.x&0x3fffffffu)];
 	else t=pages[ref.x];
 	t.p[0].w=float(ref.y);
 	return t;
@@ -483,6 +487,12 @@ void main() {
 	if(v.mode==3u) {
 		if(id>=v.clusters) id+=v.pool_size-v.clusters;
 		if(id>=v.pool_size+v.base_pages) return;
+		// Only active aliases have storage in the packed output.
+		if(id>=v.pool_size) {
+			uvec2 ref=refs[id-v.pool_size];
+			if((ref.x&0x40000000u)!=0u && (objects[ref.y].axis[1].w!=-2. ||
+					(ref.x&0x3fffffffu)>=objects[ref.y].maps[1].z)) return;
+		}
 		Triangle t=resolve(id);
 		Material m=objects[uint(t.p[0].w)];
 		for(uint k=0u;k<3u;k++)
@@ -584,11 +594,17 @@ layout(std430,binding=20) buffer ProbeField { Probe field[]; };
 layout(std430,binding=21) readonly buffer ShadowChanges { vec4 changes[]; };
 struct WorldProbe { vec4 anchor; vec4 lobe[6]; };
 layout(std430,binding=22) buffer RadianceVolume { WorldProbe volume[]; };
+layout(std430,binding=24) readonly buffer LiveGeometry { Triangle live_faces[]; };
+Triangle ray_face(uint idx) {
+	if(idx<v.clusters) return tri[idx];
+	return live_faces[idx-v.clusters];
+}
 Triangle surface_at(uint idx) {
 	if(idx<v.pool_size) return raster_tri[idx];
 	uvec2 ref=refs[idx-v.pool_size];
 	Triangle t;
 	if((ref.x&0x80000000u)!=0u) t=tri[ref.x&0x7fffffffu];
+	else if((ref.x&0x40000000u)!=0u) t=live_faces[uint(mat[ref.y].axis[2].w)+(ref.x&0x3fffffffu)];
 	else t=raster_tri[ref.x];
 	t.p[0].w=float(ref.y);
 	return t;
@@ -794,7 +810,7 @@ int query_hit(vec3 o, vec3 d, float tmax, out float distance_to_hit) {
 		float opacity=mask_data[addr], threshold=mask_data[addr+1u];
 		uvec2 size=uvec2(mask_data[addr+2u],mask_data[addr+3u]);
 		if(size.x!=0u) {
-			Triangle t=tri[index];
+			Triangle t=ray_face(index);
 			vec2 b=rayQueryGetIntersectionBarycentricsEXT(q,false);
 			vec2 uv=t.uv[0].xy*(1.-b.x-b.y)+t.uv[0].zw*b.x+t.uv[1].xy*b.y;
 			uvec2 pixel=min(uvec2(fract(uv)*vec2(size)),size-1u);
@@ -1153,7 +1169,7 @@ vec3 shade_hit(uint object_id,Triangle surface,Material material,vec2 bary,vec3 
 	return clamp(radiance,vec3(0.),vec3(65504.));
 }
 vec3 lookup(int hit,uint slot) {
-	return hit<0 ? vec3(0.07,0.09,0.14) : cache[slot+card_index(tri[hit],hit_bary)].rgb;
+	return hit<0 ? vec3(0.07,0.09,0.14) : cache[slot+card_index(ray_face(uint(hit)),hit_bary)].rgb;
 }
 )glsl"
 R"glsl(
@@ -1265,9 +1281,7 @@ void main() {
 	}
 	if (v.mode==0u) {
 		if (i>=v.surfaces) return;
-		Triangle s=tri[i];
-		Material owner=mat[uint(s.p[0].w)];
-		if(owner.axis[1].w==-3. || (owner.axis[1].w<=-2. && float(i)>=owner.axis[2].w)) return;
+		Triangle s=ray_face(i);
 		uint start=uint(s.uv[1].z), side=uint(s.uv[1].w);
 		// Update one quarter of the world-space charts per frame.
 		if (v.frame>0u && (i&3u)!=(v.frame&3u)) {
@@ -1429,7 +1443,7 @@ void main() {
 			uint addr=uint(mask_data[hit_instance]);
 			if(addr==0u || mask_data[addr+4u]==0.) break;
 			float ior=mask_data[addr+4u];
-			Triangle sheet=transform_triangle(mat[hit_instance],tri[reflected]);
+			Triangle sheet=transform_triangle(mat[hit_instance],ray_face(uint(reflected)));
 			vec3 front=ray_start+direction*hit_t;
 			vec3 normal=normal_at(sheet,front);
 			if(dot(normal,direction)>0.) normal=-normal;
@@ -1471,7 +1485,7 @@ void main() {
 		if(reflected>=0) atomicAdd(counts[7],1u);
 		vec3 spec=lookup(reflected,slot);
 		if(reflected>=0) {
-			Triangle hit_surface=tri[reflected];
+			Triangle hit_surface=ray_face(uint(reflected));
 			Material hit_material=mat[hit_instance];
 			if(hit_material.maps[0].w!=0u) atomicAdd(counts[53],1u);
 			vec3 hit_p=ray_start+direction*hit_t;
