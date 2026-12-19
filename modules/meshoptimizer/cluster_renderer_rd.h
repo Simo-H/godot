@@ -81,6 +81,7 @@ class ClusterRendererRD : public RefCounted {
 	Vector<Bone> locals, bindings;
 	RID joint_buffer;
 	struct Patch {
+		int textures[3] = { -1, -1, -1 };
 		uint32_t limit = 0;
 		Cluster page = {};
 		RID control, height, bindings, vertices;
@@ -98,7 +99,19 @@ class ClusterRendererRD : public RefCounted {
 	HashMap<int, Patch> patches;
 	uint32_t virtual_faces = 0;
 	uint32_t control_capacity = 0, cached_faces = 0, cache_hits = 0;
-	RID tess_counts, live_faces, live_cache;
+	RID tess_counts, live_faces, live_cache, old_points;
+	bool replace_buffers(const Vector<RID> &p_old, const Vector<RID> &p_new);
+	uint32_t live_draw_base() const { return capacity + extra_triangles - control_capacity; }
+	uint32_t tile_epoch = 0, tile_capacity = 0, tile_slots = 0;
+	int static_tiles = 0;
+	bool maps_dirty = false;
+	struct LiveMap {
+		ObjectID source;
+		int references = 0, count = 0, levels = 0;
+	};
+	HashMap<int, LiveMap> live_maps;
+	void drop_maps(int p_id);
+	bool sync_maps();
 	Vector<uint32_t> ray_offsets;
 	uint32_t fixed_faces = 0, live_capacity = 0, live_count = 0, live_resizes = 0;
 	int append_source(const Transform3D &p_transform, int p_vertices, bool p_slot);

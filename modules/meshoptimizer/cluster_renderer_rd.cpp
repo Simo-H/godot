@@ -252,12 +252,10 @@ void ClusterRendererRD::set_instance_transform(int p_id, Transform3D p_transform
 	// Negative scale hides the original hierarchy. -2 enables only its
 	// tessellated alias page while the corresponding TLAS instance is live.
 	if (patches.has(p_id)) {
-		// Slots do not carry a skin or normal map. Encode the active card
-		// range for the GI pass, including ray-only patches.
+		// Pack the draw offset into the unused scale component of a rigid patch.
 		const Patch &patch = patches[p_id];
 		m.axes[1].w = !ready || !instances[p_id].mask || !patch.active_faces ? -3 : (ray_only[p_id] ? -4 : -2);
 		m.axes[2].w = patch.offset == UINT32_MAX ? 0 : patch.offset;
-		m.maps[1][2] = patch.active_faces;
 	} else if (ray_only[p_id] || (ready && !instances[p_id].mask)) {
 		m.axes[1].w = -1;
 	}
@@ -571,6 +569,7 @@ bool ClusterRendererRD::upload_surface(int p_id, const PackedVector3Array &p_ver
 			moved = true;
 		}
 		patches[p_id].active_faces = 0;
+		drop_maps(p_id);
 		free_patch(patches[p_id]);
 		return true;
 	}
@@ -657,6 +656,7 @@ bool ClusterRendererRD::upload_surface(int p_id, const PackedVector3Array &p_ver
 	next.pixels = p_pixels;
 	next.scale = p_height.is_valid() ? p_scale : 0;
 	next.changed = true;
+	drop_maps(p_id);
 	free_patch(patch);
 	patch = next;
 	box = box.grow(Math::abs(patch.scale));
@@ -793,61 +793,83 @@ RID ClusterRendererRD::make_bindings(RID p_shader, const Vector<RID> &p_inputs) 
 	return rd->uniform_set_create(uniforms, p_shader, 0);
 }
 
-// Rebind all consumers before retiring the old output. No static scene
-// copy is needed: the next subdivision dispatch fills each active range.
+// Build every affected uniform set before retiring any of the old buffers.
+bool ClusterRendererRD::replace_buffers(const Vector<RID> &p_old, const Vector<RID> &p_new) {
+	RD *rd = RD::get_singleton();
+	bool valid = true;
+	for (RID rid : p_new) {
+		valid = valid && rid.is_valid();
+	}
+	Pass *passes[] = { &raster, &temporal, &lighting, &select };
+	RID sets[4];
+	Vector<RID> updated[4];
+	for (int i = 0; valid && i < 4; i++) {
+		updated[i] = passes[i]->inputs;
+		bool changed = false;
+		for (int j = 0; j < updated[i].size(); j++) {
+			int k = p_old.find(updated[i][j]);
+			if (k >= 0) {
+				updated[i].write[j] = p_new[k];
+				changed = true;
+			}
+		}
+		if (changed) {
+			sets[i] = make_bindings(passes[i]->shader, updated[i]);
+			valid = sets[i].is_valid();
+		}
+	}
+	if (!valid) {
+		for (RID set : sets) {
+			if (set.is_valid()) {
+				rd->free_rid(set);
+			}
+		}
+		for (RID buffer : p_new) {
+			if (buffer.is_valid()) {
+				rd->free_rid(buffer);
+			}
+		}
+		return false;
+	}
+	for (int i = 0; i < 4; i++) {
+		if (sets[i].is_valid()) {
+			Pass &pass = *passes[i];
+			resources.write[resources.find(pass.bindings)] = sets[i];
+			rd->free_rid(pass.bindings);
+			pass.bindings = sets[i];
+			pass.inputs = updated[i];
+		}
+	}
+	for (int i = 0; i < p_old.size(); i++) {
+		resources.write[resources.find(p_old[i])] = p_new[i];
+		rd->free_rid(p_old[i]);
+	}
+	return true;
+}
+
 bool ClusterRendererRD::resize_live_faces(uint32_t p_size) {
 	if (p_size == live_capacity) {
 		return true;
 	}
 	RD *rd = RD::get_singleton();
 	RID buffer = rd->storage_buffer_create(MAX(1u, p_size) * sizeof(Triangle));
-	ERR_FAIL_COND_V(buffer.is_null(), false);
 	RID charts = rd->storage_buffer_create(MAX(1u, p_size) * 8 * sizeof(F4));
-	if (charts.is_null()) {
-		rd->free_rid(buffer);
-		return false;
-	}
-	Pass *passes[] = { &raster, &temporal, &lighting };
-	RID sets[3];
-	Vector<RID> updated[3];
-	for (int i = 0; i < 3; i++) {
-		Vector<RID> &inputs = updated[i];
-		inputs = passes[i]->inputs;
-		if (passes[i] == &lighting) {
-			inputs.write[inputs.size() - 2] = buffer;
-			inputs.write[inputs.size() - 1] = charts;
-		} else {
-			inputs.write[inputs.size() - 1] = buffer;
-		}
-		sets[i] = make_bindings(passes[i]->shader, inputs);
-		if (sets[i].is_null()) {
-			for (int j = 0; j < i; j++) {
-				rd->free_rid(sets[j]);
-			}
-			rd->free_rid(charts);
-			rd->free_rid(buffer);
-			return false;
-		}
-	}
-	for (int i = 0; i < 3; i++) {
-		Pass &pass = *passes[i];
-		resources.write[resources.find(pass.bindings)] = sets[i];
-		rd->free_rid(pass.bindings);
-		pass.bindings = sets[i];
-		pass.inputs = updated[i];
-	}
+	RID ids = rd->storage_buffer_create((live_draw_base() + p_size) * 4);
+	RID history = rd->storage_buffer_create((live_draw_base() + p_size) * 3 * sizeof(F4));
 	for (KeyValue<int, Patch> &item : patches) {
 		if (item.value.bindings.is_valid()) {
 			rd->free_rid(item.value.bindings);
 			item.value.bindings = RID();
 		}
 	}
-	resources.write[resources.find(live_faces)] = buffer;
-	rd->free_rid(live_faces);
+	if (!replace_buffers({ live_faces, live_cache, visible, old_points }, { buffer, charts, ids, history })) {
+		return false;
+	}
 	live_faces = buffer;
-	resources.write[resources.find(live_cache)] = charts;
-	rd->free_rid(live_cache);
 	live_cache = charts;
+	visible = ids;
+	old_points = history;
+	history_valid = false;
 	live_capacity = p_size;
 	live_resizes++;
 	return true;
@@ -934,7 +956,7 @@ bool ClusterRendererRD::initialize(Vector2i p_resolution) {
 	metadata = keep(rd->storage_buffer_create((table.size() + clone_pages.size() + patches.size()) * sizeof(Cluster)));
 	material_buffer = keep(rd->storage_buffer_create(materials.size() * sizeof(MaterialData), materials.to_byte_array()));
 	commands = keep(rd->storage_buffer_create(224, {}, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT));
-	visible = keep(rd->storage_buffer_create((capacity + extra_triangles) * sizeof(uint32_t)));
+	visible = keep(rd->storage_buffer_create(live_draw_base() * sizeof(uint32_t)));
 	cache = keep(rd->storage_buffer_create(MAX(1u, card_texels) * 2 * sizeof(F4)));
 	raster_pages = keep(rd->storage_buffer_create(capacity * sizeof(Triangle)));
 	requests = keep(rd->storage_buffer_create(MAX(1, int(table.size())) * 4));
@@ -960,7 +982,9 @@ bool ClusterRendererRD::initialize(Vector2i p_resolution) {
 	stream();
 
 	// Addresses above capacity refer to an immutable (triangle, instance) pair.
-	Vector<uint32_t> refs;
+	// Store the first packed draw ID in a header. No per-face aliases
+	// are needed for dynamic geometry, even if all slots are occupied.
+	Vector<uint32_t> refs = { live_draw_base(), 0 };
 	Vector<Cluster> clones;
 	for (int i = 0; i < clone_pages.size(); i++) {
 		Cluster page = table[clone_pages[i]];
@@ -974,7 +998,7 @@ bool ClusterRendererRD::initialize(Vector2i p_resolution) {
 			page.right = bone_count[starts.size() + i] ? UINT32_MAX : uint32_t(clone_pages[i]);
 		}
 		page.material = starts.size() + i;
-		page.source = capacity + refs.size() / 2;
+		page.source = capacity + refs.size() / 2 - 1;
 		for (uint32_t j = 0; j < page.count; j++) {
 			refs.push_back((page.first + j) | (animated ? 0x80000000u : 0u));
 			refs.push_back(page.material);
@@ -993,11 +1017,7 @@ bool ClusterRendererRD::initialize(Vector2i p_resolution) {
 		page.error = -1;
 		page.first = patch.slot;
 		page.material = item.key;
-		page.source = capacity + refs.size() / 2;
-		for (uint32_t j = 0; j < patch.limit; j++) {
-			refs.push_back(j | 0x40000000u);
-			refs.push_back(item.key);
-		}
+		page.source = capacity + refs.size() / 2 - 1;
 		rd->buffer_update(metadata, (table.size() + clone_pages.size() + patch.slot) * sizeof(Cluster), sizeof(Cluster), &page);
 	}
 	RID aliases = keep(rd->storage_buffer_create(MAX(8, int(refs.size() * 4)), refs.to_byte_array()));
@@ -1106,11 +1126,12 @@ bool ClusterRendererRD::initialize(Vector2i p_resolution) {
 		ERR_FAIL_COND_V(!setup_pass(subdivide, ClusterShaders::subdivide, {}), false);
 	}
 	code_buffer = keep(rd->storage_buffer_create(MAX(1, int(program.size())) * sizeof(Op), program.to_byte_array()));
-	if (tiles.is_empty()) {
-		tiles.push_back(Tile{});
-	}
-	tile_table = keep(rd->storage_buffer_create(tiles.size() * sizeof(Tile), tiles.to_byte_array()));
-	tile_requests = keep(rd->storage_buffer_create(tiles.size() * 4));
+	static_tiles = tiles.size();
+	tile_slots = owners.size();
+	tile_capacity = MAX(1u, uint32_t(tiles.size()));
+	maps_dirty = false;
+	tile_table = keep(rd->storage_buffer_create(tile_capacity * sizeof(Tile), tiles.to_byte_array()));
+	tile_requests = keep(rd->storage_buffer_create(tile_capacity * 4));
 	RD::TextureFormat fmt;
 	fmt.width = width;
 	fmt.height = height;
@@ -1138,7 +1159,7 @@ bool ClusterRendererRD::initialize(Vector2i p_resolution) {
 	RID history_pos = keep(rd->storage_buffer_create(width * height * 32));
 	RID history_light = keep(rd->storage_buffer_create(width * height * 32));
 	RID spec_history = keep(rd->storage_buffer_create(width * height * 32));
-	RID old_points = keep(rd->storage_buffer_create((capacity + extra_triangles) * 3 * sizeof(F4)));
+	old_points = keep(rd->storage_buffer_create(live_draw_base() * 3 * sizeof(F4)));
 	posed_bounds.resize(materials.size());
 	world_probes = keep(rd->storage_buffer_create(3 * 2048 * 7 * sizeof(F4)));
 	shadow_changes = keep(rd->storage_buffer_create(sizeof(shadow_updates)));
@@ -1392,7 +1413,9 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 		rd->buffer_clear(requests, 0, table.size() * 4);
 	}
 	rd->buffer_clear(winners, 0, width * height * 8);
-	if (!owners.is_empty()) {
+	ERR_FAIL_COND_V(maps_dirty && !sync_maps(), RID());
+	uint32_t prior_uploads = tile_uploads;
+	if (!tiles.is_empty()) {
 		update_tiles();
 		rd->buffer_clear(tile_requests, 0, tiles.size() * 4);
 	}
@@ -1468,8 +1491,8 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 		if (patch.pixels > 0) {
 			Vector3 center = transforms[id].xform(caster_bounds[id].get_center());
 			Vector3 scale = transforms[id].basis.get_scale().abs();
-			float projected = patch.edge * scale[scale.max_axis_index()] * height * 0.5f / (MAX(0.01f, center.distance_to(p_camera.origin)) * Math::tan(Math::deg_to_rad(p_fov * 0.5f)));
-			while (split < 8 && split * split * 4 * patch.count <= patch.limit && projected > patch.pixels * split) {
+			float projected = patch.edge * scale[scale.max_axis_index()] * height * 0.5f / (MAX(0.01f, center.distance_to(p_camera.origin) - patch.page.sphere.w * scale[scale.max_axis_index()]) * Math::tan(Math::deg_to_rad(p_fov * 0.5f)));
+			while (split < 8 && split * split * 4 * patch.count <= patch.limit && projected > patch.pixels * split * (patch.active_faces > split * split * patch.count ? 0.85f : 1.0f)) {
 				split *= 2;
 			}
 		}
@@ -1528,6 +1551,7 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 			ERR_FAIL_COND_V(patch.bindings.is_null(), RID());
 		}
 		if (resized || patch.offset != offset) {
+			history_valid = false;
 			patch.offset = offset;
 			instances.write[id].id = fixed_faces + offset;
 			set_instance_transform(id, transforms[id]);
@@ -1584,6 +1608,9 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 	compute(select, view, view.clusters * 64);
 	draw(view, false);
 	view.clusters = fixed_faces;
+	// Lighting no longer needs the page count. Refresh textured patches
+	// when feedback replaces fallback samples with resident texels.
+	view.base_pages = prior_uploads != tile_uploads ? 1 : 0;
 	if (!table.is_empty()) {
 		rd->buffer_get_data_async(requests, callable_mp(this, &ClusterRendererRD::feedback).bind(int64_t(generation)));
 	}
@@ -1694,8 +1721,10 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 			compute(temporal, old, width * height);
 			old.mode = 3;
 			old.clusters = resident;
-			old.base_pages = extra_triangles;
-			compute(temporal, old, resident + extra_triangles);
+			old.base_pages = extra_triangles - control_capacity + live_count;
+			if (resident + old.base_pages > 0) {
+				compute(temporal, old, resident + old.base_pages);
+			}
 			previous = view;
 			previous.surfaces = resident;
 		}
@@ -1708,8 +1737,8 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 	}
 	view.mode = CLAMP(p_mode, 1, 3);
 	compute(lighting, view, width * height);
-	if (!owners.is_empty()) {
-		rd->buffer_get_data_async(tile_requests, callable_mp(this, &ClusterRendererRD::texture_feedback).bind(int64_t(generation)));
+	if (!tiles.is_empty()) {
+		rd->buffer_get_data_async(tile_requests, callable_mp(this, &ClusterRendererRD::texture_feedback).bind(int64_t(tile_epoch)), 0, tiles.size() * 4);
 	}
 	return output;
 }
@@ -1719,7 +1748,11 @@ PackedInt32Array ClusterRendererRD::counters() {
 	PackedByteArray bytes = RD::get_singleton()->buffer_get_data(commands);
 	PackedInt32Array stats;
 	ERR_FAIL_COND_V(bytes.size() != 224, stats);
-	stats.resize(95);
+	stats.resize(99);
+	stats.write[95] = live_capacity * (4 + 3 * sizeof(F4));
+	stats.write[96] = live_maps.size();
+	stats.write[97] = tiles.size() - static_tiles;
+	stats.write[98] = tile_slots;
 	stats.write[94] = live_capacity * 8 * sizeof(F4);
 	stats.write[92] = leaves.size();
 	stats.write[93] = pages.size();
@@ -1801,6 +1834,7 @@ void ClusterRendererRD::release() {
 			RD::get_singleton()->free_rid(instances[item.key].blas);
 		}
 		item.value.active_faces = 0;
+		drop_maps(item.key);
 		free_patch(item.value);
 	}
 	RD *rd = RD::get_singleton();
@@ -1823,6 +1857,7 @@ void ClusterRendererRD::release() {
 	tick = tile_uploads = tile_evictions = mip_uploads = highest_mip = 0;
 	history_valid = false;
 	generation++;
+	tile_epoch++;
 	uploads = evictions = 0;
 	instances.clear();
 	caster_bounds.clear();
@@ -2233,12 +2268,97 @@ bool ClusterRendererRD::set_virtual_map(int p_id, int p_channel, const Ref<Image
 	return add_virtual(p_id, p_channel, p_image, p_slots);
 }
 
-bool ClusterRendererRD::add_virtual(int p_id, int p_channel, const Ref<Image> &p_image, int p_slots, F4 *r_descriptor) {
-	ERR_FAIL_INDEX_V(p_id, starts.size(), false);
-	if (!resources.is_empty() || (!r_descriptor && (p_channel < 0 ? materials[p_id].w : materials[p_id].maps[p_channel][1])) || p_image.is_null() || p_image->is_empty() || p_slots < 1 || p_slots > 2048 || (!owners.is_empty() && p_slots != owners.size())) {
+void ClusterRendererRD::drop_maps(int p_id) {
+	Patch &patch = patches[p_id];
+	for (int channel = -1; channel < 2; channel++) {
+		int &base = patch.textures[channel + 1];
+		if (base < 0) {
+			continue;
+		}
+		MaterialData &m = materials.write[p_id];
+		if (channel < 0) {
+			m.atlas = m.reserved = m.w = m.h = 0;
+		} else {
+			uint32_t *map = m.maps[channel];
+			map[0] = map[1] = map[2] = 0;
+		}
+		LiveMap &map = live_maps[base];
+		if (--map.references == 0) {
+			for (int i = base; i < base + map.count; i++) {
+				if (tiles[i].slot) {
+					owners.write[(tiles[i].slot - pool) / 4096] = -1;
+				}
+				tiles.write[i] = Tile{};
+				age.write[i] = 0;
+				tile_channels.write[i] = -2;
+			}
+			live_maps.erase(base);
+			maps_dirty = true;
+		}
+		base = -1;
+	}
+}
+
+// Batch page table changes once per frame. Old readbacks must never
+// request pages from a different texture that recycled the same range.
+bool ClusterRendererRD::sync_maps() {
+	RD *rd = RD::get_singleton();
+	int count = tiles.size();
+	while (count > static_tiles && tile_channels[count - 1] == -2) {
+		count--;
+	}
+	tiles.resize(count);
+	age.resize(count);
+	mip_levels.resize(count);
+	tile_channels.resize(count);
+	if (!count) {
+		tile_file.unref();
+		owners.clear();
+	}
+	uint32_t size = MAX(1u, Math::next_power_of_2(uint32_t(MAX(count, 1))));
+	Vector<RID> before, after;
+	RID table_buffer = tile_table, demand_buffer = tile_requests, atlas = albedo;
+	if (size > tile_capacity || size <= tile_capacity / 4 || !count) {
+		before.push_back(tile_table);
+		before.push_back(tile_requests);
+		table_buffer = rd->storage_buffer_create(size * sizeof(Tile));
+		demand_buffer = rd->storage_buffer_create(size * 4);
+		after.push_back(table_buffer);
+		after.push_back(demand_buffer);
+	}
+	if (tile_slots != uint32_t(owners.size())) {
+		before.push_back(albedo);
+		atlas = rd->storage_buffer_create((pool + owners.size() * 4096) * 4);
+		after.push_back(atlas);
+	}
+	if (!before.is_empty() && !replace_buffers(before, after)) {
 		return false;
 	}
-	for (int i = 0; i < texture_ids.size(); i++) {
+	if (atlas != albedo) {
+		albedo = atlas;
+		tile_slots = owners.size();
+		rd->buffer_update(albedo, 0, pool * 4, pixels.ptr());
+	}
+	if (table_buffer != tile_table) {
+		tile_table = table_buffer;
+		tile_requests = demand_buffer;
+		tile_capacity = size;
+	}
+	if (count) {
+		rd->buffer_update(tile_table, 0, count * sizeof(Tile), tiles.ptr());
+	}
+	tile_epoch++;
+	maps_dirty = false;
+	return true;
+}
+
+bool ClusterRendererRD::add_virtual(int p_id, int p_channel, const Ref<Image> &p_image, int p_slots, F4 *r_descriptor) {
+	ERR_FAIL_INDEX_V(p_id, starts.size(), false);
+	bool dynamic = ready && patches.has(p_id) && !r_descriptor;
+	if ((!resources.is_empty() && !dynamic) || (!r_descriptor && (p_channel < 0 ? materials[p_id].w : materials[p_id].maps[p_channel][1])) || p_image.is_null() || p_image->is_empty() || p_slots < 1 || p_slots > 2048 || (!owners.is_empty() && p_slots != owners.size())) {
+		return false;
+	}
+	for (int i = 0; !dynamic && i < texture_ids.size(); i++) {
 		if (!r_descriptor && p_channel < 0 && materials[i].reserved && texture_ids[i] == p_image->get_instance_id()) {
 			MaterialData &m = materials.write[p_id];
 			m.reserved = materials[i].reserved;
@@ -2251,7 +2371,30 @@ bool ClusterRendererRD::add_virtual(int p_id, int p_channel, const Ref<Image> &p
 	}
 	int w = p_image->get_width(), h = p_image->get_height();
 	int nx = (w + 63) / 64, ny = (h + 63) / 64;
-	if (nx * ny + tiles.size() > 65536) {
+	int base = tiles.size();
+	if (dynamic) {
+		for (KeyValue<int, LiveMap> &entry : live_maps) {
+			if (entry.value.source == p_image->get_instance_id() && tile_channels[entry.key] == p_channel) {
+				entry.value.references++;
+				base = entry.key;
+				patches[p_id].textures[p_channel + 1] = base;
+				MaterialData &m = materials.write[p_id];
+				if (p_channel < 0) {
+					m.atlas = base;
+					m.reserved = entry.value.levels;
+					m.w = w;
+					m.h = h;
+				} else {
+					m.maps[p_channel][0] = base | (uint32_t(entry.value.levels) << 24);
+					m.maps[p_channel][1] = w;
+					m.maps[p_channel][2] = h;
+				}
+				RD::get_singleton()->buffer_update(material_buffer, p_id * sizeof(m), sizeof(m), &m);
+				return true;
+			}
+		}
+	}
+	if (nx * ny > 65536) {
 		return false;
 	}
 	Ref<Image> image = p_image->duplicate();
@@ -2268,7 +2411,17 @@ bool ClusterRendererRD::add_virtual(int p_id, int p_channel, const Ref<Image> &p
 	for (int level = 0; level < levels; level++) {
 		total += ((MAX(1, w >> level) + 63) / 64) * ((MAX(1, h >> level) + 63) / 64);
 	}
-	if (total + tiles.size() > 65536) {
+	if (dynamic) {
+		int run = 0;
+		for (int i = static_tiles; i < tiles.size(); i++) {
+			run = tile_channels[i] == -2 ? run + 1 : 0;
+			if (run == total || i + 1 == tiles.size()) {
+				base = i + 1 - run;
+				break;
+			}
+		}
+	}
+	if (total + base > 65536) {
 		return false;
 	}
 	if (tile_file.is_null()) {
@@ -2280,7 +2433,9 @@ bool ClusterRendererRD::add_virtual(int p_id, int p_channel, const Ref<Image> &p
 		owners.resize(p_slots);
 		owners.fill(-1);
 	}
-	int base = tiles.size();
+	tile_file->seek(uint64_t(base) * 16384);
+	Vector<Tile> staged;
+	Vector<int> levels_by_tile;
 	PackedByteArray rgba = image->get_data();
 	for (int level = 0; level < levels; level++) {
 		int64_t offset = image->get_mipmap_offset(level);
@@ -2309,14 +2464,28 @@ bool ClusterRendererRD::add_virtual(int p_id, int p_channel, const Ref<Image> &p
 				for (int ch = 0; ch < 3; ch++) {
 					avg |= (sums[ch] / (dx * dy)) << (8 * ch);
 				}
-				tiles.push_back({ 0, avg });
-				age.push_back(0);
-				mip_levels.push_back(level);
-				tile_channels.push_back(p_channel);
+				staged.push_back({ 0, avg });
+				levels_by_tile.push_back(level);
 			}
 		}
 	}
 	tile_file->flush();
+	int required = MAX(int(tiles.size()), base + total);
+	tiles.resize(required);
+	age.resize(required);
+	mip_levels.resize(required);
+	tile_channels.resize(required);
+	for (int i = 0; i < total; i++) {
+		tiles.write[base + i] = staged[i];
+		age.write[base + i] = 0;
+		mip_levels.write[base + i] = levels_by_tile[i];
+		tile_channels.write[base + i] = p_channel;
+	}
+	if (dynamic) {
+		live_maps.insert(base, LiveMap{ p_image->get_instance_id(), 1, total, levels });
+		patches[p_id].textures[p_channel + 1] = base;
+		maps_dirty = true;
+	}
 	if (r_descriptor) {
 		*r_descriptor = F4(Vector3(base, image->get_width(), image->get_height()), levels);
 		return true;
@@ -2326,6 +2495,9 @@ bool ClusterRendererRD::add_virtual(int p_id, int p_channel, const Ref<Image> &p
 		map[0] = base | (uint32_t(levels) << 24);
 		map[1] = image->get_width();
 		map[2] = image->get_height();
+		if (dynamic) {
+			RD::get_singleton()->buffer_update(material_buffer, p_id * sizeof(MaterialData), sizeof(MaterialData), &materials[p_id]);
+		}
 		return true;
 	}
 	texture_ids.write[p_id] = p_image->get_instance_id();
@@ -2334,11 +2506,14 @@ bool ClusterRendererRD::add_virtual(int p_id, int p_channel, const Ref<Image> &p
 	m.atlas = base;
 	m.w = image->get_width();
 	m.h = image->get_height();
+	if (dynamic) {
+		RD::get_singleton()->buffer_update(material_buffer, p_id * sizeof(m), sizeof(m), &m);
+	}
 	return true;
 }
 
 void ClusterRendererRD::texture_feedback(PackedByteArray p_bytes, int64_t p_generation) {
-	if (!ready || p_generation != generation || p_bytes.size() != tiles.size() * 4) {
+	if (!ready || p_generation != tile_epoch || p_bytes.size() != tiles.size() * 4) {
 		return;
 	}
 	tick++;
@@ -2357,7 +2532,7 @@ void ClusterRendererRD::update_tiles() {
 	RD *rd = RD::get_singleton();
 	int changed = 0;
 	for (int i = 0; i < tiles.size() && changed < 16; i++) {
-		if (tiles[i].slot || age[i] != tick) {
+		if (tile_channels[i] == -2 || tiles[i].slot || age[i] != tick) {
 			continue;
 		}
 		int slot = 0;

@@ -4,7 +4,8 @@ extends Node
 const SIZE := Vector2i(480,270)
 var gpu := ClusterRendererRD.new()
 var divided := OS.get_cmdline_user_args().has("--divided")
-var dynamic := OS.get_cmdline_user_args().has("--dynamic-cards")
+var streamed := OS.get_cmdline_user_args().has("--streamed-cards")
+var dynamic := streamed or OS.get_cmdline_user_args().has("--dynamic-cards")
 var frame := 0
 var red := -1
 var blue := -1
@@ -30,10 +31,20 @@ func upload_panel(id: int, x: float, tint: Color):
 	normals.fill(Vector3.FORWARD)
 	var uv := PackedVector2Array()
 	uv.resize(6)
+	uv.fill(Vector2(0.25,0.25))
 	if not gpu.upload_surface(id,PackedVector3Array([a,b,c,a,c,d]),normals,uv,null,0.0,0.0):
 		good=false
 		return
-	gpu.set_material(id,Color.BLACK,tint*3.0,1)
+	if streamed:
+		var image := Image.create(128,128,false,Image.FORMAT_RGBA8)
+		# An 8x8 mark covers only 1/64 of its page. The tile average
+		# alone cannot produce a strong color on the receiver.
+		image.fill(Color.BLACK)
+		image.fill_rect(Rect2i(28,28,8,8),tint)
+		gpu.set_material(id,Color.WHITE,Color.BLACK,1)
+		good=good and gpu.set_virtual_texture(id,image,16)
+	else:
+		gpu.set_material(id,Color.BLACK,tint*3.0,1)
 	gpu.set_instance_enabled(id,true)
 
 func _ready():
@@ -76,7 +87,7 @@ func draw_frame(i: int):
 		gpu.set_offset(red,Vector3(4.8,0,0))
 		gpu.set_offset(blue,Vector3(-4.8,0,0))
 	var out := gpu.render(Transform3D(Basis.IDENTITY,Vector3(0,0,1)),64,0.5,Vector3(0,0,0),Color.BLACK if divided else Color(12,12,12),3)
-	if i in [12,28] or (dynamic and i==13):
+	if i in [12,28] or (dynamic and not streamed and i==13):
 		var c := gpu.counters()
 		var pixels := RenderingServer.get_rendering_device().texture_get_data(out,0)
 		var image := Image.create_from_data(SIZE.x,SIZE.y,false,Image.FORMAT_RGBA8,pixels)
@@ -89,9 +100,11 @@ func draw_frame(i: int):
 				var b := image.get_pixel(479-x,y)
 				left += a.r-a.b
 				right += b.r-b.b
-		print("frame=",i," cached texels=",c[19]," left red minus blue=",left," right=",right)
+		print("frame=",i," uploads=",c[28]," cached texels=",c[19]," left red minus blue=",left," right=",right)
 		var expected := 1 if i == 12 else -1
 		good = good and left*expected>100 and right*expected< -100
+		if streamed and i!=13:
+			good=good and c[28]>=(2 if i==12 else 4) and c[96]==2
 		if dynamic:
 			good=good and c[88]==4 and c[94]==512 and c[92]==12
 		else:

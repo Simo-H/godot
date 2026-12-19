@@ -36,6 +36,12 @@ func _ready():
 	layer.out_of_core=true
 	add_child(layer)
 
+func set_edge_ratio(ratio: float):
+	var camera := get_viewport().get_camera_3d()
+	var focal := layer._resolution.y*0.5*absf(camera.get_camera_projection().y.y)
+	var radius := Vector3(0.7,0.7,0.2).length()
+	panels[32].position=Vector3(0,0,4-radius-sqrt(2.0)*focal/(5.0*ratio))
+
 func _process(_delta):
 	frame+=1
 	if frame>120 and frame<=140:
@@ -50,13 +56,14 @@ func _process(_delta):
 		var stats := layer.last_stats
 		if stats[88]==128 and stats[5]==128:
 			refreshed=true
-	if frame not in [20,40,60,80,100,120,140,150,160,180]:
+	if frame not in [20,40,60,80,100,120,140,150,160,180,200,220,240,260,280]:
 		return
 	var c := layer.last_stats
 	var im := get_viewport().get_texture().get_image()
 	var color := im.get_pixelv(im.get_size()/2)
 	print("allocator frame=",frame," active=",c[85]," faces=",c[86]," builds=",c[87]," bytes=",c[83]," output=",c.slice(88,92)," updated=",c[5]," charts=",c[94]," center=",color)
 	ok=ok and layer.is_native() and layer.scene_builds==1 and c[82]==48*128 and c[84]==c[86]
+	ok=ok and c[95]==52*c[89]
 	ok=ok and c[94]==128*c[89] and c[19]==0
 	ok=ok and c[92]==0 and c[93]==0 and c[25]==c[82] and c[26]==0
 	ok=ok and c[88]==c[86] and c[89]>=c[88] and c[89]<=c[82]
@@ -106,5 +113,22 @@ func _process(_delta):
 			panels[31].queue_free()
 		180:
 			ok=ok and c[85]==0 and c[83]==0 and layer._dynamic.size()==48
+			panels[32].show()
+			set_edge_ratio(1.1)
+		200:
+			builds=c[87]
+			ok=ok and c[88]==8
+			set_edge_ratio(0.94)
+		220:
+			ok=ok and c[88]==8 and c[87]==builds
+			set_edge_ratio(0.78)
+		240:
+			ok=ok and c[88]==2 and c[87]==builds+1
+			set_edge_ratio(0.94)
+		260:
+			ok=ok and c[88]==2 and c[87]==builds+1
+			set_edge_ratio(1.1)
+		280:
+			ok=ok and c[88]==8 and c[87]==builds+2
 			print("ALLOCATOR PASS" if ok else "ALLOCATOR FAIL")
 			get_tree().quit(0 if ok else 1)

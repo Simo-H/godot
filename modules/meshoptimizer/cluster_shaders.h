@@ -126,6 +126,7 @@ void main() {
 	if(id>=v.base_pages && page.error<0.) {
 		if(instance_data.axis[1].w!=-2.) return;
 		page.count=generated[page.first];
+		page.source+=uint(instance_data.axis[2].w);
 		if(page.count==0u) return;
 	} else if(instance_data.axis[1].w<0.) return;
 	if(lane==0u) {
@@ -244,11 +245,13 @@ layout(location=1) flat out uint triangle;
 void main() {
 	triangle = ids[gl_VertexIndex / 3];
 	uvec2 ref;
-	if(triangle>=v.pool_size) ref=refs[triangle-v.pool_size];
+	uint live_base=refs[0].x;
+	if(triangle>=live_base) ref=uvec2((triangle-live_base)|0x40000000u,uint(live_faces[triangle-live_base].p[0].w));
+	else if(triangle>=v.pool_size) ref=refs[1u+triangle-v.pool_size];
 	else ref=uvec2(triangle,uint(tri[triangle].p[0].w));
 	vec3 local;
 	if((ref.x&0x80000000u)!=0u) local=posed[ref.x&0x7fffffffu].p[gl_VertexIndex%3].xyz;
-	else if((ref.x&0x40000000u)!=0u) local=live_faces[uint(obj[ref.y].axis[2].w)+(ref.x&0x3fffffffu)].p[gl_VertexIndex%3].xyz;
+	else if((ref.x&0x40000000u)!=0u) local=live_faces[triangle-live_base].p[gl_VertexIndex%3].xyz;
 	else local=tri[ref.x].p[gl_VertexIndex%3].xyz;
 	position=world_pos(obj[ref.y],local);
 	vec3 p = camera(position);
@@ -477,10 +480,11 @@ layout(std430,binding=10) readonly buffer Posed { Triangle posed[]; };
 layout(std430,binding=11) readonly buffer LiveGeometry { Triangle live_faces[]; };
 Triangle resolve(uint idx) {
 	if(idx<v.pool_size) return pages[idx];
-	uvec2 ref=refs[idx-v.pool_size];
+	uint live_base=refs[0].x;
+	if(idx>=live_base) return live_faces[idx-live_base];
+	uvec2 ref=refs[1u+idx-v.pool_size];
 	Triangle t;
 	if((ref.x&0x80000000u)!=0u) t=posed[ref.x&0x7fffffffu];
-	else if((ref.x&0x40000000u)!=0u) t=live_faces[uint(objects[ref.y].axis[2].w)+(ref.x&0x3fffffffu)];
 	else t=pages[ref.x];
 	t.p[0].w=float(ref.y);
 	return t;
@@ -490,12 +494,6 @@ void main() {
 	if(v.mode==3u) {
 		if(id>=v.clusters) id+=v.pool_size-v.clusters;
 		if(id>=v.pool_size+v.base_pages) return;
-		// Only active aliases have storage in the packed output.
-		if(id>=v.pool_size) {
-			uvec2 ref=refs[id-v.pool_size];
-			if((ref.x&0x40000000u)!=0u && (objects[ref.y].axis[1].w!=-2. ||
-					(ref.x&0x3fffffffu)>=objects[ref.y].maps[1].z)) return;
-		}
 		Triangle t=resolve(id);
 		Material m=objects[uint(t.p[0].w)];
 		for(uint k=0u;k<3u;k++)
@@ -605,10 +603,11 @@ Triangle ray_face(uint idx) {
 }
 Triangle surface_at(uint idx) {
 	if(idx<v.pool_size) return raster_tri[idx];
-	uvec2 ref=refs[idx-v.pool_size];
+	uint live_base=refs[0].x;
+	if(idx>=live_base) return live_faces[idx-live_base];
+	uvec2 ref=refs[1u+idx-v.pool_size];
 	Triangle t;
 	if((ref.x&0x80000000u)!=0u) t=tri[ref.x&0x7fffffffu];
-	else if((ref.x&0x40000000u)!=0u) t=live_faces[uint(mat[ref.y].axis[2].w)+(ref.x&0x3fffffffu)];
 	else t=raster_tri[ref.x];
 	t.p[0].w=float(ref.y);
 	return t;
@@ -1298,7 +1297,9 @@ void main() {
 		Triangle s=ray_face(i);
 		uint start=uint(s.uv[1].z), side=uint(s.uv[1].w);
 		// Update one quarter of the world-space charts per frame.
-		bool valid=v.frame>0u && (i<v.clusters || read_card(i,start,prev).a>0.);
+		Material source=mat[uint(s.p[0].w)];
+		bool streamed=v.base_pages!=0u && (source.tex.w!=0u || source.maps[0].y!=0u || source.maps[1].y!=0u);
+		bool valid=v.frame>0u && (i<v.clusters || (!streamed && read_card(i,start,prev).a>0.));
 		if (valid && (i&3u)!=(v.frame&3u)) {
 			for(uint j=0u;j<side*side;j++) write_card(i,start+j,slot,read_card(i,start+j,prev));
 			return;

@@ -33,7 +33,8 @@ var _slot_faces := 1024
 var _pending_nodes := {}
 var _reclaimed_frame := -1
 var _uploads := {}
-var _height_images := {}
+var _batch_images := {}
+var _live_images := {}
 var _dynamic := []
 var _hidden := {}
 var _known_meshes := {}
@@ -384,7 +385,7 @@ func _insert_surface(node: MeshInstance3D) -> bool:
 		entry[9]=not primary
 		entry[10]=node.cast_shadow
 		_slot_changes[slot.id]=true
-		_uploads[slot.id]=_pack_surface(chunk[0],chunk[1],chunk[2],chunk[3])
+		_uploads[slot.id]=_pack_surface(slot,chunk[0],chunk[1],chunk[2],chunk[3])
 		_uploads[slot.id].append(primary)
 	_live_slots[node.get_instance_id()]=slots
 	if primary:
@@ -393,7 +394,51 @@ func _insert_surface(node: MeshInstance3D) -> bool:
 	slot_activations+=slots.size()
 	return true
 
-func _pack_surface(arrays: Array, mat: BaseMaterial3D, first: int, count: int) -> Array:
+# Share readback and mip generation across sections in one upload batch.
+# A new batch takes a new snapshot so a reused Texture2D can change.
+func _batch_map(texture: Texture2D) -> Image:
+	if not texture:
+		return null
+	if not _batch_images.has(texture):
+		_batch_images[texture]=_read_map(texture)
+	return _batch_images[texture]
+
+func _invalidate_image(id: int):
+	var texture := instance_from_id(id)
+	if texture and _live_images.has(texture):
+		_live_images[texture].image=null
+		_batch_images.erase(texture)
+
+# ImageTexture emits changed on update. Other Texture2D implementations
+# can change without a signal, so only share those within a single batch.
+func _slot_map(slot: Dictionary, texture: Texture2D) -> Image:
+	if not texture is ImageTexture:
+		return _batch_map(texture)
+	if not _live_images.has(texture):
+		texture.changed.connect(_invalidate_image.bind(texture.get_instance_id()))
+		_live_images[texture]={"image":null,"users":0}
+	var record: Dictionary=_live_images[texture]
+	if not record.image:
+		record.image=_batch_map(texture)
+	record.users+=1
+	slot.images.append(texture)
+	return record.image
+
+func _release_images(slot: Dictionary):
+	for texture in slot.get("images",[]):
+		var record: Dictionary=_live_images[texture]
+		record.users-=1
+		if record.users==0:
+			texture.changed.disconnect(_invalidate_image.bind(texture.get_instance_id()))
+			_live_images.erase(texture)
+	slot.erase("images")
+
+func _clear_images():
+	for texture in _live_images:
+		texture.changed.disconnect(_invalidate_image.bind(texture.get_instance_id()))
+	_live_images.clear()
+
+func _pack_surface(slot: Dictionary, arrays: Array, mat: BaseMaterial3D, first: int, count: int) -> Array:
 	var indices = arrays[Mesh.ARRAY_INDEX]
 	var points := PackedVector3Array()
 	var normals := PackedVector3Array()
@@ -411,17 +456,17 @@ func _pack_surface(arrays: Array, mat: BaseMaterial3D, first: int, count: int) -
 	var height: Image
 	if mat and mat.has_meta("cluster_ray_height"):
 		var texture := mat.get_meta("cluster_ray_height") as Texture2D
-		if texture:
-			# get_image() can synchronize the GPU. Share this read only
-			# within the current batch so later uploads see texture edits.
-			if not _height_images.has(texture):
-				_height_images[texture]=_read_map(texture)
-			height=_height_images[texture]
+		height=_batch_map(texture)
+	slot.images=[]
+	var orm := _slot_map(slot,mat.orm_texture) if mat is ORMMaterial3D else null
+	var normal := _slot_map(slot,mat.normal_texture) if mat and mat.normal_enabled else null
+	var albedo := _slot_map(slot,mat.albedo_texture) if mat else null
 	return [points,normals,uv,height,mat.get_meta("cluster_ray_scale",1.0) if height else 0.0,
 		mat.get_meta("cluster_ray_pixels",12.0) if height else 0.0,mat.albedo_color.srgb_to_linear() if mat else Color.WHITE,
 		mat.emission.srgb_to_linear()*mat.emission_energy_multiplier if mat and mat.emission_enabled else Color.BLACK,mat.roughness if mat else 0.8,
-		mat.metallic if mat else 0.0,mat.metallic_specular if mat else 0.5,
-		mat.clearcoat if mat and mat.clearcoat_enabled else 0.0]
+		1.0 if orm else (mat.metallic if mat else 0.0),mat.metallic_specular if mat else 0.5,
+		mat.clearcoat if mat and mat.clearcoat_enabled else 0.0,mat.normal_scale if normal else 1.0,
+		albedo,orm,normal,virtual_texture_slots if virtual_texture_slots>0 else 128]
 
 func _enqueue_mesh(uid: int):
 	if registrations_per_frame<=0:
@@ -509,6 +554,7 @@ func _removed(node: Node):
 			if slot.has("key"):
 				_free_slots[slot.key].append(slot)
 			else:
+				_release_images(slot)
 				_dynamic.append(slot)
 				_uploads[slot.id]=[]
 		_live_slots.erase(uid)
@@ -547,13 +593,14 @@ func _resume_scene():
 	_color=Texture2DRD.new()
 	_depth=Texture2DRD.new()
 	_instances.clear()
+	_clear_images()
 	_live_slots.clear()
 	_pending_nodes.clear()
 	_free_slots.clear()
 	_slot_changes.clear()
 	_dynamic.clear()
 	_uploads.clear()
-	_height_images.clear()
+	_batch_images.clear()
 	_hidden.clear()
 	_slot_ids.clear()
 	_last_poses.clear()
@@ -1050,7 +1097,7 @@ func _process(_delta):
 	_clip_time+=_delta
 	RenderingServer.call_on_render_thread(_render.bind(camera.get_camera_transform(),fov,pixel_error,pos,power,poses,animations,lights,updates,_slot_changes,_clip_time,_uploads))
 	_uploads={}
-	_height_images.clear()
+	_batch_images.clear()
 	_slot_changes={}
 	if _bound:
 		_show_cluster(true)
@@ -1068,9 +1115,14 @@ func _render(camera: Transform3D, fov: float, error: float, light: Vector3, powe
 			push_error("Dynamic ray surface upload failed")
 			changes[id]=false
 			continue
-		_gpu.set_ray_only(id,not u[12])
+		_gpu.set_ray_only(id,not u[17])
+		if u[13] and not _gpu.set_virtual_texture(id,u[13],u[16]):
+			push_warning("Dynamic albedo exceeds the virtual texture budget")
+		for channel in 2:
+			if u[14+channel] and not _gpu.set_virtual_map(id,channel,u[14+channel],u[16]):
+				push_warning("Dynamic material map exceeds the virtual texture budget")
 		# A recycled slot must overwrite all scalar PBR parameters.
-		_gpu.set_surface(id,u[9],u[10],u[11],1.0)
+		_gpu.set_surface(id,u[9],u[10],u[11],u[12])
 		_gpu.set_material(id,u[6],u[7],u[8])
 	for id in changes:
 		_gpu.set_instance_enabled(id,changes[id])
@@ -1123,6 +1175,7 @@ func _detach():
 		_compositor=null
 
 func _exit_tree():
+	_clear_images()
 	if get_tree().node_added.is_connected(_added):
 		get_tree().node_added.disconnect(_added)
 		get_tree().node_removed.disconnect(_removed)
