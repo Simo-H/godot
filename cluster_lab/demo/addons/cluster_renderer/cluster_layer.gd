@@ -142,6 +142,8 @@ func set_pose_copies(source: MeshInstance3D, poses: Array[Transform3D]) -> bool:
 @export var adaptive_probes := false
 ## Enable a persistent volume alongside adaptive screen probes.
 @export var world_radiance := false
+## Run a second diffuse transport iteration on the refreshed chart group.
+@export var extra_gi_bounce := false
 ## Keep all animated triangles for rays even when raster pages stream.
 @export var full_animated_rays := false
 ## Opaque ray material for unsupported ShaderMaterial sources. Visible shading is unchanged.
@@ -643,7 +645,7 @@ func _prepare():
 	refined_ray_faces=0
 	scene_builds+=1
 	_gpu = ClassDB.instantiate("ClusterRendererRD")
-	var features := 7 | (8 if virtual_sun_shadows or virtual_local_shadows else 0) | (16 if adaptive_probes or world_radiance else 0) | (32 if world_radiance else 0)
+	var features := 7 | (128 if extra_gi_bounce else 0) | (8 if virtual_sun_shadows or virtual_local_shadows else 0) | (16 if adaptive_probes or world_radiance else 0) | (32 if world_radiance else 0)
 	_gpu.set_features(features)
 	if not _gpu.set_shadow_capacity(shadow_pages):
 		push_warning("Shadow capacity must be a power of two from 256 to 8192.")
@@ -683,8 +685,8 @@ func _prepare():
 			_tracked[light.get_instance_id()]=true
 	if automatic_scene and dynamic_surfaces>0:
 		_slot_faces=clampi(dynamic_slot_triangles/64,2,64)*64
-		if dynamic_surfaces>1000000/_slot_faces:
-			push_warning("Dynamic reservations exceed the scene ray triangle budget.")
+		if dynamic_surfaces>65535:
+			push_warning("Dynamic reservations exceed the culling dispatch limit.")
 			return
 		for j in dynamic_surfaces:
 			var id: int=_gpu.add_surface_slot(_slot_faces)

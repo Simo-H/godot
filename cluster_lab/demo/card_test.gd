@@ -78,6 +78,9 @@ func _process(_delta):
 func draw_frame(i: int):
 	if not ready_to_render:
 		return
+	if streamed and i==1:
+		# Retire this map before the renderer can poll its worker result.
+		upload_panel(red,-2.4,Color.GREEN)
 	if dynamic and i in [1,13]:
 		# Same offsets and sizes, different owners. Check the first frame
 		# after replacement so quarter-rate refresh cannot hide stale cards.
@@ -100,11 +103,11 @@ func draw_frame(i: int):
 				var b := image.get_pixel(479-x,y)
 				left += a.r-a.b
 				right += b.r-b.b
-		print("frame=",i," uploads=",c[28]," cached texels=",c[19]," left red minus blue=",left," right=",right)
+		print("frame=",i," workers=",c.slice(99,103)," uploads=",c[28]," cached texels=",c[19]," left red minus blue=",left," right=",right)
 		var expected := 1 if i == 12 else -1
 		good = good and left*expected>100 and right*expected< -100
 		if streamed and i!=13:
-			good=good and c[28]>=(2 if i==12 else 4) and c[96]==2
+			good=good and c[28]>=(2 if i==12 else 4) and c[96]==2 and c[99]>=2 and c[100]==1 and c[101]>0
 		if dynamic:
 			good=good and c[88]==4 and c[94]==512 and c[92]==12
 		else:

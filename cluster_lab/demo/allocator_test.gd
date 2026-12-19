@@ -56,7 +56,7 @@ func _process(_delta):
 		var stats := layer.last_stats
 		if stats[88]==128 and stats[5]==128:
 			refreshed=true
-	if frame not in [20,40,60,80,100,120,140,150,160,180,200,220,240,260,280]:
+	if frame not in [20,40,60,80,100,120,140,150,160,180,200,220,240,260,280,300,320]:
 		return
 	var c := layer.last_stats
 	var im := get_viewport().get_texture().get_image()
@@ -130,5 +130,11 @@ func _process(_delta):
 			set_edge_ratio(1.1)
 		280:
 			ok=ok and c[88]==8 and c[87]==builds+2
+			set_edge_ratio(2.3)
+		300:
+			ok=ok and c[88]==18 and c[87]==builds+3 and color.g>color.r+0.4
+			set_edge_ratio(4.3)
+		320:
+			ok=ok and c[88]==50 and c[87]==builds+4 and color.g>color.r+0.4
 			print("ALLOCATOR PASS" if ok else "ALLOCATOR FAIL")
 			get_tree().quit(0 if ok else 1)

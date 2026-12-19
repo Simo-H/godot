@@ -308,19 +308,22 @@ void main() {
 	// Invalidate both banks when an output range moves or changes owner.
 	for(uint j=0u;j<8u;j++) cards[dst*8u+j]=vec4(0.);
 	Triangle t=control[min(i/factor,v.base_pages-1u)];
-	vec3 a=vec3(1,0,0), b=vec3(0,1,0), c=vec3(0,0,1);
-	for(uint k=1u;k<factor;k*=4u) {
-		uint part=(i/k)%4u;
-		vec3 ab=(a+b)*0.5, bc=(b+c)*0.5, ca=(c+a)*0.5;
-		if(part==0u) { b=ab; c=ca; }
-		else if(part==1u) { a=ab; c=bc; }
-		else if(part==2u) { a=ca; b=bc; }
-		else { a=ab; b=bc; c=ca; }
+	// Row r contains 2*r+1 microtriangles and starts at r*r.
+	// Build integer barycentrics first so neighboring faces agree on edges.
+	uint local=i%factor;
+	int side=int(round(sqrt(float(factor))));
+	int row=int(floor(sqrt(float(local))));
+	int part=int(local)-row*row, col=part/2;
+	ivec3 a=ivec3(side-row,row-col,col);
+	ivec3 b=a+ivec3(-1,1,0), c=a+ivec3(-1,0,1);
+	if((part&1)!=0) {
+		b=c;
+		c=a+ivec3(0,-1,1);
 	}
 	Triangle result;
 	result.uv[1]=vec4(0.,0.,float(dst*4u),2.);
 	for(int j=0;j<3;j++) {
-		vec3 w=j==0?a:(j==1?b:c);
+		vec3 w=vec3(j==0?a:(j==1?b:c))/float(side);
 		vec2 uv=t.uv[0].xy*w.x+t.uv[0].zw*w.y+t.uv[1].xy*w.z;
 		vec3 pos=t.p[0].xyz*w.x+t.p[1].xyz*w.y+t.p[2].xyz*w.z;
 		vec3 n=t.n[0].xyz*w.x+t.n[1].xyz*w.y+t.n[2].xyz*w.z;
@@ -617,7 +620,7 @@ vec3 texel(Material m,ivec2 p) {
 	p=(p+size)%size;
 	if(m.tex.w!=0u) {
 		uint id=m.tex.x+uint((p.y/64)*((size.x+63)/64)+p.x/64);
-		if(v.mode!=0u) atomicOr(demand[id],1u);
+		if(v.mode!=0u || (uint(v.light.w)&128u)!=0u) atomicOr(demand[id],1u);
 		uvec2 entry=tile[id];
 		uint c=entry.y;
 		if(entry.x!=0u) c=pixels[entry.x+uint((p.y%64)*64+p.x%64)];
@@ -1292,15 +1295,30 @@ void main() {
 		}
 		return;
 	}
-	if (v.mode==0u) {
+	if (v.mode==0u || v.mode==12u || v.mode==13u) {
 		if (i>=v.surfaces) return;
 		Triangle s=ray_face(i);
 		uint start=uint(s.uv[1].z), side=uint(s.uv[1].w);
-		// Update one quarter of the world-space charts per frame.
+		// An optional second Jacobi iteration reads only the completed
+		// current bank. Commit it in a separate dispatch to avoid races.
+		bool extra=v.mode==12u;
+		bool selected=v.frame==0u || (i&3u)==(v.frame&3u);
+		if(v.mode==13u) {
+			if(selected) {
+				for(uint j=0u;j<side*side;j++) write_card(i,start+j,slot,read_card(i,start+j,prev));
+			}
+			return;
+		}
+		if(extra) {
+			if(!selected) return;
+			uint bank_swap=slot;
+			slot=prev;
+			prev=bank_swap;
+		}
 		Material source=mat[uint(s.p[0].w)];
 		bool streamed=v.base_pages!=0u && (source.tex.w!=0u || source.maps[0].y!=0u || source.maps[1].y!=0u);
-		bool valid=v.frame>0u && (i<v.clusters || (!streamed && read_card(i,start,prev).a>0.));
-		if (valid && (i&3u)!=(v.frame&3u)) {
+		bool valid=extra || (v.frame>0u && (i<v.clusters || (!streamed && read_card(i,start,prev).a>0.)));
+		if (valid && !selected) {
 			for(uint j=0u;j<side*side;j++) write_card(i,start+j,slot,read_card(i,start+j,prev));
 			return;
 		}
@@ -1317,11 +1335,11 @@ void main() {
 		if(valid) {
 			vec3 bounce=vec3(0);
 			for(int j=0;j<8;j++) {
-				vec3 d=diffuse_sample(n,start+cell,uint(j),8.);
+				vec3 d=diffuse_sample(n,(start+cell)^(extra?0x9e3779b9u:0u),uint(j),8.);
 				bounce+=lookup(trace_ray(p+n*0.008,d,1000.0),prev);
 			}
 			radiance+=0.38*m.emission.w*(1.0-m.pbr.x)*m.color.rgb*bounce/8.0;
-			radiance=mix(read_card(i,start+cell,prev).rgb,radiance,0.65);
+			radiance=mix(read_card(i,start+cell,prev).rgb,radiance,extra?0.5:0.65);
 		}
 		write_card(i,start+cell,slot,vec4(min(radiance,vec3(32.0)),1.0));
 		}

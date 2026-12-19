@@ -50,7 +50,10 @@ func _ready():
 	spawn(0)
 	layer.inspect_frame=true
 	layer.automatic_scene=true
-	layer.dynamic_surfaces=4
+	# Reserve over one million logical triangles while only rendering a
+	# few hundred. This previously exhausted the static scene budget.
+	layer.dynamic_surfaces=260
+	layer.dynamic_slot_triangles=4096
 	layer.virtual_texture_slots=128
 	layer.out_of_core=true
 	add_child(layer)
@@ -62,7 +65,7 @@ func _process(_delta):
 	if frame not in [30,60,90,120,150]:
 		return
 	var c := layer.last_stats
-	if c.size()<99:
+	if c.size()<103:
 		print("MAPS FAIL")
 		get_tree().quit(1)
 		return
@@ -71,7 +74,7 @@ func _process(_delta):
 	print("maps frame=",frame," color=",color," uploads=",c[28]," mip=",c[32]," ORM/normal=",c.slice(36,38)," memory=",c.slice(95,99))
 	good=good and layer.is_native() and layer.scene_builds==1
 	if frame<150:
-		good=good and c[96]==3 and c[97]==81 and c[98]==128 and c[36]>0 and c[37]>0 and c[32]>0
+		good=good and c[82]==1064960 and c[89]<=256 and c[96]==3 and c[97]==81 and c[98]==128 and c[36]>0 and c[37]>0 and c[32]>0
 		good=good and (color.b>color.r+0.3 if frame==120 else color.r>color.b+0.3)
 	match frame:
 		30:
@@ -84,7 +87,7 @@ func _process(_delta):
 			panels.pop_back().queue_free()
 			spawn(0)
 		120:
-			good=good and c[28]>first_uploads
+			good=good and c[28]>first_uploads and c[99]==6 and c[102]==0
 			panels.pop_back().queue_free()
 		150:
 			good=good and c[95]==0 and c[96]==0 and c[97]==0 and c[98]==(128 if mixed else 0) and layer._live_images.is_empty()

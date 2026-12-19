@@ -105,9 +105,33 @@ class ClusterRendererRD : public RefCounted {
 	uint32_t tile_epoch = 0, tile_capacity = 0, tile_slots = 0;
 	int static_tiles = 0;
 	bool maps_dirty = false;
+	struct MapBake {
+		Ref<Image> image;
+		Ref<FileAccess> file;
+		Vector<Tile> staged;
+		Vector<int> levels;
+		int base = 0;
+		int64_t task = -1;
+		bool complete = false;
+	};
+	struct TileRead {
+		Ref<FileAccess> file;
+		int index = 0, page = 0;
+		PackedByteArray data;
+	};
+	Vector<MapBake *> bakes;
+	Vector<TileRead> tile_reads;
+	Vector<int> tile_bases;
+	int64_t tile_task = -1;
+	uint32_t read_epoch = 0, baked_maps = 0, discarded_maps = 0, async_batches = 0;
+	static void bake_map(void *p_data);
+	static void read_tiles(void *p_data);
+	void finish_texture_jobs(bool p_wait);
 	struct LiveMap {
 		ObjectID source;
 		int references = 0, count = 0, levels = 0;
+		MapBake *pending = nullptr;
+		Ref<FileAccess> file;
 	};
 	HashMap<int, LiveMap> live_maps;
 	void drop_maps(int p_id);
@@ -252,7 +276,7 @@ public:
 	bool save_archive(const String &p_path);
 	int add_mesh(const Ref<Mesh> &p_mesh, const Transform3D &p_transform, Color p_color, Color p_emission, float p_roughness);
 	bool initialize(Vector2i p_resolution);
-	~ClusterRendererRD() { finish_reads(); }
+	~ClusterRendererRD() { finish_reads(); finish_texture_jobs(true); }
 	void set_out_of_core(bool p_enabled);
 	void set_instance_enabled(int p_id, bool p_enabled);
 	void set_instance_transform(int p_id, Transform3D p_transform);
@@ -262,7 +286,7 @@ public:
 	void set_map(int p_id, int p_channel, const Ref<Image> &p_image);
 	void set_texture(int p_id, const Ref<Image> &p_image);
 	void set_budget(int p_triangles);
-	void set_features(int p_mask) { feature_mask = p_mask & 127; }
+	void set_features(int p_mask) { feature_mask = p_mask & 255; }
 	RID get_depth() const { return ready ? depth_out : RID(); }
 	void set_material(int p_id, Color p_color, Color p_emission, float p_roughness);
 	void set_offset(int p_id, Vector3 p_offset);
