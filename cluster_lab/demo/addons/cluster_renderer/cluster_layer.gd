@@ -26,6 +26,7 @@ var _slot_changes := {}
 @export var animation_margin := 3.0
 @export_range(0,32) var dynamic_surfaces := 0
 var _uploads := {}
+var _height_images := {}
 var _dynamic := []
 var _hidden := {}
 var _known_meshes := {}
@@ -365,15 +366,21 @@ func _insert_surface(node: MeshInstance3D) -> bool:
 		for first in range(0,count,3072):
 			chunks.append([arrays,mat,first,mini(3072,count-first)])
 	var slots := []
+	var primary := bool(node.get_meta("cluster_primary",false))
 	for chunk in chunks:
 		var slot: Dictionary=_dynamic.pop_back()
 		slots.append(slot)
 		var entry: Array=_instances[slot.index]
 		entry[0]=node
 		entry[2]=node.layers
+		entry[9]=not primary
+		entry[10]=node.cast_shadow
 		_slot_changes[slot.id]=true
 		_uploads[slot.id]=_pack_surface(chunk[0],chunk[1],chunk[2],chunk[3])
+		_uploads[slot.id].append(primary)
 	_live_slots[node.get_instance_id()]=slots
+	if primary:
+		_show_entry(_instances[slots[0].index],_enabled)
 	discovered_meshes+=1
 	slot_activations+=slots.size()
 	return true
@@ -393,7 +400,15 @@ func _pack_surface(arrays: Array, mat: BaseMaterial3D, first: int, count: int) -
 			var normal := (points[k+2]-points[k]).cross(points[k+1]-points[k]).normalized()
 			for j in 3:
 				normals[k+j]=normal
-	var height := _read_map(mat.get_meta("cluster_ray_height")) if mat and mat.has_meta("cluster_ray_height") else null
+	var height: Image
+	if mat and mat.has_meta("cluster_ray_height"):
+		var texture := mat.get_meta("cluster_ray_height") as Texture2D
+		if texture:
+			# get_image() can synchronize the GPU. Share this read only
+			# within the current batch so later uploads see texture edits.
+			if not _height_images.has(texture):
+				_height_images[texture]=_read_map(texture)
+			height=_height_images[texture]
 	return [points,normals,uv,height,mat.get_meta("cluster_ray_scale",1.0) if height else 0.0,
 		mat.get_meta("cluster_ray_pixels",12.0) if height else 0.0,mat.albedo_color.srgb_to_linear() if mat else Color.WHITE,
 		mat.emission.srgb_to_linear()*mat.emission_energy_multiplier if mat and mat.emission_enabled else Color.BLACK,mat.roughness if mat else 0.8]
@@ -422,7 +437,7 @@ func _register_mesh(uid: int):
 		if resident and resident.is_queued_for_deletion():
 			_removed(resident)
 	var key := _batch_key(node)
-	if not _free_slots.has(key) or _free_slots[key].is_empty() or targets.has(node) or ray_sources.has(node):
+	if node.get_meta("cluster_primary",false) or not _free_slots.has(key) or _free_slots[key].is_empty() or targets.has(node) or ray_sources.has(node):
 		if not targets.has(node) and not ray_sources.has(node) and _insert_surface(node):
 			return
 		refresh_scene()
@@ -460,7 +475,7 @@ func _removed(node: Node):
 				_free_slots[slot.key].append(slot)
 			else:
 				_dynamic.append(slot)
-				_uploads.erase(slot.id)
+				_uploads[slot.id]=[]
 		_live_slots.erase(uid)
 		_hidden.erase(uid)
 		discovered_meshes-=1
@@ -502,6 +517,7 @@ func _resume_scene():
 	_slot_changes.clear()
 	_dynamic.clear()
 	_uploads.clear()
+	_height_images.clear()
 	_hidden.clear()
 	_slot_ids.clear()
 	_last_poses.clear()
@@ -994,6 +1010,7 @@ func _process(_delta):
 	_clip_time+=_delta
 	RenderingServer.call_on_render_thread(_render.bind(camera.get_camera_transform(),fov,pixel_error,pos,power,poses,animations,lights,updates,_slot_changes,_clip_time,_uploads))
 	_uploads={}
+	_height_images.clear()
 	_slot_changes={}
 	if _bound:
 		_show_cluster(true)
@@ -1004,9 +1021,14 @@ func _render(camera: Transform3D, fov: float, error: float, light: Vector3, powe
 	_gpu.set_clip_time(clip_time)
 	for id in uploads:
 		var u: Array=uploads[id]
+		if u.is_empty():
+			_gpu.upload_surface(id,PackedVector3Array(),PackedVector3Array(),PackedVector2Array(),null,0.0,0.0)
+			continue
 		if not _gpu.upload_surface(id,u[0],u[1],u[2],u[3],u[4],u[5]):
 			push_error("Dynamic ray surface upload failed")
 			changes[id]=false
+			continue
+		_gpu.set_ray_only(id,not u[9])
 		_gpu.set_material(id,u[6],u[7],u[8])
 	for id in changes:
 		_gpu.set_instance_enabled(id,changes[id])

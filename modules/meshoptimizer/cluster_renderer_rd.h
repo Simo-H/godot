@@ -80,7 +80,10 @@ class ClusterRendererRD : public RefCounted {
 	Vector<Bone> locals, bindings;
 	RID joint_buffer;
 	struct Patch {
-		uint32_t first = 0;
+		Cluster page = {};
+		RID control, height, bindings;
+		Ref<Image> batch_image;
+		uint32_t bytes = 0, height_bytes = 0;
 		int slot = 0;
 		int count = 0;
 		float scale = 0, pixels = 0, edge = 0;
@@ -88,7 +91,9 @@ class ClusterRendererRD : public RefCounted {
 	};
 	HashMap<int, Patch> patches;
 	uint32_t control_capacity = 0, cached_faces = 0, cache_hits = 0;
-	RID control_mesh, heights, tess_counts;
+	RID tess_counts;
+	void free_patch(Patch &p_patch);
+	RID make_bindings(RID p_shader, const Vector<RID> &p_inputs);
 	int volume_count = 0;
 	float clip_time = 0;
 	int glass_count = 0;

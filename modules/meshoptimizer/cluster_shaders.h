@@ -83,6 +83,7 @@ layout(std430,binding=4) readonly buffer Geometry { Triangle tri[]; };
 layout(std430,binding=5) writeonly buffer Feedback { uint wants[]; };
 layout(std430,binding=6) readonly buffer Hierarchy { float farthest[]; };
 layout(std430,binding=7) writeonly buffer Micro { uint tiny[]; };
+layout(std430,binding=8) readonly buffer Tessellation { uint generated[]; };
 bool refine(Page p) {
 	float scale=obj[p.material].axis[0].w;
 	float near_z=max(0.01,camera(world_pos(obj[p.material],p.sphere.xyz)).z-p.sphere.w*scale);
@@ -122,7 +123,11 @@ void main() {
 	Page page=pages[id];
 	Material instance_data=obj[page.material];
 	if(id>=v.base_pages && page.right!=0xffffffffu && instance_data.maps[1].w!=0u) page.sphere=pages[page.right].sphere;
-	if(instance_data.axis[1].w<0.) return;
+	if(id>=v.base_pages && page.error<0.) {
+		if(instance_data.axis[1].w!=-2.) return;
+		page.count=generated[page.first];
+		if(page.count==0u) return;
+	} else if(instance_data.axis[1].w<0.) return;
 	if(lane==0u) {
 		draw_page=0u;
 		vec3 local=camera(world_pos(instance_data,page.sphere.xyz));
@@ -295,7 +300,7 @@ void main() {
 	if(v.eye.z>0.) while(factor<64u && factor*4u*v.base_pages<=v.surfaces && v.eye.y>v.eye.z*sqrt(float(factor))) factor*=4u;
 	if(i==0u) sizes[v.mode]=factor*v.base_pages;
 	uint dst=v.clusters+i;
-	Triangle t=control[v.frame+min(i/factor,v.base_pages-1u)];
+	Triangle t=control[min(i/factor,v.base_pages-1u)];
 	vec3 a=vec3(1,0,0), b=vec3(0,1,0), c=vec3(0,0,1);
 	for(uint k=1u;k<factor;k*=4u) {
 		uint part=(i/k)%4u;
@@ -315,7 +320,7 @@ void main() {
 		vec3 n=t.n[0].xyz*w.x+t.n[1].xyz*w.y+t.n[2].xyz*w.z;
 		n=dot(n,n)>1e-10?normalize(n):vec3(0,1,0);
 		uvec2 tex=uvec2(fract(uv)*256.);
-		if(v.eye.x!=0.) pos+=n*v.eye.x*elevation[v.mode*65536u+tex.y*256u+tex.x];
+		if(v.eye.x!=0.) pos+=n*v.eye.x*elevation[tex.y*256u+tex.x];
 		result.p[j]=vec4(pos,t.p[0].w);
 		result.n[j]=vec4(n,0);
 		if(j==0) result.uv[0].xy=uv;
@@ -1315,7 +1320,8 @@ void main() {
 		for(int j=0;j<32;j++) {
 			if(j==8 && square/8.-mean*mean/64.>0.02) rays=32;
 			if(j>=rays) break;
-			vec3 dir=hemisphere(n,float(j)*1.37+float((i+v.frame*17u)%4096u));
+			// Complete each eight-ray stratum before the variance decision.
+			vec3 dir=diffuse_sample(n,4u*i+uint(j/8),uint(j%8),8.);
 			int hit=trace_ray(g.xyz+n*0.012,dir,1000.);
 			vec3 sample_light=lookup(hit,slot);
 			float l=dot(sample_light,vec3(.2126,.7152,.0722));
@@ -1324,7 +1330,7 @@ void main() {
 			if(hit>=0) atomicAdd(counts[6],1u);
 		}
 		field[i].point=vec4(g.xyz,tol);
-		field[i].normal=vec4(n,1.);
+		field[i].normal=vec4(n,edge?1.:0.);
 		vec3 irradiance=energy/float(rays);
 		if((uint(v.light.w)&32u)!=0u) irradiance=world_gather(g.xyz,n,irradiance);
 		field[i].radiance=vec4(irradiance,1.);
@@ -1358,6 +1364,14 @@ void main() {
 						abs(dot(n,probe.point.xyz-p))>probe.point.w) continue;
 				vec2 amount=1.-abs(grid-vec2(at));
 				float weight=amount.x*amount.y;
+				// Edge probes may be coplanar across a thin wall. Test the
+				// actual segment between offset surface points before sharing GI.
+				if(probe.normal.w>0. && weight>0.) {
+					vec3 delta=probe.point.xyz+probe.normal.xyz*0.012-o;
+					float span=length(delta);
+					if(span>0.018 && trace_ray(o,delta/span,span-0.006)>=0) continue;
+				}
+				weight*=smoothstep(0.92,1.,dot(n,probe.normal.xyz));
 				gi+=weight*probe.radiance.rgb;
 				sum+=weight;
 			}
@@ -1370,9 +1384,8 @@ void main() {
 		}
 		uint hsh=i*747796405u+2891336453u;
 		hsh=((hsh>>((hsh>>28u)+4u))^hsh)*277803737u;
-		float seed=float((hsh^(hsh>>22u))&65535u)/64.0;
 		for (int k=0;k<12;k++) {
-			vec3 d=hemisphere(n, float(k)*1.37+seed);
+			vec3 d=diffuse_sample(n,hsh,uint(k),12.);
 			int h=trace_ray(o,d,1000.0);
 			if(h>=0) atomicAdd(counts[6],1u);
 			gi+=lookup(h,slot);

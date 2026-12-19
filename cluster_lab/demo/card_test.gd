@@ -3,6 +3,7 @@ extends Node
 # the two textured reflectors behind the camera through an indirect ray.
 const SIZE := Vector2i(480,270)
 var gpu := ClusterRendererRD.new()
+var divided := OS.get_cmdline_user_args().has("--divided")
 var frame := 0
 var red := -1
 var blue := -1
@@ -12,13 +13,18 @@ var good := true
 func panel(x: float, tint: Color) -> int:
 	var side := BoxMesh.new()
 	side.size = Vector3(4.8,6,0.1)
-	var id := gpu.add_mesh(side,Transform3D(Basis.IDENTITY,Vector3(x,0,1.35)),Color.WHITE,Color.BLACK,1)
+	var id := gpu.add_mesh(side,Transform3D(Basis.IDENTITY,Vector3(x,0,1.35)),Color.WHITE,tint*3.0 if divided else Color.BLACK,1)
 	var albedo := Image.create_empty(16,16,false,Image.FORMAT_RGBA8)
 	albedo.fill(tint)
 	gpu.set_texture(id,albedo)
 	return id
 
 func _ready():
+	if divided:
+		gpu.set_features(7|16|32)
+		var partition := BoxMesh.new()
+		partition.size=Vector3(0.03,6,2.6)
+		gpu.add_mesh(partition,Transform3D(Basis.IDENTITY,Vector3(0,0,-0.7)),Color.BLACK,Color.BLACK,1)
 	var wall := BoxMesh.new()
 	wall.size = Vector3(10,6,0.12)
 	gpu.add_mesh(wall,Transform3D(Basis.IDENTITY,Vector3(0,0,-2)),Color.WHITE,Color.BLACK,1)
@@ -42,7 +48,7 @@ func draw_frame(i: int):
 	if i == 13:
 		gpu.set_offset(red,Vector3(4.8,0,0))
 		gpu.set_offset(blue,Vector3(-4.8,0,0))
-	var out := gpu.render(Transform3D(Basis.IDENTITY,Vector3(0,0,1)),64,0.5,Vector3(0,0,0),Color(12,12,12),3)
+	var out := gpu.render(Transform3D(Basis.IDENTITY,Vector3(0,0,1)),64,0.5,Vector3(0,0,0),Color.BLACK if divided else Color(12,12,12),3)
 	if i in [12,28]:
 		var c := gpu.counters()
 		var pixels := RenderingServer.get_rendering_device().texture_get_data(out,0)
@@ -59,6 +65,17 @@ func draw_frame(i: int):
 		print("frame=",i," cached texels=",c[19]," left red minus blue=",left," right=",right)
 		var expected := 1 if i == 12 else -1
 		good = good and c[19]>4*36 and left*expected>100 and right*expected< -100
+		if divided:
+			var near_left := 0.0
+			var near_right := 0.0
+			for y in range(35,235):
+				for x in range(226,236):
+					var l := image.get_pixel(x,y)
+					var r := image.get_pixel(479-x,y)
+					near_left+=l.r-l.b
+					near_right+=r.r-r.b
+			print("Partition GI red minus blue=",near_left," / ",near_right," reused=",c[48])
+			good=good and near_left*expected>20 and near_right*expected< -20 and c[48]>0
 		if i==28:
 			finish.call_deferred(good)
 
