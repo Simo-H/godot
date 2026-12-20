@@ -5,7 +5,7 @@ try {
     $runtime = '.\demo\lab.console.exe'
     function Invoke-ClusterCheck([string]$Engine, [string]$Name, [string]$Expected, [string[]]$Arguments) {
         $log = Join-Path $PSScriptRoot "$Name.log"
-        & $Engine --log-file $log --quit-after 330 --rendering-driver vulkan @Arguments
+        & $Engine --log-file $log --quit-after 420 --rendering-driver vulkan @Arguments
         if ($LASTEXITCODE -ne 0 -or !(Select-String -Quiet -LiteralPath $log -Pattern "^$Expected$") -or (Select-String -Quiet -LiteralPath $log -Pattern '^(SCRIPT )?ERROR:')) {
             throw "$Name failed. See $log"
         }

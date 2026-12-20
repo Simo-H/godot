@@ -173,9 +173,10 @@ class ClusterRendererRD : public RefCounted {
 	int glass_count = 0;
 	Vector<int> bone_base, bone_count;
 	Vector<Op> program;
+	bool dynamic_graph = false;
 	Vector<Tile> tiles;
 	Vector<int> owners;
-	Vector<uint32_t> age;
+	Vector<uint32_t> age, primary_age;
 	Ref<FileAccess> tile_file;
 	uint32_t tile_uploads = 0, tile_evictions = 0, tick = 0, pool = 0;
 	RID tile_table, tile_requests, code_buffer;
@@ -216,7 +217,7 @@ class ClusterRendererRD : public RefCounted {
 	Vector3 static_light;
 	Color static_power;
 	float static_fov = 0, static_error = 0;
-	uint32_t static_features = 0, steady_frames = 0, reuse_age = 0, reused_frames = 0, reused_visibility = 0, render_calls = 0;
+	uint32_t static_features = 0, steady_frames = 0, stable_cards = 0, reuse_age = 0, reused_frames = 0, reused_visibility = 0, render_calls = 0;
 	bool static_dirty = true;
 	Vector<F4> morphs;
 	Vector<float> morph_radius;
@@ -258,7 +259,7 @@ class ClusterRendererRD : public RefCounted {
 	Vector<RID> resources;
 	RID triangles, metadata, material_buffer, commands, visible, cache, world, gbuffer, framebuffer, output;
 	Pass select, raster, lighting, reduce, tiny;
-	RID raster_pages, requests, pyramid, micro_ids, winners, albedo, depth_out;
+	RID raster_pages, requests, pyramid, micro_ids, lighting_queue, lit_blocks, winners, albedo, depth_out;
 	Vector<Cluster> table;
 	Vector<uint32_t> wanted;
 	Vector<uint32_t> pixels;
@@ -290,7 +291,7 @@ class ClusterRendererRD : public RefCounted {
 	bool ready = false;
 	RID keep(RID p_id);
 	bool setup_pass(Pass &p_pass, const char *p_code, const Vector<RID> &p_inputs, const char *p_fragment = nullptr);
-	void compute(const Pass &p_pass, const Push &p_push, uint32_t p_count);
+	void compute(const Pass &p_pass, const Push &p_push, uint32_t p_count, bool p_compact = false);
 
 protected:
 	static void _bind_methods();

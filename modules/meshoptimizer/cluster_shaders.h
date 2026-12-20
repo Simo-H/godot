@@ -3,6 +3,13 @@
 namespace ClusterShaders {
 static const char *common = R"glsl(
 #version 460
+uint block_pixel(uint block_id, uint lane_id, ivec2 extent) {
+	// Each complete workgroup shades one 8x8 tile. Odd sizes retain
+	// linear groups so the indirect X count stays within 65535.
+	if(((extent.x|extent.y)&7)!=0) return block_id*64u+lane_id;
+	uint stride=uint(extent.x)/8u;
+	return (block_id/stride*8u+lane_id/8u)*uint(extent.x)+(block_id%stride)*8u+lane_id%8u;
+}
 layout(push_constant, std430) uniform View {
 	vec4 eye;       // w = focal length in pixels
 	vec4 right;     // w = width
@@ -201,26 +208,45 @@ layout(std430,binding=3) buffer Draw { uint args[]; };
 layout(std430,binding=4) buffer Winners { uvec2 win[]; };
 layout(binding=5,rgba32f) uniform image2D visibility;
 layout(binding=6,r32f) uniform writeonly image2D linear_depth;
+layout(std430,binding=7) buffer Dispatch { uint groups_x, groups_y, groups_z; };
+layout(std430,binding=8) writeonly buffer Blocks { uint blocks[]; };
+layout(binding=9,rgba8) uniform writeonly image2D background;
+shared uint covered;
 float edge(vec2 a,vec2 b) { return a.x*b.y-a.y*b.x; }
 void main() {
 	uint i=gl_GlobalInvocationID.x;
 	ivec2 size=imageSize(visibility);
 	if(v.mode==2u) {
-		if(i>=uint(size.x*size.y)) return;
-		ivec2 px=ivec2(int(i)%size.x,int(i)/size.x);
-		vec4 old=imageLoad(visibility,px);
-		float z=old.w==0.0 ? 0.0 : camera(old.xyz).z;
-		if(win[i].y!=0u) {
-			float d=1.0/uintBitsToFloat(win[i].x);
-			if(z==0.0 || d<z) {
-				vec2 xy=(vec2(px)+0.5-screen_size()*0.5)*d/v.eye.w;
-				vec3 p=v.eye.xyz+v.forward.xyz*d+v.right.xyz*xy.x-v.up.xyz*xy.y;
-				imageStore(visibility,px,vec4(p,float(win[i].y)));
-				z=d;
-				atomicAdd(args[10],1u);
-			}
+		bool compact=(uint(v.light.w)&512u)!=0u;
+		if(compact) {
+			if(gl_LocalInvocationIndex==0u) covered=0u;
+			barrier();
+			i=block_pixel(gl_WorkGroupID.x,gl_LocalInvocationIndex,size);
 		}
-		imageStore(linear_depth,px,vec4(z));
+		bool inside=i<uint(size.x*size.y);
+		ivec2 px=ivec2(int(i)%size.x,int(i)/size.x);
+		float z=0.;
+		if(inside) {
+			vec4 old=imageLoad(visibility,px);
+			z=old.w==0.0 ? 0.0 : camera(old.xyz).z;
+			if(win[i].y!=0u) {
+				float d=1.0/uintBitsToFloat(win[i].x);
+				if(z==0.0 || d<z) {
+					vec2 xy=(vec2(px)+0.5-screen_size()*0.5)*d/v.eye.w;
+					vec3 p=v.eye.xyz+v.forward.xyz*d+v.right.xyz*xy.x-v.up.xyz*xy.y;
+					imageStore(visibility,px,vec4(p,float(win[i].y)));
+					z=d;
+					atomicAdd(args[10],1u);
+				}
+			}
+			imageStore(linear_depth,px,vec4(z));
+		}
+		if(compact) {
+			if(z!=0.) atomicOr(covered,1u);
+			else if(inside) imageStore(background,px,vec4(0.055,0.07,0.105,1));
+			barrier();
+			if(gl_LocalInvocationIndex==0u && covered!=0u) blocks[atomicAdd(groups_x,1u)]=gl_WorkGroupID.x;
+		}
 		return;
 	}
 	if(i>=args[9]) return;
@@ -620,6 +646,7 @@ layout(binding=8,rgba32f) uniform writeonly image2D velocity;
 layout(std430,binding=9) readonly buffer Aliases { uvec2 refs[]; };
 layout(std430,binding=10) readonly buffer Posed { Triangle posed[]; };
 layout(std430,binding=11) readonly buffer LiveGeometry { Triangle live_faces[]; };
+layout(std430,binding=12) readonly buffer Blocks { uint blocks[]; };
 Triangle resolve(uint idx) {
 	if(idx<v.pool_size) return pages[idx];
 	uint live_base=refs[0].x;
@@ -644,6 +671,7 @@ void main() {
 	}
 	ivec2 size=imageSize(visibility);
 	uint total=uint(size.x*size.y);
+	if(v.mode<=1u && v.base_pages!=0u) id=block_pixel(blocks[gl_WorkGroupID.x],gl_LocalInvocationIndex,size);
 	if(id>=total) return;
 	ivec2 p=ivec2(id%uint(size.x),id/uint(size.x));
 	uint dst=id+(v.frame&1u)*total;
@@ -651,32 +679,38 @@ void main() {
 	if(v.mode==2u) {
 		// Every previous-frame read finished in the prior dispatch.
 		depth_key[id]=g.w<0.5 ? vec2(0) : vec2(camera(g.xyz).z,resolve(uint(g.w)-1u).p[0].w+1.);
+		if(g.w<0.5) {
+			imageStore(velocity,p,vec4(0));
+			return;
+		}
 		// Preserve the probe interpolation tag independently of history age.
 		imageStore(diffuse,p,vec4(decode_sample(samples[dst]).rgb,imageLoad(diffuse,p).a));
 		return;
 	}
+	if(v.mode!=4u && g.w<0.5) return;
 	imageStore(velocity,p,vec4(0));
 	if(v.mode==4u) return;
-	samples[dst]=uvec2(0);
-	if(g.w<0.5) return;
 	float key=resolve(uint(g.w)-1u).p[0].w+1.;
 	vec3 color=imageLoad(diffuse,p).rgb;
 	samples[dst]=encode_sample(color,1.);
 	if(v.mode==0u) return;
-	uint index=uint(g.w)-1u;
-	Triangle t=resolve(index);
-	Material m=objects[uint(key-1.)];
-	vec3 a=world_pos(m,t.p[0].xyz);
-	vec3 e=world_pos(m,t.p[1].xyz)-a, f=world_pos(m,t.p[2].xyz)-a;
-	vec3 normal=cross(e,f), rel=g.xyz-a;
-	vec2 b=vec2(dot(cross(rel,f),normal),dot(cross(e,rel),normal))/max(1e-24,dot(normal,normal));
-	vec3 weights=vec3(1.-b.x-b.y,b);
-	vec3 before=vec3(0);
-	if(index<v.pool_size && index>=v.surfaces) return;
-	for(uint k=0u;k<3u;k++) {
-		vec4 prior=points[index*3u+k];
-		if(floatBitsToUint(prior.w)!=(uint(t.n[k].w)^(uint(key-1.)*2654435761u))) return;
-		before+=weights[k]*prior.xyz;
+	vec3 before=g.xyz;
+	if(v.base_pages!=2u) {
+		uint index=uint(g.w)-1u;
+		Triangle t=resolve(index);
+		Material m=objects[uint(key-1.)];
+		vec3 a=world_pos(m,t.p[0].xyz);
+		vec3 e=world_pos(m,t.p[1].xyz)-a, f=world_pos(m,t.p[2].xyz)-a;
+		vec3 normal=cross(e,f), rel=g.xyz-a;
+		vec2 b=vec2(dot(cross(rel,f),normal),dot(cross(e,rel),normal))/max(1e-24,dot(normal,normal));
+		vec3 weights=vec3(1.-b.x-b.y,b);
+		before=vec3(0);
+		if(index<v.pool_size && index>=v.surfaces) return;
+		for(uint k=0u;k<3u;k++) {
+			vec4 prior=points[index*3u+k];
+			if(floatBitsToUint(prior.w)!=(uint(t.n[k].w)^(uint(key-1.)*2654435761u))) return;
+			before+=weights[k]*prior.xyz;
+		}
 	}
 	vec3 q=camera(before);
 	if(q.z<=0.05) return;
@@ -758,6 +792,7 @@ layout(std430,binding=24) readonly buffer LiveGeometry { Triangle live_faces[]; 
 layout(std430,binding=25) buffer LiveCards { vec4 cards[]; };
 layout(std430,binding=26) readonly buffer RayDetail { Triangle fine_faces[]; };
 layout(std430,binding=27) buffer RayDemand { uint owners[16]; uint score[]; };
+layout(std430,binding=28) readonly buffer Blocks { uint blocks[]; };
 Triangle ray_face(uint idx) {
 	if(idx>=0x800000u) return fine_faces[idx-0x800000u];
 	if(idx<v.clusters) return tri[idx];
@@ -774,12 +809,13 @@ Triangle surface_at(uint idx) {
 	t.p[0].w=float(ref.y);
 	return t;
 }
+bool primary_sample=false;
 vec3 texel(Material m,ivec2 p,bool request_page) {
 	ivec2 size=ivec2(m.tex.yz);
 	p=(p+size)%size;
 	if(m.tex.w!=0u) {
 		uint id=m.tex.x+uint((p.y/64)*((size.x+63)/64)+p.x/64);
-		if(request_page) atomicOr(demand[id],1u);
+		if(request_page) atomicOr(demand[id],primary_sample ? 2u : 1u);
 		uvec2 entry=tile[id];
 		uint c=entry.y;
 		if(entry.x!=0u) c=pixels[entry.x+uint((p.y%64)*64+p.x%64)];
@@ -1498,6 +1534,7 @@ void main() {
 	if(v.mode==6u) { fill_shadow(i); return; }
 	if(v.mode==5u) {
 		ivec2 dims=imageSize(visibility);
+		if((uint(v.light.w)&512u)!=0u) i=block_pixel(blocks[gl_WorkGroupID.x],gl_LocalInvocationIndex,dims);
 		if(i<uint(dims.x*dims.y)) {
 			vec4 g=imageLoad(visibility,ivec2(i%uint(dims.x),i/uint(dims.x)));
 			if(g.w>0.) for(bank=0u;bank<8u;bank++) {
@@ -1507,18 +1544,32 @@ void main() {
 		}
 		return;
 	}
-	if (v.mode==0u || v.mode==12u || v.mode==13u) {
-		if(v.mode!=0u && v.frame!=0u) i=i*4u+(v.frame&3u);
+)glsl"
+R"glsl(
+	if(v.mode==15u) {
+		if(i<uint(v.power.w)) cache[slot+i]=cache[prev+i];
+		return;
+	}
+	if (v.mode==0u || v.mode==12u || v.mode==13u || v.mode==16u) {
+		uint cohort=v.base_pages>>1u;
+		uint lane=cohort==0u ? 0u : i&15u;
+		uint step_size=cohort==0u ? 1u : 16u;
+		if(cohort!=0u) i=(i/16u)*cohort+(v.frame%cohort);
+		else if(v.mode!=0u && v.frame!=0u) i=i*4u+(v.frame&3u);
 		if (i>=v.surfaces) return;
 		Triangle s=ray_face(i);
 		uint start=uint(s.uv[1].z), side=uint(s.uv[1].w);
 		// An optional second Jacobi iteration reads only the completed
 		// current bank. Commit it in a separate dispatch to avoid races.
 		bool extra=v.mode==12u;
-		bool selected=v.frame==0u || (i&3u)==(v.frame&3u);
+		bool selected=cohort!=0u || v.frame==0u || (i&3u)==(v.frame&3u);
+		if(v.mode==16u) {
+			for(uint j=lane;j<side*side;j+=step_size) cache[prev+start+j]=cache[slot+start+j];
+			return;
+		}
 		if(v.mode==13u) {
 			if(selected) {
-				for(uint j=0u;j<side*side;j++) write_card(i,start+j,slot,read_card(i,start+j,prev));
+				for(uint j=lane;j<side*side;j+=step_size) write_card(i,start+j,slot,read_card(i,start+j,prev));
 			}
 			return;
 		}
@@ -1529,14 +1580,14 @@ void main() {
 			prev=bank_swap;
 		}
 		Material source=mat[uint(s.p[0].w)];
-		bool streamed=v.base_pages!=0u && (source.tex.w!=0u || source.maps[0].y!=0u || source.maps[1].y!=0u);
+		bool streamed=(v.base_pages&1u)!=0u && (source.tex.w!=0u || source.maps[0].y!=0u || source.maps[1].y!=0u);
 		bool valid=extra || (v.frame>0u && (i<v.clusters || (!streamed && read_card(i,start,prev).a>0.)));
 		if (valid && !selected) {
 			for(uint j=0u;j<side*side;j++) write_card(i,start+j,slot,read_card(i,start+j,prev));
 			return;
 		}
 		s=transform_triangle(mat[uint(s.p[0].w)],s);
-		for(uint cell=0u;cell<side*side;cell++) {
+		for(uint cell=lane;cell<side*side;cell+=step_size) {
 		vec2 uv=(vec2(cell%side,cell/side)+0.5)/float(side);
 		vec2 b=sqrt(uv.x)*vec2(1.0-uv.y,uv.y);
 		vec3 p=s.p[0].xyz*(1.0-b.x-b.y)+s.p[1].xyz*b.x+s.p[2].xyz*b.y;
@@ -1551,7 +1602,7 @@ void main() {
 			// chart. The first pass still integrates the complete disk.
 			uint rays=extra?4u:8u;
 			for(uint j=0u;j<rays;j++) {
-				uint sample_id=extra ? 2u*j+((v.frame>>2u)&1u) : j;
+				uint sample_id=extra ? 2u*j+((v.frame/max(cohort,4u))&1u) : j;
 				vec3 d=diffuse_sample(n,(start+cell)^(extra?0x9e3779b9u:0u),sample_id,8.);
 				bounce+=lookup(trace_ray(p+n*0.008,d,1000.0),prev);
 			}
@@ -1606,6 +1657,7 @@ void main() {
 		if(rays>8) record_stat(38,1u);
 		return;
 	}
+	if((uint(v.light.w)&512u)!=0u) i=block_pixel(blocks[gl_WorkGroupID.x],gl_LocalInvocationIndex,size);
 	if(i>=uint(size.x*size.y)) return;
 	ivec2 pixel=ivec2(i%uint(size.x),i/uint(size.x));
 	vec4 g=imageLoad(visibility,pixel);
@@ -1616,8 +1668,10 @@ void main() {
 	vec3 p=g.xyz, view=normalize(v.eye.xyz-p);
 	// Diffuse tracing only needs the shading normal. Material graphs
 	// can modify it, but plain albedo and ORM samples cannot.
+	primary_sample=v.mode!=4u;
 	if(v.mode!=4u || m.maps[0].w!=0u) m=textured(m,s,coordinates(s,p));
 	vec3 n=mapped_normal(m,s,p,normal_at(s,p));
+	primary_sample=false;
 	if(dot(n,view)<0.0) n=-n;
 	vec3 o=p+n*0.012;
 	if(v.mode==4u) {
