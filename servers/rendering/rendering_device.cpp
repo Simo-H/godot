@@ -8889,19 +8889,19 @@ Vector<uint8_t> RenderingDevice::_load_pipeline_cache() {
 void RenderingDevice::update_pipeline_cache(bool p_closing) {
 	ERR_FAIL_COND(!pipeline_cache_enabled);
 
-	_THREAD_SAFE_METHOD_
-
-	{
-		bool still_saving = pipeline_cache_save_task != WorkerThreadPool::INVALID_TASK_ID && !WorkerThreadPool::get_singleton()->is_task_completed(pipeline_cache_save_task);
-		if (still_saving) {
-			if (p_closing) {
-				WorkerThreadPool::get_singleton()->wait_for_task_completion(pipeline_cache_save_task);
-				pipeline_cache_save_task = WorkerThreadPool::INVALID_TASK_ID;
-			} else {
-				// We can't save until the currently running save is done. We'll retry next time; worst case, we'll save when exiting.
-				return;
-			}
+	// Only the main device owns a pipeline cache. Compiler workers can finish
+	// while the render thread holds the device mutex, so keep cache bookkeeping
+	// independent of resource creation and command recording.
+	static Mutex cache_mutex;
+	MutexLock lock(cache_mutex);
+	if (pipeline_cache_save_task != WorkerThreadPool::INVALID_TASK_ID) {
+		WorkerThreadPool *pool = WorkerThreadPool::get_singleton();
+		if (!p_closing && !pool->is_task_completed(pipeline_cache_save_task)) {
+			return;
 		}
+		// Reap completed tasks too. The writer never needs cache_mutex.
+		pool->wait_for_task_completion(pipeline_cache_save_task);
+		pipeline_cache_save_task = WorkerThreadPool::INVALID_TASK_ID;
 	}
 
 	{
@@ -8935,9 +8935,9 @@ void RenderingDevice::update_pipeline_cache(bool p_closing) {
 void RenderingDevice::_save_pipeline_cache(void *p_data) {
 	RenderingDevice *self = static_cast<RenderingDevice *>(p_data);
 
-	self->_thread_safe_.lock();
+	// update_pipeline_cache excludes new size queries until this job finishes.
+	// Do not hold the device mutex during driver serialization or hashing.
 	Vector<uint8_t> cache_blob = self->driver->pipeline_cache_serialize();
-	self->_thread_safe_.unlock();
 
 	if (cache_blob.is_empty()) {
 		return;
