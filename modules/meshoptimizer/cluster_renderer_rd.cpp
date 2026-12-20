@@ -1235,6 +1235,8 @@ bool ClusterRendererRD::allocate_scene(Vector2i p_resolution) {
 			visible.is_null() || cache.is_null() || raster_pages.is_null() || requests.is_null() || pyramid.is_null() ||
 			micro_ids.is_null() || micro_queue.is_null() || winners.is_null() || lighting_queue.is_null() ||
 			lit_blocks.is_null() || light_buffer.is_null(), false);
+	// The resolve invocation owns and resets its pixel after both raster phases.
+	rd->buffer_clear(winners, 0, width * height * 8);
 
 	if (!bones.is_empty()) {
 		bind_pages = keep(rd->storage_buffer_create(capacity * sizeof(Triangle)));
@@ -2085,7 +2087,6 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 		if (!table.is_empty()) {
 			rd->buffer_clear(requests, 0, table.size() * 4);
 		}
-		rd->buffer_clear(winners, 0, width * height * 8);
 		const uint32_t dispatch[3] = { 0, 1, 1 };
 		rd->buffer_update(micro_queue, 0, sizeof(dispatch), dispatch);
 		if (feature_mask & 512) {

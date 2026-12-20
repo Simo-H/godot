@@ -43,7 +43,9 @@ func check_frame(i: int):
 		gpu.set_offset(wall,Vector3(8,0,0))
 	if i==22:
 		gpu.set_offset(wall,Vector3.ZERO)
-	if i>=47:
+	# Move on the hardware-only frame so stale micro hits from frame 47
+	# would land on uncovered pixels and corrupt the reference.
+	if i>=48:
 		camera.origin = Vector3(0.3,0.1,3.7)
 	gpu.set_features(0 if i in [2,17,48] else 3)
 	var rid := gpu.render(camera,55,0.05,Vector3(0,2,3),Color(7,7,7),2)
@@ -77,6 +79,7 @@ func check_frame(i: int):
 	if i==46:
 		good = good and c[0]==high
 	if i in [2,17,48]:
+		good = good and c[10]==0
 		reference = RenderingServer.get_rendering_device().texture_get_data(rid,0)
 	if i in [3,18,49]:
 		var result := RenderingServer.get_rendering_device().texture_get_data(rid,0)

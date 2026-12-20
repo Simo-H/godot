@@ -241,12 +241,16 @@ void main() {
 		if(inside) {
 			vec4 old=imageLoad(visibility,px);
 			z=old.w==0.0 ? 0.0 : camera(old.xyz).z;
-			if(win[i].y!=0u) {
-				float d=1.0/uintBitsToFloat(win[i].x);
+			// Each pixel is visited exactly once. Retire even occluded hits
+			// here, avoiding a separate full-screen clear on the next view.
+			uvec2 hit=win[i];
+			if(any(notEqual(hit,uvec2(0)))) win[i]=uvec2(0);
+			if(hit.y!=0u) {
+				float d=1.0/uintBitsToFloat(hit.x);
 				if(z==0.0 || d<z) {
 					vec2 xy=(vec2(px)+0.5-screen_size()*0.5)*d/v.eye.w;
 					vec3 p=v.eye.xyz+v.forward.xyz*d+v.right.xyz*xy.x-v.up.xyz*xy.y;
-					imageStore(visibility,px,vec4(p,float(win[i].y)));
+					imageStore(visibility,px,vec4(p,float(hit.y)));
 					z=d;
 					atomicAdd(args[10],1u);
 				}
