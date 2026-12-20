@@ -204,6 +204,7 @@ void ClusterRendererRD::set_texture(int p_id, const Ref<Image> &p_image) {
 }
 
 void ClusterRendererRD::set_material(int p_id, Color p_color, Color p_emission, float p_roughness) {
+	static_dirty = true;
 	ERR_FAIL_INDEX(p_id, materials.size());
 	MaterialData &m = materials.write[p_id];
 	m.color = F4(Vector3(p_color.r, p_color.g, p_color.b), CLAMP(p_roughness, 0.0f, 1.0f));
@@ -239,6 +240,7 @@ void ClusterRendererRD::set_instance_enabled(int p_id, bool p_enabled) {
 }
 
 void ClusterRendererRD::set_instance_transform(int p_id, Transform3D p_transform) {
+	static_dirty = true;
 	ERR_FAIL_INDEX(p_id, transforms.size());
 	ERR_FAIL_COND(!p_transform.is_finite() || Math::is_zero_approx(p_transform.basis.determinant()));
 	if (ready && shadow_valid && transforms[p_id] != p_transform) {
@@ -332,6 +334,7 @@ void ClusterRendererRD::deform(int p_id, const PackedVector3Array &p_positions, 
 }
 
 void ClusterRendererRD::set_surface(int p_id, float p_metallic, float p_specular, float p_clearcoat, float p_normal_scale) {
+	static_dirty = true;
 	ERR_FAIL_INDEX(p_id, materials.size());
 	MaterialData &m = materials.write[p_id];
 	m.pbr = F4(Vector3(CLAMP(p_metallic, 0.0f, 1.0f), CLAMP(p_specular, 0.0f, 1.0f), CLAMP(p_clearcoat, 0.0f, 1.0f)), CLAMP(p_normal_scale, -4.0f, 4.0f));
@@ -795,16 +798,19 @@ bool ClusterRendererRD::set_shadow_capacity(int p_pages) {
 
 void ClusterRendererRD::set_lights(const Array &p_lights) {
 	ERR_FAIL_COND(!ready || p_lights.size() > 32);
+	Light next[33] = {};
+	uint32_t prior_maps[8];
+	memcpy(prior_maps, map_ids, sizeof(map_ids));
 	sun_index = 0;
 	int suns = 0;
 	memset(map_ids, 0, sizeof(map_ids));
-	lights.write[0].direction = F4{};
-	lights.write[0].position.w = p_lights.size();
+	next[0].direction = F4{};
+	next[0].position.w = p_lights.size();
 	for (int i = 0; i < p_lights.size(); i++) {
 		Dictionary d = p_lights[i];
 		Color energy = d.get("power", Color(0, 0, 0));
 		Vector3 dir = d.get("direction", Vector3(0, -1, 0));
-		Light &l = lights.write[i + 1];
+		Light &l = next[i + 1];
 		l.position = F4(d.get("position", Vector3()), float(d.get("range", 0.0)));
 		l.power = F4(Vector3(energy.r, energy.g, energy.b), int(d.get("type", 0)));
 		bool local = l.power.w != 1 && bool(d.get("virtual_shadow", false)) && l.position.w > 0;
@@ -813,7 +819,7 @@ void ClusterRendererRD::set_lights(const Array &p_lights) {
 			if (suns < 4) {
 				sun_index |= uint32_t(i + 1) << (8 * suns);
 			} else {
-				F4 &ids = lights.write[0].direction;
+				F4 &ids = next[0].direction;
 				switch (suns) {
 					case 4: ids.x = i + 1; break;
 					case 5: ids.y = i + 1; break;
@@ -829,7 +835,12 @@ void ClusterRendererRD::set_lights(const Array &p_lights) {
 		}
 		l.direction = F4(dir.normalized(), extent);
 	}
-	RD::get_singleton()->buffer_update(light_buffer, 0, (1 + p_lights.size()) * sizeof(Light), lights.ptr());
+	const uint32_t bytes = (1 + p_lights.size()) * sizeof(Light);
+	if (memcmp(prior_maps, map_ids, sizeof(map_ids)) || memcmp(next, lights.ptr(), bytes)) {
+		static_dirty = true;
+		memcpy(lights.ptrw(), next, bytes);
+		RD::get_singleton()->buffer_update(light_buffer, 0, bytes, lights.ptr());
+	}
 }
 
 RID ClusterRendererRD::keep(RID p_id) {
@@ -1767,9 +1778,11 @@ void ClusterRendererRD::detail_feedback(PackedByteArray p_bytes, int64_t p_gener
 RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, Vector3 p_light, Color p_power, int p_mode) {
 	ERR_FAIL_COND_V(!ready || p_fov <= 0 || p_fov >= 179, RID());
 	RD *rd = RD::get_singleton();
-	if (frame % 30 == 0) {
+	const bool old_pressure = pressure;
+	if (render_calls++ % 30 == 0) {
 		update_pressure();
 	}
+	const uint32_t old_uploads = uploads, old_evictions = evictions;
 	stream();
 	uint32_t args[56] = {};
 	args[55] = animated_copies;
@@ -1783,10 +1796,6 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 	args[21] = uploads;
 	args[22] = evictions;
 	args[23] = capacity;
-	if (!table.is_empty()) {
-		rd->buffer_clear(requests, 0, table.size() * 4);
-	}
-	rd->buffer_clear(winners, 0, width * height * 8);
 	// Keep the physical texture cache hot across short gaps. Logical
 	// ownership and async results are still retired immediately.
 	if (tiles.is_empty() && tile_slots && retain_frames && ++idle_tiles >= retain_frames) {
@@ -1798,6 +1807,39 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 	uint32_t prior_uploads = tile_uploads;
 	if (!tiles.is_empty()) {
 		update_tiles();
+	}
+
+	// Only reuse a settled rigid layer. Keep polling residency every call,
+	// and refresh at least every fourth call for progressive lighting.
+	const bool same_visibility = (feature_mask & 516) == 516 && p_mode == 1 && history_valid &&
+			!moved && bones.is_empty() && patches.is_empty() && ray_shaders.is_empty() &&
+			old_uploads == uploads && old_evictions == evictions && static_features == feature_mask &&
+			static_camera == p_camera && static_fov == p_fov && static_error == p_error;
+	reused_visibility += same_visibility;
+	const bool steady = same_visibility && !static_dirty && old_pressure == pressure &&
+			prior_uploads == tile_uploads && prior_bakes == baked_maps &&
+			static_light == p_light && static_power == p_power;
+	steady_frames = steady ? MIN(steady_frames + 1, 32u) : 0;
+	if (steady_frames == 32 && reuse_age < 3) {
+		reuse_age++;
+		reused_frames++;
+		return output;
+	}
+	reuse_age = 0;
+	static_dirty = p_mode != 1;
+	static_camera = p_camera;
+	static_light = p_light;
+	static_power = p_power;
+	static_fov = p_fov;
+	static_error = p_error;
+	static_features = feature_mask;
+	if (!same_visibility) {
+		if (!table.is_empty()) {
+			rd->buffer_clear(requests, 0, table.size() * 4);
+		}
+		rd->buffer_clear(winners, 0, width * height * 8);
+	}
+	if (!tiles.is_empty()) {
 		rd->buffer_clear(tile_requests, 0, tiles.size() * 4);
 	}
 	if (!bones.is_empty()) {
@@ -2059,20 +2101,22 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 	view.surfaces = fixed_faces + live_count;
 	view.frame = frame++;
 	view.light.w = ray_slots.is_empty() ? (feature_mask & ~2048u) : feature_mask;
-	view.mode = 10;
-	view.surfaces = split_limit;
-	compute(select, view, view.clusters * 64);
-	draw(view, true);
-	if (feature_mask & 1) {
-		for (int level = 0; level < 5; level++) {
-			uint32_t side = 4u << level;
-			view.mode = level;
-			compute(reduce, view, ((width + side - 1) / side) * ((height + side - 1) / side));
+	if (!same_visibility) {
+		view.mode = 10;
+		view.surfaces = split_limit;
+		compute(select, view, view.clusters * 64);
+		draw(view, true);
+		if (feature_mask & 1) {
+			for (int level = 0; level < 5; level++) {
+				uint32_t side = 4u << level;
+				view.mode = level;
+				compute(reduce, view, ((width + side - 1) / side) * ((height + side - 1) / side));
+			}
 		}
+		view.mode = 11;
+		compute(select, view, view.clusters * 64);
+		draw(view, false);
 	}
-	view.mode = 11;
-	compute(select, view, view.clusters * 64);
-	draw(view, false);
 	view.surfaces = fixed_faces + live_count;
 	if (needs_detail && frame && (plan_dirty || plan_camera != p_camera || plan_fov != p_fov)) {
 		Push plan = {};
@@ -2088,17 +2132,20 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 	// Lighting no longer needs the page count. Refresh textured patches
 	// when feedback replaces fallback samples with resident texels.
 	view.base_pages = (prior_uploads != tile_uploads || prior_bakes != baked_maps) ? 1 : 0;
+	// Keep aging demand from the retained request buffer on a visibility hit.
 	if (!table.is_empty()) {
 		rd->buffer_get_data_async(requests, callable_mp(this, &ClusterRendererRD::feedback).bind(int64_t(generation)));
 	}
-	if (resident && (feature_mask & 2)) {
-		for (int phase = 0; phase < 2; phase++) {
-			view.mode = phase;
-			compute(tiny, view, resident);
+	if (!same_visibility) {
+		if (resident && (feature_mask & 2)) {
+			for (int phase = 0; phase < 2; phase++) {
+				view.mode = phase;
+				compute(tiny, view, resident);
+			}
 		}
+		view.mode = 2;
+		compute(tiny, view, width * height);
 	}
-	view.mode = 2;
-	compute(tiny, view, width * height);
 	if (view.sun) {
 		bool reuse = shadow_valid && previous_suns == view.sun && animated_copies <= 32;
 		previous_suns = view.sun;
@@ -2243,12 +2290,14 @@ PackedInt32Array ClusterRendererRD::counters() {
 	PackedByteArray bytes = RD::get_singleton()->buffer_get_data(commands);
 	PackedInt32Array stats;
 	ERR_FAIL_COND_V(bytes.size() != 224, stats);
-	stats.resize(127);
+	stats.resize(129);
+	stats.write[128] = reused_visibility;
 	stats.write[122] = ray_plans;
 	stats.write[123] = ray_builds;
 	stats.write[124] = ray_drops;
 	stats.write[125] = ray_slots.size();
 	stats.write[126] = ray_stride;
+	stats.write[127] = reused_frames;
 	stats.write[120] = MAX(1u, fixed_faces) * 3 * sizeof(uint32_t);
 	stats.write[121] = width * height * 8;
 	stats.write[116] = heap_budget_mb;
@@ -2409,7 +2458,8 @@ void ClusterRendererRD::release() {
 	dirty_count = 0;
 	moved = false;
 	ready = false;
-	frame = 0;
+	frame = reused_visibility = steady_frames = reuse_age = reused_frames = render_calls = 0;
+	static_dirty = true;
 }
 
 // Local cache for a matching engine build. Only the index and the coarse
@@ -3226,7 +3276,16 @@ void ClusterRendererRD::update_tiles() {
 	if (!tick) {
 		return;
 	}
-	for (int i = 0; i < tiles.size() && tile_reads.size() < (pressure ? 4 : 16); i++) {
+	// Avoid reading the same missing tiles on every frame when all
+	// resident slots were touched and none may be evicted.
+	uint32_t available = 0;
+	for (int owner : owners) {
+		if (owner < 0 || age[owner] != tick) {
+			available++;
+		}
+	}
+	const uint32_t limit = MIN(available, pressure ? 4u : 16u);
+	for (int i = 0; i < tiles.size() && tile_reads.size() < limit; i++) {
 		if (tile_channels[i] == -2 || tiles[i].slot || age[i] != tick) {
 			continue;
 		}

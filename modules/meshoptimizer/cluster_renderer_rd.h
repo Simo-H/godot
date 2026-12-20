@@ -212,6 +212,12 @@ class ClusterRendererRD : public RefCounted {
 	bool add_virtual(int p_id, int p_channel, const Ref<Image> &p_image, int p_slots, F4 *r_descriptor = nullptr);
 	Push previous = {};
 	bool history_valid = false;
+	Transform3D static_camera;
+	Vector3 static_light;
+	Color static_power;
+	float static_fov = 0, static_error = 0;
+	uint32_t static_features = 0, steady_frames = 0, reuse_age = 0, reused_frames = 0, reused_visibility = 0, render_calls = 0;
+	bool static_dirty = true;
 	Vector<F4> morphs;
 	Vector<float> morph_radius;
 	RID morph_buffer, animation_queue, dirty_buffer;
