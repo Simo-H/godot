@@ -5102,6 +5102,14 @@ bool Main::iteration() {
 		Input::get_singleton()->flush_buffered_events();
 	}
 
+	// A frame without a physics tick can otherwise sample the camera far
+	// ahead of the previous draw and then block at the normal submit fence.
+	// Keep the post-process sync as callbacks can queue new render commands.
+	static const bool pace_idle = OS::get_singleton()->get_environment("GODOT_PACE_IDLE") != "0";
+	if (pace_idle && advance.physics_steps == 0 && OS::get_singleton()->is_separate_thread_rendering_enabled() && fixed_fps == -1 && RenderingServer::get_singleton()->is_render_loop_enabled()) {
+		RenderingServer::get_singleton()->sync();
+	}
+
 	uint64_t process_begin = OS::get_singleton()->get_ticks_usec();
 
 	GodotProfileZoneGrouped(_profile_zone, "process");
