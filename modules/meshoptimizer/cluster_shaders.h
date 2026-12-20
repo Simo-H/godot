@@ -525,14 +525,13 @@ layout(std430,binding=0) readonly buffer BindPages { Triangle page[]; };
 layout(std430,binding=1) readonly buffer BindRays { Triangle ray[]; };
 layout(std430,binding=2) writeonly buffer Pages { Triangle posed[]; };
 layout(std430,binding=3) writeonly buffer Rays { Triangle surfaces[]; };
-layout(std430,binding=4) writeonly buffer Vertices { vec4 points[]; };
-layout(std430,binding=5) readonly buffer Materials { Material mat[]; };
+layout(std430,binding=4) readonly buffer Materials { Material mat[]; };
 struct Influence { uvec4 indices[2]; vec4 weights[2]; };
-layout(std430,binding=6) readonly buffer Weights { Influence influence[]; };
-layout(std430,binding=7) readonly buffer Palette { mat4 bone[]; };
-layout(std430,binding=8) readonly buffer Shapes { vec4 shapes[]; };
-layout(std430,binding=9) readonly buffer MorphWeights { float weights_by_actor[]; };
-layout(std430,binding=10) readonly buffer Queue { uint jobs[]; };
+layout(std430,binding=5) readonly buffer Weights { Influence influence[]; };
+layout(std430,binding=6) readonly buffer Palette { mat4 bone[]; };
+layout(std430,binding=7) readonly buffer Shapes { vec4 shapes[]; };
+layout(std430,binding=8) readonly buffer MorphWeights { float weights_by_actor[]; };
+layout(std430,binding=9) readonly buffer Queue { uint jobs[]; };
 Triangle deform(Triangle t) {
 	uint morph=uint(mat[uint(t.p[0].w)].offset.w);
 	uint base=mat[uint(t.p[0].w)].maps[1].w;
@@ -571,7 +570,6 @@ void main() {
 	if(i<v.surfaces && mat[uint(ray[i].p[0].w)].maps[1].w!=0u) {
 		Triangle t=deform(ray[i]);
 		surfaces[i]=t;
-		for(uint j=0u;j<3u;j++) points[3u*i+j]=t.p[j];
 	}
 }
 )glsl";
@@ -603,7 +601,7 @@ static const char *temporal = R"glsl(
 layout(local_size_x=64) in;
 layout(binding=0,rgba32f) uniform readonly image2D visibility;
 layout(binding=1,rgba16f) uniform image2D diffuse;
-layout(std430,binding=2) buffer Positions { vec4 position[]; };
+layout(std430,binding=2) buffer Positions { vec2 depth_key[]; };
 layout(std430,binding=3) buffer Samples { uvec2 samples[]; };
 uvec2 encode_sample(vec3 rgb,float age) {
 	return uvec2(packHalf2x16(rgb.rg),packHalf2x16(vec2(rgb.b,age)));
@@ -649,19 +647,19 @@ void main() {
 	if(id>=total) return;
 	ivec2 p=ivec2(id%uint(size.x),id/uint(size.x));
 	uint dst=id+(v.frame&1u)*total;
+	vec4 g=imageLoad(visibility,p);
 	if(v.mode==2u) {
+		// Every previous-frame read finished in the prior dispatch.
+		depth_key[id]=g.w<0.5 ? vec2(0) : vec2(camera(g.xyz).z,resolve(uint(g.w)-1u).p[0].w+1.);
 		// Preserve the probe interpolation tag independently of history age.
 		imageStore(diffuse,p,vec4(decode_sample(samples[dst]).rgb,imageLoad(diffuse,p).a));
 		return;
 	}
-	vec4 g=imageLoad(visibility,p);
 	imageStore(velocity,p,vec4(0));
 	if(v.mode==4u) return;
-	position[dst]=vec4(0);
 	samples[dst]=uvec2(0);
 	if(g.w<0.5) return;
 	float key=resolve(uint(g.w)-1u).p[0].w+1.;
-	position[dst]=vec4(g.xyz,key);
 	vec3 color=imageLoad(diffuse,p).rgb;
 	samples[dst]=encode_sample(color,1.);
 	if(v.mode==0u) return;
@@ -687,8 +685,9 @@ void main() {
 	imageStore(velocity,p,vec4(speed,0,0));
 	if(any(lessThan(uv,vec2(0))) || any(greaterThanEqual(uv,vec2(size)))) return;
 	uint src=uint(uv.x)+uint(uv.y)*uint(size.x)+(1u-(v.frame&1u))*total;
-	vec4 old=position[src];
-	if(old.w!=key || distance(old.xyz,before)>max(0.001,1.8*q.z/v.eye.w)) {
+	vec2 old=depth_key[uint(uv.x)+uint(uv.y)*uint(size.x)];
+	vec2 xy=(floor(uv)+0.5-screen_size()*0.5)*(old.x/v.eye.w);
+	if(old.y!=key || distance(vec3(xy,old.x),q)>max(0.001,1.8*q.z/v.eye.w)) {
 		record_stat(29,1u);
 		return;
 	}

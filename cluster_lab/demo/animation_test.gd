@@ -58,7 +58,18 @@ func _ready():
 	gpu.add_mesh(ground,Transform3D(Basis.IDENTITY,Vector3(0,-1.46,0)),Color(0.12,0.16,0.22),Color.BLACK,0.38)
 	var wall := BoxMesh.new()
 	wall.size=Vector3(14,8,0.2)
-	gpu.add_mesh(wall,Transform3D(Basis.IDENTITY,Vector3(0,2,-3)),Color(0.08,0.11,0.18),Color.BLACK,0.85)
+	var wall_id := gpu.add_mesh(wall,Transform3D(Basis.IDENTITY,Vector3(0,2,-3)),Color(0.08,0.11,0.18),Color.BLACK,0.85)
+	# Keep CPU deformation and GPU skinning in the same buffer. The
+	# material boundary is not necessarily aligned to a compute workgroup.
+	if OS.get_cmdline_user_args().has("--mixed-deformation"):
+		var count: int=wall.surface_get_arrays(0)[Mesh.ARRAY_VERTEX].size()
+		var ids := PackedInt32Array()
+		var weights := PackedFloat32Array()
+		ids.resize(count*4)
+		weights.resize(count*4)
+		for i in count:
+			weights[i*4]=1.0
+		ok=ok and gpu.set_skin(wall_id,ids,weights,1)
 	RenderingServer.call_on_render_thread(start)
 
 func prepare_streamed() -> bool:

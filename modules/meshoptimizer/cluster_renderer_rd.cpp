@@ -314,22 +314,18 @@ void ClusterRendererRD::deform(int p_id, const PackedVector3Array &p_positions, 
 	rd->buffer_update(metadata, 0, table.size() * sizeof(Cluster), table.ptr());
 	uint32_t start = starts[p_id];
 	uint32_t count = source_count(p_id);
-	rd->buffer_update(bind_rays.is_valid() ? bind_rays : triangles, ray_offsets[p_id] * sizeof(Triangle), count * sizeof(Triangle), leaves.ptr() + start);
-	Vector<F4> points;
-	points.resize(count * 3);
+	// CPU-deformed surfaces are unskinned, even in mixed scenes.
+	// The BLAS and lighting shader now consume the same triangle buffer.
+	rd->buffer_update(triangles, ray_offsets[p_id] * sizeof(Triangle), count * sizeof(Triangle), leaves.ptr() + start);
+	const F4 &first = leaves[start].position[0];
+	AABB updated(Vector3(first.x, first.y, first.z), Vector3());
 	for (uint32_t i = 0; i < count; i++) {
-		memcpy(points.ptrw() + i * 3, leaves[start + i].position, sizeof(F4) * 3);
-	}
-	AABB updated;
-	for (int j = 0; j < points.size(); j++) {
-		Vector3 pos(points[j].x, points[j].y, points[j].z);
-		if (j == 0) {
-			updated.position = pos;
+		for (const F4 &point : leaves[start + i].position) {
+			Vector3 pos(point.x, point.y, point.z);
+			updated.expand_to(pos);
 		}
-		updated.expand_to(pos);
 	}
 	caster_bounds.write[p_id] = updated;
-	rd->buffer_update(rt_vertices, ray_offsets[p_id] * 3 * sizeof(F4), points.size() * sizeof(F4), points.ptr());
 	shadow_valid = false;
 	ERR_FAIL_COND(rd->blas_build(instances[p_id].blas) != OK);
 	moved = true;
@@ -1061,7 +1057,8 @@ bool ClusterRendererRD::initialize(Vector2i p_resolution) {
 	if (fixed.is_empty()) {
 		fixed.push_back(Triangle{});
 	}
-	triangles = keep(rd->storage_buffer_create(fixed.size() * sizeof(Triangle), fixed.to_byte_array()));
+	const auto build_input = RD::BUFFER_CREATION_DEVICE_ADDRESS_BIT | RD::BUFFER_CREATION_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT;
+	triangles = keep(rd->vertex_buffer_create(fixed.size() * sizeof(Triangle), fixed.to_byte_array(), RD::BUFFER_CREATION_AS_STORAGE_BIT | build_input));
 	metadata = keep(rd->storage_buffer_create((table.size() + clone_pages.size() + patches.size()) * sizeof(Cluster)));
 	material_buffer = keep(rd->storage_buffer_create(materials.size() * sizeof(MaterialData), materials.to_byte_array()));
 	commands = keep(rd->storage_buffer_create(224, {}, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT));
@@ -1131,13 +1128,19 @@ bool ClusterRendererRD::initialize(Vector2i p_resolution) {
 	}
 	RID aliases = keep(rd->storage_buffer_create(MAX(8, int(refs.size() * 4)), refs.to_byte_array()));
 
-	// The chosen ray cut shares primitive indices with the world-space cache.
-	Vector<F4> points;
-	points.resize(fixed.size() * 3);
+	// Address only the three position lanes of each triangle. Absolute
+	// indices let all surfaces and independent poses share one index buffer.
+	static_assert(sizeof(Triangle) == 8 * sizeof(F4));
+	Vector<uint32_t> indices;
+	indices.resize(fixed.size() * 3);
 	for (int i = 0; i < fixed.size(); i++) {
-		memcpy(points.ptrw() + i * 3, fixed[i].position, sizeof(F4) * 3);
+		for (int j = 0; j < 3; j++) {
+			indices.write[3 * i + j] = 8 * i + j;
+		}
 	}
 	RD::AccelerationStructureGeometry geom;
+	geom.index_buffer = keep(rd->index_buffer_create(indices.size(), RD::INDEX_BUFFER_FORMAT_UINT32, indices.to_byte_array(), false, build_input));
+	ERR_FAIL_COND_V(geom.index_buffer.is_null(), false);
 	Vector<float> masks;
 	masks.resize(materials.size());
 	for (int i = 0; i < materials.size(); i++) {
@@ -1153,22 +1156,19 @@ bool ClusterRendererRD::initialize(Vector2i p_resolution) {
 		memset(masks.ptrw() + live_masks, 0, 9 * patches.size() * sizeof(float));
 	}
 	mask_buffer = keep(rd->storage_buffer_create(masks.size() * sizeof(float), masks.to_byte_array()));
-	geom.vertex_count = points.size();
+	geom.vertex_count = fixed.size() * 8;
 	geom.vertex_stride = sizeof(F4);
 	geom.vertex_format = RD::DATA_FORMAT_R32G32B32_SFLOAT;
-	geom.vertex_buffer = keep(rd->vertex_buffer_create(points.size() * sizeof(F4), points.to_byte_array(),
-			RD::BUFFER_CREATION_AS_STORAGE_BIT | RD::BUFFER_CREATION_DEVICE_ADDRESS_BIT | RD::BUFFER_CREATION_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT));
-	rt_vertices = geom.vertex_buffer;
-	ERR_FAIL_COND_V(geom.vertex_buffer.is_null(), false);
+	geom.vertex_buffer = triangles;
 	for (int i = 0; i < starts.size(); i++) {
 		RD::AccelerationStructureInstance instance;
 		geom.flags = coverage_info.has(i) ? 0 : RD::ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT;
 		instance.id = ray_offsets[i];
 		instance.transform = transforms[i];
-		geom.vertex_offset = ray_offsets[i] * 3 * sizeof(F4);
-		geom.vertex_count = 3 * source_count(i);
+		geom.index_offset = ray_offsets[i] * 3 * sizeof(uint32_t);
+		geom.index_count = 3 * source_count(i);
 		AABB box;
-		for (uint32_t j = 0; j < geom.vertex_count; j++) {
+		for (uint32_t j = 0; j < geom.index_count; j++) {
 			const F4 &point = leaves[starts[i] + j / 3].position[j % 3];
 			Vector3 pos(point.x, point.y, point.z);
 			if (j == 0) {
@@ -1193,8 +1193,8 @@ bool ClusterRendererRD::initialize(Vector2i p_resolution) {
 		if (bone_count[starts.size() + i]) {
 			geom.flags = coverage_info.has(source) ? 0 : RD::ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT;
 			instance.id = copy_first[i] - (control_capacity - virtual_faces);
-			geom.vertex_offset = instance.id * 3 * sizeof(F4);
-			geom.vertex_count = 3 * source_count(source);
+			geom.index_offset = instance.id * 3 * sizeof(uint32_t);
+			geom.index_count = 3 * source_count(source);
 			instance.blas = keep(rd->blas_create(Span<RD::AccelerationStructureGeometry>(&geom, 1), RD::ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT));
 			ERR_FAIL_COND_V(instance.blas.is_null() || rd->blas_build(instance.blas) != OK, false);
 		}
@@ -1231,7 +1231,7 @@ bool ClusterRendererRD::initialize(Vector2i p_resolution) {
 		actor_weights.fill(0);
 		morph_buffer = keep(rd->storage_buffer_create(actor_weights.size() * 4, actor_weights.to_byte_array()));
 		RID shapes = keep(rd->storage_buffer_create(MAX(1, int(morphs.size())) * sizeof(F4), morphs.to_byte_array()));
-		ERR_FAIL_COND_V(!setup_pass(skin, ClusterShaders::skin, { bind_pages, bind_rays, raster_pages, triangles, rt_vertices, material_buffer, weights, palette, shapes, morph_buffer, jobs }), false);
+		ERR_FAIL_COND_V(!setup_pass(skin, ClusterShaders::skin, { bind_pages, bind_rays, raster_pages, triangles, material_buffer, weights, palette, shapes, morph_buffer, jobs }), false);
 	}
 	live_count = live_capacity = live_resizes = 0;
 	live_faces = keep(rd->storage_buffer_create(sizeof(Triangle)));
@@ -1276,7 +1276,7 @@ bool ClusterRendererRD::initialize(Vector2i p_resolution) {
 	ERR_FAIL_COND_V(depth_out.is_null(), false);
 	ERR_FAIL_COND_V(gbuffer.is_null() || depth.is_null() || output.is_null(), false);
 	framebuffer = keep(rd->framebuffer_create({ gbuffer, depth }));
-	RID history_pos = keep(rd->storage_buffer_create(width * height * 32));
+	RID history_pos = keep(rd->storage_buffer_create(width * height * 8));
 	RID history_light = keep(rd->storage_buffer_create(width * height * 16));
 	RID spec_history = keep(rd->storage_buffer_create(width * height * 16));
 	old_points = keep(rd->storage_buffer_create(live_draw_base() * 3 * sizeof(F4)));
@@ -2047,6 +2047,9 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 			old.mode = history_valid ? 1 : 0;
 			old.frame = view.frame;
 			compute(temporal, old, width * height);
+			// Reprojection is complete. Overwrite the single depth/key
+			// bank using the current camera, then snapshot posed vertices.
+			old = view;
 			old.mode = 2;
 			compute(temporal, old, width * height);
 			old.mode = 3;
@@ -2078,7 +2081,9 @@ PackedInt32Array ClusterRendererRD::counters() {
 	PackedByteArray bytes = RD::get_singleton()->buffer_get_data(commands);
 	PackedInt32Array stats;
 	ERR_FAIL_COND_V(bytes.size() != 224, stats);
-	stats.resize(120);
+	stats.resize(122);
+	stats.write[120] = MAX(1u, fixed_faces) * 3 * sizeof(uint32_t);
+	stats.write[121] = width * height * 8;
 	stats.write[116] = heap_budget_mb;
 	stats.write[117] = headroom_mb;
 	stats.write[118] = pressure;

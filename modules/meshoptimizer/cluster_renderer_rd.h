@@ -240,7 +240,7 @@ class ClusterRendererRD : public RefCounted {
 	Vector<Vector<int>> remaps;
 	Vector<Transform3D> original;
 	Vector<int> vertex_counts;
-	RID light_buffer, rt_vertices;
+	RID light_buffer;
 	Vector<Light> lights;
 	Vector<Triangle> leaves, proxies;
 	Vector<Cluster> pages;

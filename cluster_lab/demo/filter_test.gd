@@ -50,8 +50,12 @@ func check(i: int):
 		gpu.set_offset(front,Vector3.ZERO)
 	var eye := Vector3(0.07 if i>=14 else 0.0,0,10 if i>=24 else 4)
 	var mode := 2 if i==37 else 1
-	var out := gpu.render(Transform3D(Basis.IDENTITY,eye),60,0.4,Vector3(0,1,3),Color(2,2,2),mode)
-	if i not in [1,12,14,16,19,24,36,37,38,42]:
+	# Vary focal length, rotation and translation after the history reset.
+	var basis := Basis(Vector3.UP,0.08) if i==39 else Basis.IDENTITY
+	if i==39:
+		eye.z=9
+	var out := gpu.render(Transform3D(basis,eye),52 if i==39 else 60,0.4,Vector3(0,1,3),Color(2,2,2),mode)
+	if i not in [1,12,14,16,19,24,36,37,38,39,40,42]:
 		return
 	var c := gpu.counters()
 	var data := RenderingServer.get_rendering_device().texture_get_data(out,0)
@@ -59,6 +63,8 @@ func check(i: int):
 	var color := img.get_pixel(160,90)
 	print("frame=",i," mip uploads=",c[32]," highest=",c[33]," accepted=",c[34]," rejected=",c[35]," graph=",c[31]," pixel=",color)
 	good=good and c[31]==19
+	# Twelve box triangles plus two panel triangles, three uint indices each.
+	good=good and c.size()>=122 and c[120]==14*12 and c[121]==SIZE.x*SIZE.y*8
 	if i in [12,14,16,37]:
 		var motion := RenderingServer.get_rendering_device().texture_get_data(gpu.get_motion(),0)
 		var vx := motion.decode_float((90*SIZE.x+160)*16)
@@ -71,7 +77,7 @@ func check(i: int):
 		good=good and absf(vx-expected)<0.001
 	if i in [1,37,38]:
 		good=good and c[34]==0
-	if i in [12,14,42]:
+	if i in [12,14,39,40,42]:
 		good=good and c[34]>1000
 	if i==19:
 		good=good and c[35]>3000 and color.g-color.r<0.12

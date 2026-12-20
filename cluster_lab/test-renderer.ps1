@@ -26,6 +26,7 @@ try {
     Invoke-ClusterCheck $editor 'small_pool' 'WORLD PASS' @('--path','demo','res://world_test.tscn','--','--test','--small-pool')
     Invoke-ClusterCheck $editor 'scene_shared' 'SCENE PASS' @('--path','demo','res://scene_test.tscn','--','--test','--shared')
     Invoke-ClusterCheck $editor 'scene_fallback' 'SCENE PASS' @('--path','demo','res://scene_test.tscn','--','--test','--fallback')
+    Invoke-ClusterCheck $editor 'mixed-deformation' 'ANIMATION PASS' @('--path','demo','res://animation_test.tscn','--','--test','--mixed-deformation')
     Invoke-ClusterCheck $editor 'streamed-ring' 'ANIMATION PASS' @('--path','demo','res://animation_test.tscn','--','--test','--streamed')
     Invoke-ClusterCheck $editor 'combined' 'RIG PASS' @('--path','demo','res://rig_test.tscn','--','--test','--combined')
     Invoke-ClusterCheck $editor 'stream_test_extra' 'STREAM PASS' @('--path','demo','res://stream_test.tscn','--','--test','--disk')
