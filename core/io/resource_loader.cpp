@@ -506,7 +506,10 @@ void ResourceLoader::_run_load_task(void *p_userdata) {
 		}
 
 		if (status != THREAD_LOAD_IN_PROGRESS) {
-			load_task.load_token->unreference();
+			LoadToken *token = load_task.load_token;
+			if (token->unreference()) {
+				memdelete(token);
+			}
 			thread_load_mutex.lock();
 			if (thread_waiting_on_backup.is_empty()) {
 				thread_waiting_on.erase(thread_index);
@@ -669,10 +672,12 @@ void ResourceLoader::_run_load_task(void *p_userdata) {
 		WorkerThreadPool::get_singleton()->notify_yield_over(tid);
 	}
 
+	// A nested load can finish on another thread and release the caller's
+	// reference before this worker returns. The last release destroys both
+	// the token and its task, so finish reading the task before releasing it.
+	LoadToken *token = load_task.load_token;
+	const String completed_path = load_task.local_path;
 	thread_load_mutex.unlock();
-
-	// It's safe now to let the task go in case no one else was grabbing the token.
-	load_task.load_token->unreference();
 
 	if (load_nesting == 0) {
 		if (own_mq_override) {
@@ -683,7 +688,10 @@ void ResourceLoader::_run_load_task(void *p_userdata) {
 
 	curr_load_task = curr_load_task_backup;
 
-	print_verbose(vformat("Completed load for: '%s' remapped '%s' at thread %d", load_task.local_path, remapped_path, thread_index));
+	print_verbose(vformat("Completed load for: '%s' remapped '%s' at thread %d", completed_path, remapped_path, thread_index));
+	if (token->unreference()) {
+		memdelete(token);
+	}
 }
 
 String ResourceLoader::_validate_local_path(const String &p_path) {
