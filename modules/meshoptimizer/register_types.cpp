@@ -29,6 +29,8 @@
 /**************************************************************************/
 
 #include "register_types.h"
+#include "virtual_mesh_3d.h"
+#include "cluster_renderer_rd.h"
 
 #include "scene/resources/surface_tool.h"
 
@@ -39,6 +41,8 @@ void initialize_meshoptimizer_module(ModuleInitializationLevel p_level) {
 		return;
 	}
 
+	GDREGISTER_CLASS(VirtualMesh3D);
+	GDREGISTER_CLASS(ClusterRendererRD);
 	SurfaceTool::optimize_vertex_cache_func = meshopt_optimizeVertexCache;
 	SurfaceTool::optimize_vertex_fetch_remap_func = meshopt_optimizeVertexFetchRemap;
 	SurfaceTool::simplify_func = meshopt_simplify;

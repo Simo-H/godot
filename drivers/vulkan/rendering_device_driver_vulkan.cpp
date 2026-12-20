@@ -1039,6 +1039,7 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 		functions.GetPhysicalDeviceFeatures2(physical_device, &device_features_2);
 
 		if (use_1_2_features) {
+			buffer_int64_atomics = physical_device_features.shaderInt64 && device_features_vk_1_2.shaderBufferInt64Atomics;
 #ifdef MACOS_ENABLED
 			ERR_FAIL_COND_V_MSG(!device_features_vk_1_2.shaderSampledImageArrayNonUniformIndexing, ERR_CANT_CREATE, "Your GPU doesn't support shaderSampledImageArrayNonUniformIndexing which is required to use the Vulkan-based renderers in Godot.");
 #endif
@@ -1374,6 +1375,14 @@ Error RenderingDeviceDriverVulkan::_initialize_device(const LocalVector<VkDevice
 	shader_features.shaderFloat16 = shader_capabilities.shader_float16_is_supported;
 	shader_features.shaderInt8 = shader_capabilities.shader_int8_is_supported;
 	create_info_next = &shader_features;
+
+	VkPhysicalDeviceShaderAtomicInt64Features atomic_features = {};
+	if (buffer_int64_atomics) {
+		atomic_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES;
+		atomic_features.pNext = create_info_next;
+		atomic_features.shaderBufferInt64Atomics = VK_TRUE;
+		create_info_next = &atomic_features;
+	}
 
 	VkPhysicalDeviceBufferDeviceAddressFeaturesKHR buffer_device_address_features = {};
 	if (buffer_device_address_support) {
@@ -4322,6 +4331,7 @@ RDD::ShaderID RenderingDeviceDriverVulkan::shader_create_from_container(const Re
 	}
 
 	// Set bindings.
+	bool has_acceleration_structure = false;
 	Vector<Vector<VkDescriptorSetLayoutBinding>> vk_set_bindings;
 	vk_set_bindings.resize(shader_refl.uniform_sets.size());
 	for (uint32_t i = 0; i < shader_refl.uniform_sets.size(); i++) {
@@ -4389,6 +4399,7 @@ RDD::ShaderID RenderingDeviceDriverVulkan::shader_create_from_container(const Re
 					layout_binding.descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
 				} break;
 				case UNIFORM_TYPE_ACCELERATION_STRUCTURE: {
+					has_acceleration_structure = true;
 					layout_binding.descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
 				} break;
 				default: {
@@ -4406,7 +4417,8 @@ RDD::ShaderID RenderingDeviceDriverVulkan::shader_create_from_container(const Re
 	Vector<uint8_t> decompressed_code;
 	VkShaderModule vk_module;
 	PackedByteArray decoded_spirv;
-	const bool use_respv = (RESPV_ENABLED == 1) && !shader_container_format.get_debug_info_enabled();
+	// re-spirv cannot process OpTypeRayQueryKHR. Keep these modules intact.
+	const bool use_respv = (RESPV_ENABLED == 1) && !has_acceleration_structure && !shader_container_format.get_debug_info_enabled();
 	const bool store_respv = use_respv && !shader_refl.specialization_constants.is_empty();
 	const int64_t stage_count = shader_refl.stages_vector.size();
 	shader_info.vk_stages_create_info.reserve(stage_count);
@@ -6512,7 +6524,7 @@ void RenderingDeviceDriverVulkan::_acceleration_structure_create(VkAccelerationS
 
 	// Scratch address must be a multiple of minAccelerationStructureScratchOffsetAlignment.
 	r_accel_info->scratch_alignment = acceleration_structure_capabilities.min_acceleration_structure_scratch_offset_alignment;
-	r_accel_info->scratch_size = p_size_info.buildScratchSize + r_accel_info->scratch_alignment;
+	r_accel_info->scratch_size = MAX(p_size_info.buildScratchSize, p_size_info.updateScratchSize) + r_accel_info->scratch_alignment;
 
 	VkAccelerationStructureCreateInfoKHR accel_create_info = {};
 	accel_create_info.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR;
@@ -6572,6 +6584,14 @@ void RenderingDeviceDriverVulkan::command_build_blas(CommandBufferID p_cmd_buffe
 	const VkAccelerationStructureBuildRangeInfoKHR *range_infos = accel_info->range_infos.ptr();
 
 	device_functions.CmdBuildAccelerationStructuresKHR(command_buffer->vk_command_buffer, 1, build_info, &range_infos);
+
+	// The BLAS descriptor and primitive ranges are immutable. Opt-in
+	// callers preserve index topology and active primitives across builds.
+	// Only switch to in-place refits after recording the first full build.
+	if (build_info->flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) {
+		build_info->srcAccelerationStructure = build_info->dstAccelerationStructure;
+		build_info->mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
+	}
 #endif
 }
 

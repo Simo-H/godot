@@ -1,0 +1,17 @@
+.godot/
+.dotnet/
+.dotnet-home/
+.cs-packages/
+.nuget-local/
+build-tools/
+*.exe
+*.dll
+*.pdb
+*.log
+*.png
+*.import
+*.glb
+*.crg
+*.crg.meta
+managed-demo/bin/
+managed-demo/obj/

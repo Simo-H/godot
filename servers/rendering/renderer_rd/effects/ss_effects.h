@@ -277,7 +277,7 @@ private:
 		float radius;
 		float intensity;
 		int size_multiplier;
-		int pad;
+		int hybrid_tracing;
 
 		float fade_out_mul;
 		float fade_out_add;

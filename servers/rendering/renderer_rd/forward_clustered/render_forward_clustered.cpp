@@ -1493,7 +1493,9 @@ void RenderForwardClustered::_process_ssil(Ref<RenderSceneBuffersRD> p_render_bu
 	ss_effects->ssil_allocate_buffers(p_render_buffers, rb_data->ss_effects_data.ssil, settings);
 
 	Transform3D transform = p_transform;
-	transform.set_origin(Vector3(0.0, 0.0, 0.0));
+	if (!bool(GLOBAL_GET("rendering/environment/ssil/hybrid_tracing"))) {
+		transform.set_origin(Vector3(0.0, 0.0, 0.0));
+	}
 
 	for (uint32_t v = 0; v < p_render_buffers->get_view_count(); v++) {
 		Projection correction;

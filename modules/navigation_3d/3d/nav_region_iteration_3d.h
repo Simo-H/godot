@@ -77,6 +77,11 @@ public:
 	real_t surface_area = 0.0;
 	AABB bounds;
 	LocalVector<Nav3D::ConnectableEdge> external_edges;
+	// Immutable world-space bounds in polygon order. Keep the broad phase
+	// contiguous so endpoint searches need not fetch distant vertex arrays.
+	static constexpr uint32_t POLYGONS_PER_BLOCK = 16;
+	LocalVector<AABB> polygon_bounds;
+	LocalVector<AABB> block_bounds;
 
 	const Transform3D &get_transform() const { return transform; }
 	real_t get_surface_area() const { return surface_area; }

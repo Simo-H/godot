@@ -2474,27 +2474,27 @@ String OS_Windows::get_cache_path() const {
 }
 
 String OS_Windows::get_temp_path() const {
-	static String temp_path_cache;
-	if (temp_path_cache.is_empty()) {
-		{
-			Vector<WCHAR> temp_path;
-			// The maximum possible size is MAX_PATH+1 (261) + terminating null character.
-			temp_path.resize(MAX_PATH + 2);
-			DWORD temp_path_length = GetTempPathW(temp_path.size(), temp_path.ptrw());
-			if (temp_path_length > 0 && temp_path_length < temp_path.size()) {
-				temp_path_cache = String::utf16((const char16_t *)temp_path.ptr());
-				// Let's try to get the long path instead of the short path (with tildes ~).
-				DWORD temp_path_long_length = GetLongPathNameW(temp_path.ptr(), temp_path.ptrw(), temp_path.size());
-				if (temp_path_long_length > 0 && temp_path_long_length < temp_path.size()) {
-					temp_path_cache = String::utf16((const char16_t *)temp_path.ptr());
-				}
+	// Texture and geometry workers can create their first temp file concurrently.
+	// Publish the normalized path once, without exposing a partially updated String.
+	static const String temp_path_cache = [this]() {
+		Vector<WCHAR> temp_path;
+		// MAX_PATH+1 (261) plus the terminating null character.
+		temp_path.resize(MAX_PATH + 2);
+		DWORD length = GetTempPathW(temp_path.size(), temp_path.ptrw());
+		String path;
+		if (length > 0 && length < temp_path.size()) {
+			path = String::utf16((const char16_t *)temp_path.ptr());
+			length = GetLongPathNameW(temp_path.ptr(), temp_path.ptrw(), temp_path.size());
+			if (length > 0 && length < temp_path.size()) {
+				path = String::utf16((const char16_t *)temp_path.ptr());
 			}
 		}
-		if (temp_path_cache.is_empty()) {
-			temp_path_cache = get_config_path();
+		if (path.is_empty()) {
+			path = get_config_path();
 		}
-	}
-	return temp_path_cache.replace_char('\\', '/').trim_suffix("/");
+		return path.replace_char('\\', '/').trim_suffix("/");
+	}();
+	return temp_path_cache;
 }
 
 // Get properly capitalized engine name for system paths
