@@ -136,7 +136,7 @@ func check_overlay(size: Vector2i) -> bool:
 	var lit := false
 	for extra in [0, 16384]:
 		var check := ClusterRendererRD.new()
-		check.set_features(7 | 512 | 4096 | extra)
+		check.set_features(7 | 16 | 512 | 4096 | extra)
 		var panel := QuadMesh.new()
 		panel.size = Vector2(2.1, 1.65)
 		check.add_mesh(panel, Transform3D.IDENTITY, Color.WHITE, Color.BLACK, 0.7)
@@ -159,6 +159,10 @@ func check_overlay(size: Vector2i) -> bool:
 			if not check.composite_scene(color, depth, RID(), size, 0.1, 100.0):
 				matches = false
 			var pixels := rd.texture_get_data(color, 0)
+			if extra and size == Vector2i(160, 96):
+				var groups := check.counters()[134]
+				matches = matches and (groups == 0 if x == 12.0 else groups > 0 and groups < 4)
+				print("STEADY probe groups=", groups, " camera=", x)
 			if extra == 0:
 				reference.append(pixels)
 				lit = lit or pixels.decode_half(8 * ((size.y >> 1) * size.x + (size.x >> 1))) > 0

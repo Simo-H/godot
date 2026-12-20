@@ -1219,8 +1219,10 @@ bool ClusterRendererRD::allocate_scene(Vector2i p_resolution) {
 	micro_ids = keep(rd->storage_buffer_create(capacity * 4));
 	micro_queue = keep(rd->storage_buffer_create(12, {}, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT));
 	winners = keep(rd->storage_buffer_create(width * height * 8));
-	lighting_queue = keep(rd->storage_buffer_create(12, {}, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT));
-	lit_blocks = keep(rd->storage_buffer_create(((width * height + 63) / 64) * 4));
+	// Two indirect commands, for covered pixels and occupied probe centers.
+	lighting_queue = keep(rd->storage_buffer_create(24, {}, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT));
+	const uint32_t blocks = (width * height + 63) / 64;
+	lit_blocks = keep(rd->storage_buffer_create((2 * blocks + 1) * sizeof(uint32_t)));
 	if (pixels.is_empty()) {
 		pixels.push_back(0xffffffffu);
 	}
@@ -1525,7 +1527,7 @@ bool ClusterRendererRD::initialize_pass(int p_phase) {
 		case 4:
 			return setup_pass(reduce, ClusterShaders::reduce, { gbuffer, pyramid });
 		case 5:
-			return setup_pass(tiny, ClusterShaders::micro, { raster_pages, material_buffer, micro_ids, commands, winners, gbuffer, depth_out, lighting_queue, lit_blocks, output });
+			return setup_pass(tiny, ClusterShaders::micro, { raster_pages, material_buffer, micro_ids, commands, winners, gbuffer, depth_out, lighting_queue, lit_blocks, output, probes });
 		case 6:
 			return setup_pass(lighting, ClusterShaders::trace, { triangles, material_buffer, cache, world, gbuffer, output, commands, indirect, raster_pages, albedo, light_buffer, tile_table, tile_requests, code_buffer, motion, startup_specular, hdr, startup_aliases, shadow_table, shadow_pool, probes, shadow_changes, world_probes, mask_buffer, live_faces, live_cache, ray_detail, ray_scores, lit_blocks });
 		default:
@@ -1922,7 +1924,7 @@ void ClusterRendererRD::compute(const Pass &p_pass, const Push &p_push, uint32_t
 	rd->compute_list_bind_uniform_set(list, p_pass.bindings, 0);
 	rd->compute_list_set_push_constant(list, &p_push, sizeof(Push));
 	if (p_compact) {
-		rd->compute_list_dispatch_indirect(list, &p_pass == &tiny ? micro_queue : lighting_queue, 0);
+		rd->compute_list_dispatch_indirect(list, &p_pass == &tiny ? micro_queue : lighting_queue, &p_pass == &lighting && p_push.mode == 7 ? 12 : 0);
 	} else {
 		uint32_t groups = (p_count + 63) / 64;
 		uint32_t rows = (groups + 65534) / 65535;
@@ -2083,6 +2085,8 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 		history_valid = false;
 	}
 	static_features = feature_mask;
+	// Partial tiles use a linear visibility layout and the original grid scan.
+	const bool compact_probes = (feature_mask & 16912) == 16912 && ((width | height) & 7) == 0;
 	if (!same_visibility) {
 		if (!table.is_empty()) {
 			rd->buffer_clear(requests, 0, table.size() * 4);
@@ -2090,7 +2094,11 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 		const uint32_t dispatch[3] = { 0, 1, 1 };
 		rd->buffer_update(micro_queue, 0, sizeof(dispatch), dispatch);
 		if (feature_mask & 512) {
-			rd->buffer_update(lighting_queue, 0, sizeof(dispatch), dispatch);
+			const uint32_t queues[6] = { 0, 1, 1, 0, 1, 1 };
+			rd->buffer_update(lighting_queue, 0, sizeof(queues), queues);
+			if (compact_probes) {
+				rd->buffer_clear(lit_blocks, (width * height / 64) * sizeof(uint32_t), sizeof(uint32_t));
+			}
 		}
 	}
 	if (!tiles.is_empty()) {
@@ -2534,7 +2542,7 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 	if (p_mode != 2) {
 		if (feature_mask & 16) {
 			view.mode = 7;
-			compute(lighting, view, view.probe_width * ((height + 7) / 8));
+			compute(lighting, view, view.probe_width * ((height + 7) / 8), compact_probes);
 		}
 		stamp("Cluster/probes");
 		view.mode = 4;
@@ -2594,7 +2602,8 @@ PackedInt32Array ClusterRendererRD::counters() {
 	PackedByteArray bytes = RD::get_singleton()->buffer_get_data(commands);
 	PackedInt32Array stats;
 	ERR_FAIL_COND_V(bytes.size() != 224, stats);
-	stats.resize(134);
+	stats.resize(135);
+	stats.write[134] = -1;
 	stats.write[132] = single_pass_frames;
 	stats.write[133] = visibility_draws;
 	stats.write[130] = frame;
@@ -2603,6 +2612,9 @@ PackedInt32Array ClusterRendererRD::counters() {
 		PackedByteArray queue = RD::get_singleton()->buffer_get_data(lighting_queue);
 		if (queue.size() >= 4) {
 			memcpy(&stats.write[131], queue.ptr(), 4);
+			if (queue.size() >= 16 && (feature_mask & 16) && ((width | height) & 7) == 0) {
+				memcpy(&stats.write[134], queue.ptr() + 12, 4);
+			}
 		}
 	}
 	stats.write[129] = projected_frames;

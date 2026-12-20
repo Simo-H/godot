@@ -220,9 +220,10 @@ layout(std430,binding=3) buffer Draw { uint args[]; };
 layout(std430,binding=4) buffer Winners { uvec2 win[]; };
 layout(binding=5,rgba32f) uniform image2D visibility;
 layout(binding=6,r32f) uniform writeonly image2D linear_depth;
-layout(std430,binding=7) buffer Dispatch { uint groups_x, groups_y, groups_z; };
-layout(std430,binding=8) writeonly buffer Blocks { uint blocks[]; };
+layout(std430,binding=7) buffer Dispatch { uint groups_x, groups_y, groups_z, probe_groups; };
+layout(std430,binding=8) buffer Blocks { uint blocks[]; };
 layout(binding=9,rgba8) uniform writeonly image2D background;
+layout(std430,binding=10) writeonly buffer ProbeValidity { vec4 probe_data[]; };
 shared uint covered;
 float edge(vec2 a,vec2 b) { return a.x*b.y-a.y*b.x; }
 void main() {
@@ -258,6 +259,18 @@ void main() {
 			imageStore(linear_depth,px,vec4(z));
 		}
 		if(compact) {
+			// One lane per complete 8x8 tile owns the center. Invalidate
+			// empty probes so neighboring samples cannot reuse stale light.
+			if(gl_LocalInvocationIndex==36u && (uint(v.light.w)&16400u)==16400u && ((size.x|size.y)&7)==0) {
+				uint tile=gl_WorkGroupID.x;
+				if(z==0.) probe_data[3u*tile]=vec4(0);
+				else {
+					uint count=uint(size.x*size.y)/64u;
+					uint index=atomicAdd(blocks[count],1u);
+					blocks[count+1u+index]=tile;
+					if((index&63u)==0u) atomicAdd(probe_groups,1u);
+				}
+			}
 			if(z!=0.) atomicOr(covered,1u);
 			else if(inside && (uint(v.light.w)&16384u)==0u) imageStore(background,px,vec4(0.055,0.07,0.105,1));
 			barrier();
@@ -1688,7 +1701,11 @@ R"glsl(
 	}
 	ivec2 size=imageSize(visibility);
 	if(v.mode==7u) {
-		if(i>=v.probe_width*((uint(size.y)+7u)/8u)) return;
+		uint count=v.probe_width*((uint(size.y)+7u)/8u);
+		if((uint(v.light.w)&16912u)==16912u && ((size.x|size.y)&7)==0) {
+			if(i>=blocks[count]) return;
+			i=blocks[count+1u+i];
+		} else if(i>=count) return;
 		ivec2 center=min(ivec2(i%v.probe_width,i/v.probe_width)*8+4,size-1);
 		vec4 g=imageLoad(visibility,center);
 		field[i].point=vec4(0);
