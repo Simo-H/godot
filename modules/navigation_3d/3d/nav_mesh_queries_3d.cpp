@@ -245,8 +245,32 @@ void NavMeshQueries3D::_query_task_find_start_end_positions(NavMeshPathQueryTask
 			continue;
 		}
 
-		// Find the initial poly and the end poly on this map.
-		for (const Polygon &p : region->get_navmesh_polygons()) {
+		// A polygon can only improve an endpoint if its bounding box
+		// intersects the current search cube. Keep the original traversal
+		// and strict distance comparisons for coincident faces and ties.
+		const auto possible = [](const AABB &p_box, const Vector3 &p_point, real_t p_radius) {
+			const Vector3 delta = p_point - p_box.position;
+			return delta.x >= -p_radius && delta.x <= p_box.size.x + p_radius &&
+					delta.z >= -p_radius && delta.z <= p_box.size.z + p_radius &&
+					delta.y >= -p_radius && delta.y <= p_box.size.y + p_radius;
+		};
+		const auto &polygons = region->get_navmesh_polygons();
+		const bool indexed = region->polygon_bounds.size() == polygons.size();
+		constexpr uint32_t block_size = NavRegionIteration3D::POLYGONS_PER_BLOCK;
+		for (uint32_t i = 0; i < polygons.size(); i++) {
+			if (indexed && i % block_size == 0) {
+				const AABB &block = region->block_bounds[i / block_size];
+				if (!possible(block, p_query_task.start_position, begin_d) && !possible(block, p_query_task.target_position, end_d)) {
+					i += block_size - 1;
+					continue;
+				}
+			}
+			const bool check_start = !indexed || possible(region->polygon_bounds[i], p_query_task.start_position, begin_d);
+			const bool check_end = !indexed || possible(region->polygon_bounds[i], p_query_task.target_position, end_d);
+			if (!check_start && !check_end) {
+				continue;
+			}
+			const Polygon &p = polygons[i];
 			// Only consider the polygon if it in a region with compatible layers.
 			if ((p_query_task.navigation_layers & p.owner->get_navigation_layers()) == 0) {
 				continue;
@@ -256,20 +280,23 @@ void NavMeshQueries3D::_query_task_find_start_end_positions(NavMeshPathQueryTask
 			for (uint32_t point_id = 2; point_id < p.vertices.size(); point_id++) {
 				const Face3 face(p.vertices[0], p.vertices[point_id - 1], p.vertices[point_id]);
 
-				Vector3 point = face.get_closest_point_to(p_query_task.start_position);
-				real_t distance_to_point = point.distance_to(p_query_task.start_position);
-				if (distance_to_point < begin_d) {
-					begin_d = distance_to_point;
-					p_query_task.begin_polygon = &p;
-					p_query_task.begin_position = point;
+				if (check_start) {
+					const Vector3 point = face.get_closest_point_to(p_query_task.start_position);
+					const real_t distance = point.distance_to(p_query_task.start_position);
+					if (distance < begin_d) {
+						begin_d = distance;
+						p_query_task.begin_polygon = &p;
+						p_query_task.begin_position = point;
+					}
 				}
-
-				point = face.get_closest_point_to(p_query_task.target_position);
-				distance_to_point = point.distance_to(p_query_task.target_position);
-				if (distance_to_point < end_d) {
-					end_d = distance_to_point;
-					p_query_task.end_polygon = &p;
-					p_query_task.end_position = point;
+				if (check_end) {
+					const Vector3 point = face.get_closest_point_to(p_query_task.target_position);
+					const real_t distance = point.distance_to(p_query_task.target_position);
+					if (distance < end_d) {
+						end_d = distance;
+						p_query_task.end_polygon = &p;
+						p_query_task.end_position = point;
+					}
 				}
 			}
 		}

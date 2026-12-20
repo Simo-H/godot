@@ -74,6 +74,9 @@ void NavRegionBuilder3D::_build_step_process_navmesh_data(NavRegionIterationBuil
 	const Vector<int> *polygons_ptr = _navmesh_polygons.ptr();
 
 	navmesh_polygons.resize(_navmesh_polygons.size());
+	constexpr uint32_t block_size = NavRegionIteration3D::POLYGONS_PER_BLOCK;
+	region_iteration->polygon_bounds.resize(navmesh_polygons.size());
+	region_iteration->block_bounds.resize((navmesh_polygons.size() + block_size - 1) / block_size);
 
 	real_t _new_region_surface_area = 0.0;
 	AABB _new_region_bounds;
@@ -130,6 +133,24 @@ void NavRegionBuilder3D::_build_step_process_navmesh_data(NavRegionIterationBuil
 				_new_region_bounds.position = point_position;
 			} else {
 				_new_region_bounds.expand_to(point_position);
+			}
+		}
+
+		if (polygon_valid) {
+			AABB bounds(polygon.vertices[0], Vector3());
+			for (int j = 1; j < polygon_size; j++) {
+				bounds.expand_to(polygon.vertices[j]);
+			}
+			// Expand by a relative margin for transformed vertices and
+			// floating-point interpolation along shared edges.
+			const Vector3 extent = bounds.position.abs() + bounds.size;
+			bounds.grow_by(CMP_EPSILON * MAX(real_t(1), extent[extent.max_axis_index()]));
+			region_iteration->polygon_bounds[i] = bounds;
+			AABB &block = region_iteration->block_bounds[i / block_size];
+			if (i % block_size == 0) {
+				block = bounds;
+			} else {
+				block.merge_with(bounds);
 			}
 		}
 
