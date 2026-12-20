@@ -18,6 +18,7 @@ try {
     Invoke-ClusterCheck $editor 'live_glass' 'GLASS PASS' @('--path','demo','res://glass_test.tscn','--','--test','--live')
     Invoke-ClusterCheck $editor 'live_volume' 'VOLUME PASS' @('--path','demo','res://volume_test.tscn','--','--test','--live')
     Invoke-ClusterCheck $editor 'tight_budget' 'DETAIL PASS' @('--path','demo','res://detail_test.tscn','--','--test','--tight-budget')
+    Invoke-ClusterCheck $editor 'ray_stream' 'RAY STREAM PASS' @('--path','demo','res://ray_stream_test.tscn','--','--test')
     Invoke-ClusterCheck $editor 'pressure' 'MAPS PASS' @('--path','demo','res://maps_test.tscn','--','--test','--pressure')
     Invoke-ClusterCheck $editor 'mixed_maps' 'MAPS PASS' @('--path','demo','res://maps_test.tscn','--','--test','--mixed-maps')
     Invoke-ClusterCheck $editor 'streamed_cards' 'CARD PASS' @('--path','demo','res://card_test.tscn','--','--test','--streamed-cards')

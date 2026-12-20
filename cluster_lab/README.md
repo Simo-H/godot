@@ -114,7 +114,7 @@ ClusterRendererRD is implemented in ../modules/meshoptimizer/cluster_renderer_rd
 - Surface cards are per-triangle radiance charts with equal-area square mapping. The charts range from 2Ã—2 up to 16Ã—16 for larger textured triangles, sharing a four-million-texel budget. UV albedo affects direct light, cached bounces and reflection hits. Ray hits use barycentric coordinates to locate the matching chart texel. The first frame lights all charts, then a quarter refresh per frame using two buffers. Twelve diffuse rays per visible pixel feed a plane-aware filter. Reflections use direct hit-point shading and a cached component. The top-level acceleration structure is rebuilt after transform changes.
 - Vulkan skips the optional re-spirv optimizer for shaders with acceleration structures. The device allows zero hit-table offsets for inline queries. Pipeline-based callers remain responsible for valid hit shader ranges.
 
-The renderer caps combined in-memory leaf and proxy triangles at one million. Disk mode applies the million-triangle cap to the ray cut and separately to the raster pool. It caps combined pages, slots and copies at 16,777,215 and dimensions at 4,096 pixels per axis with at most 4,194,240 pixels total. Driver and memory limits may be lower. The implementation lacks independent hardware-ray residency control, multi-object surface-card placement, arbitrary shader translation and universal support for spawned geometry. Fine edges, lighting noise and delayed cache response remain possible. This is a prototype and does not establish full Unreal Engine parity.
+The renderer caps combined in-memory leaf and proxy triangles at one million. Disk mode applies the million-triangle cap to the ray cut and separately to the raster pool. It caps combined pages, slots and copies at 16,777,215 and dimensions at 4,096 pixels per axis with at most 4,194,240 pixels total. Driver and memory limits may be lower. The implementation lacks per-cluster ray residency across arbitrary depths, multi-object surface-card placement, arbitrary shader translation and universal support for spawned geometry. Fine edges, lighting noise and delayed cache response remain possible. This is a prototype and does not establish full Unreal Engine parity.
 
 ## Reusing geometry and skinning streamed pages
 
@@ -277,3 +277,21 @@ Run the maps test with --pressure to exercise a 128 to 32 slot transition and re
 ### Distribution
 
 Keep the engine [MIT notice](../LICENSE.txt) and [third-party notices](../COPYRIGHT.txt) with binary distributions. Check additional dependencies and game content separately. See [Godot's distribution guidance](https://docs.godotengine.org/en/stable/about/complying_with_licenses.html).
+
+
+### Demand-driven hardware ray geometry
+
+Enable both out_of_core and stream_ray_geometry before adding ClusterLayer to the scene. For direct rendering, enable disk mode and include bit 11 (2048) in set_features before initialize and while rendering. Leaving it off keeps the normal ray cut. Turning it off after initialization returns all instances to the fixed cut on the next render.
+
+The baseline ray cut stays resident at hierarchy depth two, or earlier leaves. The ray query shader samples committed hits from reflections and diffuse rays, including off-camera geometry. Card baking does not request its own refinements. Every eight frames a GPU dispatch halves old hit counts, ranks eligible sources and assigns up to 16 stable slots. Incumbents get a 25 percent score bonus. The asynchronous readback contains only the selected source IDs, at most 64 bytes. The render thread ignores superseded plans.
+
+The worker reads missing depth-three pages from the compressed geometry archive through the same queue as raster streaming. A surface stays on its baseline geometry until the whole cut is available. At most one new detailed bottom-level acceleration structure (BLAS) is built per frame. All rigid copies of a source share its BLAS. A cut change invalidates shadow and temporal reuse. The render thread records the build and top-level instance changes through RenderingDevice. GPU selection does not eliminate host submission.
+
+The pool reserves 140 bytes per triangle slot for geometry and indices, with a maximum of 4,096 triangles per cut. Only strictly finer opaque rigid cuts qualify. Independent animated meshes, coverage materials and dynamic patches keep their existing paths. Pressure drops detailed BLAS objects and restores baseline hits, but retains the bounded upload buffers. Direct hit shading uses the finer mesh. Diffuse lighting approximates chart correspondence by source order, so fine edges can still show lighting discontinuities.
+
+Vulkan BLAS builds with ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT now refit in place after the first build. Use that flag only with fixed index topology, geometry flags and active primitive sets. Scratch storage covers both build and update requirements. Skinned and independently posed geometry opt in. Dynamic patches allocate a new structure for a changed count or opacity mode. Top-level structures still rebuild when instances change.
+
+Counters 122 through 126 report accepted GPU plans, detailed BLAS builds, evictions, slot count and triangles reserved per slot. The ray_stream_test scene checks a reflected object behind the camera, forced memory pressure, demand decay after moving the object away, recovery and explicit shutdown of streaming.
+
+
+When using the separate rendering thread, retain the renderer until its queued release executes. ClusterLayer captures a local reference for this purpose. The main RenderingDevice returns to the main thread after the render worker stops so the display server can finalize the device there.

@@ -1183,7 +1183,11 @@ bool ClusterRendererRD::initialize(Vector2i p_resolution) {
 			instances.push_back(instance);
 			continue;
 		}
-		instance.blas = keep(rd->blas_create(Span<RD::AccelerationStructureGeometry>(&geom, 1), RD::ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT));
+		BitField<RD::AccelerationStructureFlagBits> flags = RD::ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT;
+		if (bone_count[i]) {
+			flags.set_flag(RD::ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT);
+		}
+		instance.blas = keep(rd->blas_create(Span<RD::AccelerationStructureGeometry>(&geom, 1), flags));
 		ERR_FAIL_COND_V(instance.blas.is_null() || rd->blas_build(instance.blas) != OK, false);
 		instances.push_back(instance);
 	}
@@ -1195,11 +1199,65 @@ bool ClusterRendererRD::initialize(Vector2i p_resolution) {
 			instance.id = copy_first[i] - (control_capacity - virtual_faces);
 			geom.index_offset = instance.id * 3 * sizeof(uint32_t);
 			geom.index_count = 3 * source_count(source);
-			instance.blas = keep(rd->blas_create(Span<RD::AccelerationStructureGeometry>(&geom, 1), RD::ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT));
+			instance.blas = keep(rd->blas_create(Span<RD::AccelerationStructureGeometry>(&geom, 1), RD::ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT | RD::ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT));
 			ERR_FAIL_COND_V(instance.blas.is_null() || rd->blas_build(instance.blas) != OK, false);
 		}
 		instance.transform = transforms[starts.size() + i];
 		instances.push_back(instance);
+	}
+	// Level two stays resident. Level three is requested by sampled
+	// secondary hits, independent of visibility in the primary camera.
+	Vector<uint32_t> scores;
+	scores.resize(16 + starts.size());
+	scores.fill(0);
+	ray_cuts.resize(starts.size());
+	fallback_blas.resize(starts.size());
+	uint32_t candidates = 0;
+	if (disk && (feature_mask & 2048)) {
+		for (int i = 0; i < table.size(); i++) {
+			const Cluster &page = table[i];
+			int id = page.material;
+			if (bone_count[id] || full_detail[id] || patches.has(id) || coverage_info.has(id)) {
+				continue;
+			}
+			int depth = 0;
+			for (int parent = page.parent; parent >= 0 && depth <= 3; parent = table[parent].parent) {
+				depth++;
+			}
+			if (depth == 3 || (depth < 3 && !page.left)) {
+				ray_cuts.write[id].push_back(i);
+			}
+		}
+		for (int id = 0; id < starts.size(); id++) {
+			uint32_t faces = 0;
+			for (int page : ray_cuts[id]) {
+				faces += table[page].count;
+			}
+			if (faces <= source_count(id) || faces > 4096) {
+				ray_cuts.write[id].clear();
+				continue;
+			}
+			fallback_blas.write[id] = instances[id].blas;
+			scores.write[16 + id] = 0x80000000u;
+			ray_stride = MAX(ray_stride, faces);
+			candidates++;
+		}
+	}
+	ray_slots.resize(MIN(candidates, 16u));
+	requested_cuts.resize(ray_slots.size());
+	requested_cuts.fill(0);
+	ray_scores = keep(rd->storage_buffer_create(scores.size() * 4, scores.to_byte_array()));
+	uint32_t detail_faces = MAX(1u, ray_stride * uint32_t(ray_slots.size()));
+	ray_detail = keep(rd->vertex_buffer_create(detail_faces * sizeof(Triangle), {}, RD::BUFFER_CREATION_AS_STORAGE_BIT | build_input));
+	if (candidates) {
+		indices.resize(detail_faces * 3);
+		for (uint32_t i = 0; i < detail_faces; i++) {
+			for (int j = 0; j < 3; j++) {
+				indices.write[3 * i + j] = 8 * i + j;
+			}
+		}
+		ray_indices = keep(rd->index_buffer_create(indices.size(), RD::INDEX_BUFFER_FORMAT_UINT32, indices.to_byte_array(), false, build_input));
+		ERR_FAIL_COND_V(ray_indices.is_null(), false);
 	}
 	world = keep(rd->tlas_create(instances.size(), 0));
 	ERR_FAIL_COND_V(world.is_null() || rd->tlas_build(world, instances) != OK, false);
@@ -1292,7 +1350,7 @@ bool ClusterRendererRD::initialize(Vector2i p_resolution) {
 			setup_pass(raster, ClusterShaders::vertex, { raster_pages, visible, material_buffer, aliases, triangles, live_faces }, ClusterShaders::fragment) &&
 			setup_pass(reduce, ClusterShaders::reduce, { gbuffer, pyramid }) &&
 			setup_pass(tiny, ClusterShaders::micro, { raster_pages, material_buffer, micro_ids, commands, winners, gbuffer, depth_out }) &&
-			setup_pass(lighting, ClusterShaders::trace, { triangles, material_buffer, cache, world, gbuffer, output, commands, indirect, raster_pages, albedo, light_buffer, tile_table, tile_requests, code_buffer, motion, spec_history, hdr, aliases, shadow_table, shadow_pool, probes, shadow_changes, world_probes, mask_buffer, live_faces, live_cache });
+			setup_pass(lighting, ClusterShaders::trace, { triangles, material_buffer, cache, world, gbuffer, output, commands, indirect, raster_pages, albedo, light_buffer, tile_table, tile_requests, code_buffer, motion, spec_history, hdr, aliases, shadow_table, shadow_pool, probes, shadow_changes, world_probes, mask_buffer, live_faces, live_cache, ray_detail, ray_scores });
 	return ready;
 }
 
@@ -1437,6 +1495,101 @@ void ClusterRendererRD::update_pressure() {
 	}
 }
 
+void ClusterRendererRD::ray_feedback(PackedByteArray p_bytes, int64_t p_generation, int64_t p_frame) {
+	if (!ready || generation != p_generation || p_frame <= ray_stamp || p_bytes.size() != requested_cuts.size() * 4) {
+		return;
+	}
+	memcpy(requested_cuts.ptrw(), p_bytes.ptr(), p_bytes.size());
+	ray_stamp = p_frame;
+	ray_plans++;
+}
+
+void ClusterRendererRD::switch_ray_cut(int p_source, RID p_blas, uint32_t p_offset) {
+	for (int i = 0; i < instances.size(); i++) {
+		if (i != p_source && (i < starts.size() || bone_count[i] || table[clone_pages[i - starts.size()]].material != uint32_t(p_source))) {
+			continue;
+		}
+		instances.write[i].blas = p_blas;
+		instances.write[i].id = p_offset;
+	}
+	moved = true;
+	shadow_valid = history_valid = false;
+}
+
+void ClusterRendererRD::stream_rays(Vector<uint8_t> &r_keep) {
+	RD *rd = RD::get_singleton();
+	// Retire all displaced owners before reusing any slot. A delayed plan
+	// can move a surface between slots or be superseded while I/O runs.
+	for (int i = 0; i < ray_slots.size(); i++) {
+		RaySlot &slot = ray_slots.write[i];
+		if (slot.owner >= 0 && (pressure || !(feature_mask & 2048) || requested_cuts[i] != uint32_t(slot.owner + 1))) {
+			switch_ray_cut(slot.owner, fallback_blas[slot.owner], ray_offsets[slot.owner]);
+			rd->free_rid(slot.blas);
+			slot = RaySlot();
+			ray_drops++;
+		}
+	}
+	if (pressure || !(feature_mask & 2048)) {
+		return;
+	}
+	for (int i = 0; i < ray_slots.size(); i++) {
+		RaySlot &slot = ray_slots.write[i];
+		int id = int(requested_cuts[i]) - 1;
+		if (slot.owner >= 0 || id < 0 || id >= starts.size() || ray_cuts[id].is_empty()) {
+			continue;
+		}
+		bool complete = true;
+		for (int page : ray_cuts[id]) {
+			const DiskPage &entry = archive[page];
+			if (entry.raw.is_empty()) {
+				complete = false;
+				if (!r_keep[page] && task < 0 && reads.size() < 128) {
+					reads.push_back({ page, entry.offset, entry.length, uint32_t(table[page].count * sizeof(Triangle)), {} });
+				}
+			}
+			r_keep.write[page] = 1;
+		}
+		if (!complete) {
+			continue;
+		}
+		Vector<Triangle> detail;
+		for (int page : ray_cuts[id]) {
+			int start = detail.size();
+			detail.resize(start + table[page].count);
+			memcpy(detail.ptrw() + start, archive[page].raw.ptr(), table[page].count * sizeof(Triangle));
+		}
+		// The fixed cut owns the lighting charts. Map each new face to
+		// a chart by source order. This approximates indirect radiance only.
+		for (int j = 0; j < detail.size(); j++) {
+			const Triangle &proxy = leaves[starts[id] + uint64_t(j) * source_count(id) / detail.size()];
+			detail.write[j].uv[1].z = proxy.uv[1].z;
+			detail.write[j].uv[1].w = proxy.uv[1].w;
+		}
+		uint32_t base = i * ray_stride;
+		RD::AccelerationStructureGeometry geom;
+		geom.flags = RD::ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT;
+		geom.vertex_buffer = ray_detail;
+		geom.vertex_format = RD::DATA_FORMAT_R32G32B32_SFLOAT;
+		geom.vertex_stride = sizeof(F4);
+		geom.vertex_count = ray_slots.size() * ray_stride * 8;
+		geom.index_buffer = ray_indices;
+		geom.index_count = detail.size() * 3;
+		geom.index_offset = base * 3 * sizeof(uint32_t);
+		ERR_FAIL_COND(rd->buffer_update(ray_detail, base * sizeof(Triangle), detail.size() * sizeof(Triangle), detail.ptr()) != OK);
+		RID blas = rd->blas_create(Span<RD::AccelerationStructureGeometry>(&geom, 1), RD::ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT);
+		ERR_FAIL_COND(blas.is_null());
+		if (rd->blas_build(blas) != OK) {
+			rd->free_rid(blas);
+			return;
+		}
+		slot.blas = blas;
+		slot.owner = id;
+		switch_ray_cut(id, blas, 0x800000u + base);
+		ray_builds++;
+		return; // Bound new BLAS work to one archive surface per frame.
+	}
+}
+
 void ClusterRendererRD::stream() {
 	if (task >= 0 && WorkerThreadPool::get_singleton()->is_task_completed(task)) {
 		finish_reads();
@@ -1490,6 +1643,7 @@ void ClusterRendererRD::stream() {
 			used += table[child].count;
 		}
 	}
+	stream_rays(keep_page);
 	// Keep a second, CPU-only working set of recently evicted immutable pages.
 	// Never pin GPU slots or charge the fallback roots against this cache.
 	Vector<uint64_t> cold_pages;
@@ -1831,7 +1985,7 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 			geom.vertex_buffer = rd->vertex_buffer_create(geom.vertex_count * sizeof(F4), {},
 					RD::BUFFER_CREATION_AS_STORAGE_BIT | RD::BUFFER_CREATION_DEVICE_ADDRESS_BIT | RD::BUFFER_CREATION_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT);
 			ERR_FAIL_COND_V(geom.vertex_buffer.is_null(), RID());
-			RID next = rd->blas_create(Span<RD::AccelerationStructureGeometry>(&geom, 1), RD::ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT);
+			RID next = rd->blas_create(Span<RD::AccelerationStructureGeometry>(&geom, 1), RD::ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT | RD::ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT);
 			if (next.is_null()) {
 				rd->free_rid(geom.vertex_buffer);
 				return RID();
@@ -1904,7 +2058,7 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 	view.probe_width = (width + 7) / 8;
 	view.surfaces = fixed_faces + live_count;
 	view.frame = frame++;
-	view.light.w = feature_mask;
+	view.light.w = ray_slots.is_empty() ? (feature_mask & ~2048u) : feature_mask;
 	view.mode = 10;
 	view.surfaces = split_limit;
 	compute(select, view, view.clusters * 64);
@@ -2070,6 +2224,14 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 	}
 	view.mode = CLAMP(p_mode, 1, 3);
 	compute(lighting, view, width * height);
+	if (!ray_slots.is_empty() && frame % 8 == 0) {
+		Push plan = view;
+		plan.mode = 14;
+		plan.surfaces = starts.size();
+		plan.base_pages = pressure || !(feature_mask & 2048) ? 0 : ray_slots.size();
+		compute(lighting, plan, 1);
+		rd->buffer_get_data_async(ray_scores, callable_mp(this, &ClusterRendererRD::ray_feedback).bind(int64_t(generation), int64_t(frame)), 0, ray_slots.size() * 4);
+	}
 	if (!tiles.is_empty()) {
 		rd->buffer_get_data_async(tile_requests, callable_mp(this, &ClusterRendererRD::texture_feedback).bind(int64_t(tile_epoch)), 0, tiles.size() * 4);
 	}
@@ -2081,7 +2243,12 @@ PackedInt32Array ClusterRendererRD::counters() {
 	PackedByteArray bytes = RD::get_singleton()->buffer_get_data(commands);
 	PackedInt32Array stats;
 	ERR_FAIL_COND_V(bytes.size() != 224, stats);
-	stats.resize(122);
+	stats.resize(127);
+	stats.write[122] = ray_plans;
+	stats.write[123] = ray_builds;
+	stats.write[124] = ray_drops;
+	stats.write[125] = ray_slots.size();
+	stats.write[126] = ray_stride;
 	stats.write[120] = MAX(1u, fixed_faces) * 3 * sizeof(uint32_t);
 	stats.write[121] = width * height * 8;
 	stats.write[116] = heap_budget_mb;
@@ -2186,6 +2353,16 @@ PackedInt32Array ClusterRendererRD::counters() {
 
 void ClusterRendererRD::release() {
 	finish_reads();
+	for (const RaySlot &slot : ray_slots) {
+		if (slot.blas.is_valid()) {
+			RD::get_singleton()->free_rid(slot.blas);
+		}
+	}
+	ray_slots.clear();
+	ray_cuts.clear();
+	fallback_blas.clear();
+	requested_cuts.clear();
+	ray_builds = ray_drops = ray_plans = ray_stride = ray_stamp = 0;
 	finish_texture_jobs(true);
 	baked_maps = discarded_maps = async_batches = 0;
 	patch_builds = 0;

@@ -756,7 +756,10 @@ struct WorldProbe { vec4 anchor; vec4 lobe[6]; };
 layout(std430,binding=22) buffer RadianceVolume { WorldProbe volume[]; };
 layout(std430,binding=24) readonly buffer LiveGeometry { Triangle live_faces[]; };
 layout(std430,binding=25) buffer LiveCards { vec4 cards[]; };
+layout(std430,binding=26) readonly buffer RayDetail { Triangle fine_faces[]; };
+layout(std430,binding=27) buffer RayDemand { uint owners[16]; uint score[]; };
 Triangle ray_face(uint idx) {
+	if(idx>=0x800000u) return fine_faces[idx-0x800000u];
 	if(idx<v.clusters) return tri[idx];
 	return live_faces[idx-v.clusters];
 }
@@ -996,7 +999,15 @@ int query_hit(vec3 o, vec3 d, float tmax, out float distance_to_hit) {
 		distance_to_hit=rayQueryGetIntersectionTEXT(q,true);
 		hit_instance=rayQueryGetIntersectionInstanceIdEXT(q,true);
 		hit_bary=rayQueryGetIntersectionBarycentricsEXT(q,true);
-		return rayQueryGetIntersectionPrimitiveIndexEXT(q,true)+rayQueryGetIntersectionInstanceCustomIndexEXT(q,true);
+		uint face=rayQueryGetIntersectionPrimitiveIndexEXT(q,true)+rayQueryGetIntersectionInstanceCustomIndexEXT(q,true);
+		// Sample secondary rays only. Baking the entire surface cache must
+		// not perpetually request all off-screen geometry.
+		if((uint(v.light.w)&2048u)!=0u && (v.mode==1u || v.mode==4u || v.mode==7u) &&
+				((gl_GlobalInvocationID.x+v.frame)&15u)==0u && (face<v.clusters || face>=0x800000u)) {
+			uint source=uint(ray_face(face).p[0].w);
+			if(source<uint(score.length())) atomicAdd(score[source],1u);
+		}
+		return int(face);
 	}
 	return -1;
 }
@@ -1340,7 +1351,7 @@ vec3 shade_hit(uint object_id,Triangle surface,Material material,vec2 bary,vec3 
 // Static cards use two contiguous banks. Dynamic cards interleave banks
 // per texel so a patch can invalidate its history during subdivision.
 vec4 read_card(uint face,uint index,uint bank) {
-	if(face<v.clusters) return cache[bank+index];
+	if(face<v.clusters || face>=0x800000u) return cache[bank+index];
 	return cards[index*2u+uint(bank!=0u)];
 }
 void write_card(uint face,uint index,uint bank,vec4 value) {
@@ -1425,6 +1436,44 @@ void main() {
 	uint i=gl_GlobalInvocationID.x;
 	uint slot=(v.frame&1u)*uint(v.power.w);
 	uint prev=uint(v.power.w)-slot;
+	if(v.mode==14u) {
+		// Rank hot surfaces, keeping existing leases on ties. Only the
+		// final slot IDs cross back to the render thread.
+		if(i!=0u) return;
+		uint best[16], rank[16];
+		for(uint k=0u;k<16u;k++) { best[k]=0u; rank[k]=0u; }
+		for(uint id=0u;id<v.surfaces;id++) {
+			uint raw=score[id];
+			uint hits=raw&0x7fffffffu;
+			bool eligible=(raw&0x80000000u)!=0u;
+			score[id]=eligible ? 0x80000000u|(hits>>1u) : 0u;
+			if(!eligible || hits==0u) continue;
+			uint name=id+1u;
+			for(uint k=0u;k<v.base_pages;k++) {
+				if(owners[k]==name) hits+=hits/4u;
+			}
+			for(uint k=0u;k<v.base_pages;k++) {
+				if(hits>rank[k]) {
+					uint h=rank[k], b=best[k];
+					rank[k]=hits; best[k]=name; hits=h; name=b;
+				}
+			}
+		}
+		for(uint k=0u;k<16u;k++) {
+			bool keep=false;
+			for(uint j=0u;j<v.base_pages;j++) {
+				if(owners[k]!=0u && owners[k]==best[j]) { keep=true; best[j]=0u; }
+			}
+			if(!keep) owners[k]=0u;
+		}
+		for(uint k=0u;k<v.base_pages;k++) {
+			if(owners[k]!=0u) continue;
+			for(uint j=0u;j<v.base_pages;j++) {
+				if(best[j]!=0u) { owners[k]=best[j]; best[j]=0u; break; }
+			}
+		}
+		return;
+	}
 	if(v.mode==9u || v.mode==10u) { update_world(i,slot); return; }
 	if(v.mode==11u) {
 		uint light=i/tiles_per_frame, rank=i%tiles_per_frame;

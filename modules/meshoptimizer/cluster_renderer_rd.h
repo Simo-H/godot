@@ -263,6 +263,20 @@ class ClusterRendererRD : public RefCounted {
 	void feedback(PackedByteArray p_bytes, int64_t p_generation);
 	void stream();
 	void update_pressure();
+	// Additional complete cuts for frequently hit rigid archive surfaces.
+	struct RaySlot {
+		int owner = -1;
+		RID blas;
+	};
+	Vector<RaySlot> ray_slots;
+	Vector<Vector<int>> ray_cuts;
+	Vector<RID> fallback_blas;
+	Vector<uint32_t> requested_cuts;
+	RID ray_detail, ray_scores, ray_indices;
+	uint32_t ray_stride = 0, ray_builds = 0, ray_drops = 0, ray_plans = 0, ray_stamp = 0;
+	void ray_feedback(PackedByteArray p_bytes, int64_t p_generation, int64_t p_frame);
+	void stream_rays(Vector<uint8_t> &r_keep);
+	void switch_ray_cut(int p_source, RID p_blas, uint32_t p_offset);
 	uint32_t configured_slots = 0, headroom_mb = 0, heap_budget_mb = 0, transitions = 0;
 	bool pressure = false, budget_supported = false, budget_checked = false;
 	void draw(const Push &p_view, bool p_first);
@@ -316,7 +330,7 @@ public:
 	void set_texture(int p_id, const Ref<Image> &p_image);
 	void set_budget(int p_triangles);
 	void set_live_budget(int p_triangles, int p_split, int p_retention);
-	void set_features(int p_mask) { feature_mask = p_mask & 2047; }
+	void set_features(int p_mask) { feature_mask = p_mask & 4095; }
 	RID get_depth() const { return ready ? depth_out : RID(); }
 	void set_material(int p_id, Color p_color, Color p_emission, float p_roughness);
 	void set_offset(int p_id, Vector3 p_offset);

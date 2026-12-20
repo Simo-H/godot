@@ -178,6 +178,8 @@ var last_stats := PackedInt32Array()
 @export var extra_lights: Array[Light3D] = []
 ## Compressed disk pages and a coarse ray proxy. Skeletons and morphs can stream.
 @export var out_of_core := false
+## Promote frequently hit rigid archive meshes to a finer ray cut.
+@export var stream_ray_geometry := false
 ## Write HDR color, reversed depth and motion during Forward+ composition.
 @export var native_composition := true
 ## Shared 64x64 albedo, normal and ORM tile slots. Zero keeps resident textures.
@@ -911,7 +913,7 @@ func _prepare():
 	scene_builds+=1
 	_gpu = ClassDB.instantiate("ClusterRendererRD")
 	var features := 7 | (128 if extra_gi_bounce else 0) | (8 if virtual_sun_shadows or virtual_local_shadows else 0) | (16 if adaptive_probes or world_radiance else 0) | (32 if world_radiance else 0)
-	features |= (256 if adaptive_residency else 0) | (512 if fast_lighting and not inspect_frame else 0) | (1024 if low_memory else 0)
+	features |= (2048 if stream_ray_geometry and out_of_core else 0) | (256 if adaptive_residency else 0) | (512 if fast_lighting and not inspect_frame else 0) | (1024 if low_memory else 0)
 	_gpu.set_features(features)
 	if not _gpu.set_shadow_capacity(shadow_pages):
 		push_warning("Shadow capacity must be a power of two from 256 to 8192.")
@@ -1473,4 +1475,7 @@ func _exit_tree():
 	_color.texture_rd_rid = RID()
 	_depth.texture_rd_rid = RID()
 	if _gpu:
-		RenderingServer.call_on_render_thread(_gpu.release)
+		# Queued method callables do not retain their target. Capture the
+		# renderer through the last submitted frame and the release command.
+		var renderer := _gpu
+		RenderingServer.call_on_render_thread(func(): renderer.release())
