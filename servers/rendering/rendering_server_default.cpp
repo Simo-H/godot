@@ -264,6 +264,7 @@ void RenderingServerDefault::_finish() {
 		free_rid(test_cube);
 	}
 
+	RendererSceneCull::singleton->release_remaining_instances();
 	RSG::canvas->finalize();
 	memdelete(RSG::canvas);
 	RSG::rasterizer->finalize();

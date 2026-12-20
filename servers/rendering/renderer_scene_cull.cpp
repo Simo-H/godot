@@ -4554,6 +4554,21 @@ RendererSceneCull::RendererSceneCull() {
 	light_culler->set_light_culling_active(tighter_caster_culling);
 }
 
+void RendererSceneCull::release_remaining_instances() {
+	// A detached scene node or unfreed server RID can outlive SceneTree.
+	// Release geometry caches while the rendering backend and its storage
+	// still exist, rather than destructing them from the RID owner later.
+	const LocalVector<RID> remaining = instance_owner.get_owned_list();
+	if (!remaining.is_empty()) {
+		WARN_PRINT(vformat("Releasing %d outstanding rendering instances during shutdown.", remaining.size()));
+		for (RID rid : remaining) {
+			if (instance_owner.owns(rid)) {
+				free(rid);
+			}
+		}
+	}
+}
+
 RendererSceneCull::~RendererSceneCull() {
 	instance_cull_result.reset();
 	instance_shadow_cull_result.reset();

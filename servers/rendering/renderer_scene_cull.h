@@ -1407,6 +1407,7 @@ public:
 	bool free(RID p_rid);
 
 	void set_scene_render(RendererSceneRender *p_scene_render);
+	void release_remaining_instances();
 
 	virtual void update_visibility_notifiers();
 
