@@ -163,8 +163,10 @@ void main() {
 		float r=page.sphere.w*instance_data.axis[0].w;
 		vec2 slope=screen_size()*(0.5/v.eye.w);
 		bool inside=local.z+r>=0.05 && all(lessThanEqual(abs(local.xy),local.z*slope+r*sqrt(1.0+slope*slope)));
-		bool big=r>0.36*local.z;
-		if(inside && ((v.mode==10u)==big)) {
+		// Sparse overlays submit a single list. Depth testing resolves
+		// occlusion without a separate occluder pass or hierarchy.
+		bool big=v.mode==12u || r>0.36*local.z;
+		if(inside && ((v.mode!=11u)==big)) {
 			bool needed=true;
 			for(int a=page.parent;a>=0;a=pages[a].parent) {
 				if(!refine(pages[a])) { needed=false; break; }
@@ -195,7 +197,7 @@ void main() {
 	for(uint j=lane;j<page.count;j+=64u) {
 		uint t=page.first+j;
 		if(id>=v.base_pages) {
-			ids[atomicAdd(args[v.mode==10u?12:16],3u)/3u]=page.source+j;
+			ids[atomicAdd(args[v.mode==11u?16:12],3u)/3u]=page.source+j;
 		} else if((uint(v.light.w)&2u)!=0u && small(t,instance_data)) {
 			// Both culling phases append to the same queue. The physical
 			// page pool bounds the dispatch to at most 15625 groups.
@@ -203,7 +205,7 @@ void main() {
 			tiny[index]=t;
 			if((index&63u)==0u) atomicAdd(micro_groups,1u);
 		} else {
-			ids[atomicAdd(args[v.mode==10u?12:16],3u)/3u]=t;
+			ids[atomicAdd(args[v.mode==11u?16:12],3u)/3u]=t;
 		}
 	}
 }

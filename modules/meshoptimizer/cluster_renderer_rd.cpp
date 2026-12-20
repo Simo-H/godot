@@ -2355,20 +2355,31 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 	view.frame = frame++;
 	view.light.w = ray_slots.is_empty() ? (feature_mask & ~2048u) : feature_mask;
 	if (!same_visibility) {
-		view.mode = 10;
+		// Preserve the two-phase occlusion path for dense scenes and
+		// geometry requiring the phase-10 tessellation scheduler.
+		constexpr uint32_t native_overlay = 16384 | 4096 | 512;
+		// Count the draw aliases of rigid instances as well as resident pages.
+		const uint64_t draw_faces = uint64_t(resident) + (live_draw_base() - capacity);
+		const bool single_pass = (feature_mask & native_overlay) == native_overlay && p_mode == 1 &&
+				patches.is_empty() && bones.is_empty() && draw_faces * 2 <= uint64_t(width) * height;
+		single_pass_frames += single_pass;
+		visibility_draws += single_pass ? 1 : 2;
+		view.mode = single_pass ? 12 : 10;
 		view.surfaces = split_limit;
 		compute(select, view, view.clusters * 64);
 		draw(view, true);
-		if (feature_mask & 1) {
+		if (!single_pass && (feature_mask & 1)) {
 			for (int level = 0; level < 5; level++) {
 				uint32_t side = 4u << level;
 				view.mode = level;
 				compute(reduce, view, ((width + side - 1) / side) * ((height + side - 1) / side));
 			}
 		}
-		view.mode = 11;
-		compute(select, view, view.clusters * 64);
-		draw(view, false);
+		if (!single_pass) {
+			view.mode = 11;
+			compute(select, view, view.clusters * 64);
+			draw(view, false);
+		}
 	}
 	view.surfaces = fixed_faces + live_count;
 	if (needs_detail && frame && (plan_dirty || plan_camera != p_camera || plan_fov != p_fov)) {
@@ -2582,7 +2593,9 @@ PackedInt32Array ClusterRendererRD::counters() {
 	PackedByteArray bytes = RD::get_singleton()->buffer_get_data(commands);
 	PackedInt32Array stats;
 	ERR_FAIL_COND_V(bytes.size() != 224, stats);
-	stats.resize(132);
+	stats.resize(134);
+	stats.write[132] = single_pass_frames;
+	stats.write[133] = visibility_draws;
 	stats.write[130] = frame;
 	stats.write[131] = -1;
 	if ((feature_mask & 16896) == 16896) {
@@ -2772,6 +2785,7 @@ void ClusterRendererRD::release() {
 	moved = false;
 	ready = false;
 	frame = projected_frames = reused_visibility = steady_frames = stable_cards = reuse_age = reused_frames = render_calls = 0;
+	single_pass_frames = visibility_draws = 0;
 	static_dirty = true;
 }
 

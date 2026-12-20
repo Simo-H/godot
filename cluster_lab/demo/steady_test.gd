@@ -138,8 +138,16 @@ func check_overlay(size: Vector2i) -> bool:
 		var check := ClusterRendererRD.new()
 		check.set_features(7 | 512 | 4096 | extra)
 		var panel := QuadMesh.new()
-		panel.size = Vector2(1, 1)
+		panel.size = Vector2(2.1, 1.65)
 		check.add_mesh(panel, Transform3D.IDENTITY, Color.WHITE, Color.BLACK, 0.7)
+		# Exercise both old visibility lists. A hidden small quad must lose
+		# the depth test, while the exposed one must survive the merge.
+		var detail := QuadMesh.new()
+		detail.size = Vector2(0.4, 0.4)
+		check.add_mesh(detail, Transform3D(Basis.IDENTITY, Vector3(0, 0, -0.5)), Color.BLUE, Color.BLACK, 0.7)
+		var source := check.add_mesh(detail, Transform3D(Basis.IDENTITY, Vector3(1.4, 0, 0)), Color.RED, Color.BLACK, 0.7)
+		var copy := check.add_instances(source, [Transform3D(Basis.IDENTITY, Vector3(-2.8, 0, 0))])
+		matches = matches and copy >= 0
 		if not check.initialize(size):
 			check.release()
 			matches = false
@@ -156,6 +164,10 @@ func check_overlay(size: Vector2i) -> bool:
 				lit = lit or pixels.decode_half(8 * ((size.y >> 1) * size.x + (size.x >> 1))) > 0
 			else:
 				matches = matches and pixels == reference.pop_front()
+		var stats := check.counters()
+		var passes := 2 if extra == 0 else 1
+		print("STEADY visibility draws=", stats[133], " single_pass=", stats[132])
+		matches = matches and stats[133] == 5 * passes and stats[132] == (0 if extra == 0 else 5)
 		check.release()
 	rd.free_rid(color)
 	rd.free_rid(depth)

@@ -224,6 +224,7 @@ class ClusterRendererRD : public RefCounted {
 	Color static_power;
 	float static_fov = 0, static_error = 0;
 	uint32_t static_features = 0, steady_frames = 0, stable_cards = 0, reuse_age = 0, reused_frames = 0, reused_visibility = 0, render_calls = 0;
+	uint32_t single_pass_frames = 0, visibility_draws = 0;
 	bool static_dirty = true;
 	Vector<F4> morphs;
 	Vector<float> morph_radius;
