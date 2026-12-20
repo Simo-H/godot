@@ -88,7 +88,11 @@ void VirtualMesh3D::rebuild() {
 		return;
 	}
 	ERR_FAIL_COND_MSG(source->get_surface_count() != 1 || source->surface_get_primitive_type(0) != Mesh::PRIMITIVE_TRIANGLES || source->get_blend_shape_count(), "VirtualMesh3D requires one static triangle surface.");
-	arrays = source->surface_get_arrays(0);
+	build_arrays(source->surface_get_arrays(0));
+}
+
+void VirtualMesh3D::build_arrays(const Array &p_arrays) {
+	arrays = p_arrays;
 	ERR_FAIL_COND(arrays.size() != Mesh::ARRAY_MAX || arrays[Mesh::ARRAY_VERTEX].get_type() != Variant::PACKED_VECTOR3_ARRAY);
 	for (int slot = Mesh::ARRAY_CUSTOM0; slot < Mesh::ARRAY_INDEX; slot++) {
 		ERR_FAIL_COND_MSG(arrays[slot].get_type() != Variant::NIL, "Custom channels and skinning are unsupported.");

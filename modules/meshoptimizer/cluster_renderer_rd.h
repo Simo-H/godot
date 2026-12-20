@@ -1,9 +1,11 @@
 #pragma once
 
 #include "core/io/image.h"
+#include "core/object/worker_thread_pool.h"
 #include "core/io/file_access.h"
 #include "scene/resources/mesh.h"
 #include "servers/rendering/rendering_device.h"
+#include "servers/rendering/renderer_rd/pipeline_deferred_rd.h"
 
 // Scene preparation runs before initialize(). All RD calls run on the render thread.
 class ClusterRendererRD : public RefCounted {
@@ -36,6 +38,8 @@ class ClusterRendererRD : public RefCounted {
 	};
 	struct Pass {
 		RID shader, pipeline, bindings;
+		Vector<uint8_t> bytecode;
+		String variant;
 		Vector<RID> inputs;
 	};
 	struct DiskPage {
@@ -261,13 +265,22 @@ class ClusterRendererRD : public RefCounted {
 	Vector<RID> resources;
 	RID triangles, metadata, material_buffer, commands, visible, cache, world, gbuffer, framebuffer, output;
 	Pass select, raster, lighting, reduce, tiny;
-	RID raster_pages, requests, pyramid, micro_ids, lighting_queue, lit_blocks, winners, albedo, depth_out;
+	RID raster_pages, requests, pyramid, micro_ids, micro_queue, lighting_queue, lit_blocks, winners, albedo, depth_out;
 	Vector<Cluster> table;
 	Vector<uint32_t> wanted;
 	bool stream_dirty = true, tile_demand_dirty = true;
 	uint32_t stream_policy = 0;
 	Vector<uint32_t> pixels;
+	// Scene-thread only. The rendering thread receives value deltas, never Nodes.
+	struct RigidWatch {
+		ObjectID node;
+		int id = 0;
+		Transform3D origin, delta;
+		bool visible = true;
+	};
+	Vector<RigidWatch> rigid_watch;
 	Vector<ObjectID> texture_ids;
+	HashMap<ObjectID, int> static_maps[2];
 	Vector<Ref<Image>> images;
 	uint32_t budget = 100000, capacity = 0, generation = 0, feature_mask = 7;
 	uint32_t uploads = 0, evictions = 0, resident = 0;
@@ -293,7 +306,19 @@ class ClusterRendererRD : public RefCounted {
 	void draw(const Push &p_view, bool p_first);
 	uint32_t frame = 0, width = 0, height = 0, card_texels = 0;
 	bool ready = false;
+	struct LightingPipeline : public PipelineDeferredRD {
+		bool pending() const {
+			return task != WorkerThreadPool::INVALID_TASK_ID && !WorkerThreadPool::get_singleton()->is_task_completed(task);
+		}
+	};
+	LightingPipeline pending_lighting;
+	bool deferred_lighting = false;
+	int startup_phase = 0;
+	RID startup_aliases, startup_depth, startup_diffuse, startup_specular;
+	bool allocate_scene(Vector2i p_resolution);
+	bool initialize_pass(int p_phase);
 	RID keep(RID p_id);
+	bool compile_pass(Pass &p_pass, const char *p_code, const char *p_fragment = nullptr);
 	bool setup_pass(Pass &p_pass, const char *p_code, const Vector<RID> &p_inputs, const char *p_fragment = nullptr);
 	void compute(const Pass &p_pass, const Push &p_push, uint32_t p_count, bool p_compact = false);
 
@@ -328,7 +353,12 @@ public:
 	bool set_skin(int p_id, const PackedInt32Array &p_indices, const PackedFloat32Array &p_weights, int p_bones);
 	bool load_archive(const String &p_path);
 	bool save_archive(const String &p_path);
+	void watch_rigid_instance(int p_id, Object *p_node, Transform3D p_origin, Transform3D p_delta);
+	void poll_rigid_instances(uint32_t p_mask, Dictionary p_poses, Dictionary p_visibility);
+	bool prepare_static_shaders();
+	int add_mesh_arrays(const Array &p_arrays, const Transform3D &p_transform, Color p_color, Color p_emission, float p_roughness);
 	int add_mesh(const Ref<Mesh> &p_mesh, const Transform3D &p_transform, Color p_color, Color p_emission, float p_roughness);
+	int initialize_step(Vector2i p_resolution);
 	bool initialize(Vector2i p_resolution);
 	~ClusterRendererRD() { finish_reads(); finish_texture_jobs(true); }
 	void set_out_of_core(bool p_enabled);
@@ -341,7 +371,7 @@ public:
 	void set_texture(int p_id, const Ref<Image> &p_image);
 	void set_budget(int p_triangles);
 	void set_live_budget(int p_triangles, int p_split, int p_retention);
-	void set_features(int p_mask) { feature_mask = p_mask & 16383; }
+	void set_features(int p_mask) { feature_mask = p_mask & 32767; }
 	RID get_depth() const { return ready ? depth_out : RID(); }
 	void set_material(int p_id, Color p_color, Color p_emission, float p_roughness);
 	void set_offset(int p_id, Vector3 p_offset);

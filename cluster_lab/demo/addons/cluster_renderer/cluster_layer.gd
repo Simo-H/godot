@@ -839,6 +839,7 @@ func _begin_refresh():
 	if not is_inside_tree():
 		return
 	_retiring=true
+	_stop_builder()
 	set_process(false)
 	_show_cluster(false)
 	_detach()
@@ -920,18 +921,72 @@ func _read_map(texture: Texture2D) -> Image:
 		return null
 	return image
 
+func _snapshot(texture: Texture2D) -> Image:
+	if not texture:
+		return null
+	if not _images.has(texture):
+		_images[texture]=texture.get_image()
+	return _images[texture]
+
 func _map(id: int, channel: int, texture: Texture2D):
-	var image := texture.get_image()
+	var image := _snapshot(texture)
 	if image and (virtual_texture_slots==0 or not _gpu.set_virtual_map(id,channel,image,virtual_texture_slots)):
 		_gpu.set_map(id,channel,image)
+
+## Prepare opaque rigid layers from immutable snapshots while Forward+ keeps drawing.
+@export var background_registration := true
+var _watch_rigid := false
+var _builder: Thread
+var _build_epoch := 0
+
+class RigidBuild extends RefCounted:
+	var surfaces := []
+	func run(renderer: RefCounted, slots: int) -> bool:
+		for id in surfaces.size():
+			var data: Array=surfaces[id]
+			if renderer.add_mesh_arrays(data[0],data[1],data[2],data[3],data[4])!=id:
+				return false
+			renderer.set_surface(id,data[5],data[6],data[7],data[8])
+			for channel in 2:
+				var image: Image=data[9+channel]
+				if image and (slots==0 or not renderer.set_virtual_map(id,channel,image,slots)):
+					renderer.set_map(id,channel,image)
+			var albedo: Image=data[11]
+			if albedo and (slots==0 or not renderer.set_virtual_texture(id,albedo,slots)):
+				renderer.set_texture(id,albedo)
+			surfaces[id]=null
+		return renderer.prepare_static_shaders()
+
+func _can_snapshot(nodes: Array) -> bool:
+	if not background_registration or not preserve_scene_materials or automatic_scene or not ray_sources.is_empty() or not _ray_shaders.is_empty() or not _gpu.has_method("poll_rigid_instances"):
+		return false
+	for node in nodes:
+		if not is_instance_valid(node) or not node.mesh or node.skin or node.get_blend_shape_count() or node.mesh.get_surface_count()!=1:
+			return false
+		if node.mesh is ArrayMesh and node.mesh.surface_get_format(0)&Mesh.ARRAY_FORMAT_BONES:
+			return false
+		var mat: Material=_ray_materials.get(node,{}).get(0,node.get_active_material(0))
+		if mat and (not mat is BaseMaterial3D or mat.transparency!=BaseMaterial3D.TRANSPARENCY_DISABLED or mat.has_meta("cluster_ray_height") or mat.has_meta("cluster_graph")):
+			return false
+	return true
+
+func _stop_builder():
+	_build_epoch+=1
+	if _builder and _builder.is_started():
+		_builder.wait_to_finish()
+	_builder=null
 
 func _prepare():
 	if not is_inside_tree():
 		return
 	refined_ray_faces=0
 	scene_builds+=1
+	_watch_rigid=false
 	_gpu = ClassDB.instantiate("ClusterRendererRD")
 	var features := 7 | (128 if extra_gi_bounce else 0) | (8 if virtual_sun_shadows or virtual_local_shadows else 0) | (16 if adaptive_probes or world_radiance else 0) | (32 if world_radiance else 0)
+	# Native indirect composition only consumes HDR. Forward+ owns display conversion.
+	if preserve_scene_materials and fast_lighting and not inspect_frame:
+		features |= 16384
 	features |= (8192 if preserve_scene_materials and reproject_indirect else 0) | (4096 if preserve_scene_materials else 0) | (2048 if stream_ray_geometry and out_of_core else 0) | (256 if adaptive_residency else 0) | (512 if fast_lighting and not inspect_frame else 0) | (1024 if low_memory else 0)
 	_gpu.set_features(features)
 	if not _gpu.set_shadow_capacity(shadow_pages):
@@ -986,7 +1041,15 @@ func _prepare():
 			_instances.append([null,Transform3D.IDENTITY,0,[id],false,false,null,null,null,true,0])
 			_last_poses.append(Transform3D.IDENTITY)
 	var batches := {}
+	var job := RigidBuild.new() if _can_snapshot(candidates) else null
+	var epoch := _build_epoch
+	var deadline := Time.get_ticks_usec()+3000
 	for node in candidates:
+		if job and Time.get_ticks_usec()>=deadline:
+			await get_tree().process_frame
+			if not is_inside_tree() or epoch!=_build_epoch:
+				return
+			deadline=Time.get_ticks_usec()+3000
 		if not is_instance_valid(node) or not node.is_inside_tree() or node.mesh == null or (not node.is_visible_in_tree() and not _known_meshes.has(node.get_instance_id())):
 			continue
 		# Route tagged scene-authored surfaces through the same allocator
@@ -1049,7 +1112,7 @@ func _prepare():
 			if mesh is BoxMesh and mesh.subdivide_width==0 and mesh.subdivide_height==0 and mesh.subdivide_depth==0:
 				batch_key=["box",material]
 				scale_basis.basis=Basis.from_scale(mesh.size)
-			elif mesh.surface_get_arrays(0)[Mesh.ARRAY_VERTEX].size()<=384:
+			elif (mesh.surface_get_array_len(0) if mesh is ArrayMesh else mesh.surface_get_arrays(0)[Mesh.ARRAY_VERTEX].size())<=384:
 				var elements = mesh.surface_get_arrays(0)[Mesh.ARRAY_INDEX]
 				if elements==null or elements.size()<=1152:
 					batch_key=[mesh,material]
@@ -1073,10 +1136,19 @@ func _prepare():
 				if not is_same(refined,channels):
 					refined_ray_faces+=int(refined[Mesh.ARRAY_INDEX].size()/3)
 					channels=refined
-			subset.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,channels)
 			var glow := Color.BLACK
 			if m and m.emission_enabled:
 				glow = m.emission.srgb_to_linear()*m.emission_energy_multiplier
+			if job:
+				var orm_image: Image=_snapshot(m.orm_texture) if m is ORMMaterial3D else null
+				var normal_image: Image=_snapshot(m.normal_texture) if m and m.normal_enabled else null
+				ids.append(job.surfaces.size())
+				job.surfaces.append([channels,node.global_transform,m.albedo_color.srgb_to_linear() if m else Color.WHITE,glow,
+						m.roughness if m else 0.8,1.0 if orm_image else (m.metallic if m else 0.0),
+						m.metallic_specular if m else 0.5,m.clearcoat if m and m.clearcoat_enabled else 0.0,m.normal_scale if m else 1.0,
+						orm_image,normal_image,_snapshot(m.albedo_texture) if m else null])
+				continue
+			subset.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,channels)
 			var id: int = _gpu.add_mesh(subset,node.global_transform,m.albedo_color.srgb_to_linear() if m else Color.WHITE,glow,m.roughness if m else 0.8)
 			if id < 0:
 				push_warning("Cluster setup failed. Retaining ordinary meshes.")
@@ -1165,6 +1237,28 @@ func _prepare():
 			batches[batch_key]={"id":ids[0],"copies":[],"basis":node.global_transform*scale_basis}
 		_instances.append([node,node.global_transform,node.layers,ids,morph,skinned,rig,skin,binds,proxy_only,node.cast_shadow])
 		_last_poses.append(Transform3D.IDENTITY)
+	if job:
+		_images.clear()
+		_builder=Thread.new()
+		if _builder.start(job.run.bind(_gpu,virtual_texture_slots))!=OK:
+			push_warning("Cannot start cluster build. Keeping original meshes.")
+			return
+		while _builder.is_alive():
+			await get_tree().process_frame
+			if not is_inside_tree() or epoch!=_build_epoch:
+				return
+		var success: bool=_builder.wait_to_finish()
+		_builder=null
+		if not success:
+			push_warning("Background cluster build failed. Keeping original meshes.")
+			return
+		for entry in _instances:
+			if not is_instance_valid(entry[0]) or not entry[0].is_inside_tree():
+				return
+		for batch in batches.values():
+			for item in batch.copies:
+				if not is_instance_valid(item[0]) or not item[0].is_inside_tree():
+					return
 	_gpu.set_features(features)
 	for entry in _instances:
 		if not _pose_copies.has(entry[0]) or not (entry[4] or entry[5]):
@@ -1223,6 +1317,11 @@ func _prepare():
 	_images.clear()
 	if _instances.is_empty():
 		return
+	if job:
+		for i in _instances.size():
+			var entry: Array=_instances[i]
+			_gpu.watch_rigid_instance(entry[3][0],entry[0],entry[1],_last_poses[i])
+		_watch_rigid=true
 	var dims := get_viewport().get_visible_rect().size
 	# Dispatches are bounded by pixel count. Preserve native 2560x1440.
 	var scale := minf(clampf(resolution_scale,0.1,1.0),4096.0/maxf(dims.x,dims.y))
@@ -1255,8 +1354,30 @@ func _prepare():
 	mat.shader = shader
 	_quad.material_override = mat
 	add_child(_quad)
-	RenderingServer.call_on_render_thread(_start)
-	set_process(true)
+	if _watch_rigid and _gpu.has_method("initialize_step"):
+		RenderingServer.call_on_render_thread(_start_step.bind(epoch))
+	else:
+		RenderingServer.call_on_render_thread(_start)
+		set_process(true)
+
+func _start_step(epoch: int):
+	if epoch!=_build_epoch or not RenderingServer.get_rendering_device().has_feature(RenderingDevice.SUPPORTS_RAY_QUERY):
+		return
+	var status: int=_gpu.initialize_step(_resolution)
+	if status<0:
+		return
+	_started=status==1
+	_continue_start.call_deferred(epoch,_started)
+
+func _continue_start(epoch: int, done: bool):
+	if not is_inside_tree() or epoch!=_build_epoch:
+		return
+	if done:
+		set_process(true)
+	else:
+		await get_tree().process_frame
+		if is_inside_tree() and epoch==_build_epoch:
+			RenderingServer.call_on_render_thread(_start_step.bind(epoch))
 
 func _start():
 	var rd := RenderingServer.get_rendering_device()
@@ -1306,7 +1427,10 @@ func _process(_delta):
 	_drain_mesh_queue()
 	var poses: Array[Transform3D] = []
 	var animations := []
-	for entry in _instances:
+	var rigid_changes := {}
+	if _watch_rigid:
+		_gpu.poll_rigid_instances(camera.cull_mask,rigid_changes,_slot_changes)
+	for entry in ([] if _watch_rigid else _instances):
 		if typeof(entry[0])==TYPE_NIL:
 			poses.append(Transform3D.IDENTITY)
 			continue
@@ -1397,7 +1521,7 @@ func _process(_delta):
 		_quad.layers = camera.cull_mask
 		_quad.global_position = camera.global_position
 	_clip_time+=_delta
-	RenderingServer.call_on_render_thread(_render.bind(camera.get_camera_transform(),fov,pixel_error,pos,power,poses,animations,lights,updates,_slot_changes,_clip_time,_uploads,_retired_slots))
+	RenderingServer.call_on_render_thread(_render.bind(camera.get_camera_transform(),fov,pixel_error,pos,power,poses,rigid_changes,animations,lights,updates,_slot_changes,_clip_time,_uploads,_retired_slots))
 	_retired_slots={}
 	_uploads={}
 	_batch_images.clear()
@@ -1405,7 +1529,7 @@ func _process(_delta):
 	if _bound:
 		_show_cluster(true)
 
-func _render(camera: Transform3D, fov: float, error: float, light: Vector3, power: Color, poses: Array[Transform3D], animations: Array, lights: Array, updates: Array, changes: Dictionary, clip_time: float, uploads: Dictionary, retired: Dictionary):
+func _render(camera: Transform3D, fov: float, error: float, light: Vector3, power: Color, poses: Array[Transform3D], rigid_changes: Dictionary, animations: Array, lights: Array, updates: Array, changes: Dictionary, clip_time: float, uploads: Dictionary, retired: Dictionary):
 	if not _started:
 		return
 	_gpu.set_clip_time(clip_time)
@@ -1439,6 +1563,8 @@ func _render(camera: Transform3D, fov: float, error: float, light: Vector3, powe
 		_gpu.set_material(id,u[6],u[7],u[8])
 	for id in changes:
 		_gpu.set_instance_enabled(id,changes[id])
+	for id in rigid_changes:
+		_gpu.set_instance_transform(id,rigid_changes[id])
 	for i in poses.size():
 		if not poses[i].is_equal_approx(_last_poses[i]):
 			for id in _instances[i][3]:
@@ -1488,6 +1614,7 @@ func _detach():
 		_compositor=null
 
 func _exit_tree():
+	_stop_builder()
 	_clear_images()
 	if get_tree().node_added.is_connected(_added):
 		get_tree().node_added.disconnect(_added)

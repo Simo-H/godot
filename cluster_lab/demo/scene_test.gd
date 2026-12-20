@@ -5,9 +5,39 @@ var passed := true
 var testing := OS.get_cmdline_user_args().has("--test")
 
 var original := OS.get_cmdline_user_args().has("--original")
+var waiting_frames := 0
 var original_material: ShaderMaterial
 var fallback := OS.get_cmdline_user_args().has("--fallback")
 var shared := OS.get_cmdline_user_args().has("--shared")
+# Exercise the main-thread delta path without any render-thread dependencies.
+func check_rigid_updates() -> bool:
+	var renderer=ClassDB.instantiate("ClusterRendererRD")
+	var mesh := MeshInstance3D.new()
+	mesh.mesh=BoxMesh.new()
+	add_child(mesh)
+	var id: int=renderer.add_mesh_arrays(mesh.mesh.surface_get_arrays(0),mesh.global_transform,Color.WHITE,Color.BLACK,0.5)
+	if id<0:
+		mesh.free()
+		return false
+	renderer.watch_rigid_instance(id,mesh,mesh.global_transform,Transform3D.IDENTITY)
+	var poses := {}
+	var visibility := {}
+	renderer.poll_rigid_instances(1,poses,visibility)
+	var ok := poses.is_empty() and visibility.is_empty()
+	mesh.position.x=2
+	renderer.poll_rigid_instances(1,poses,visibility)
+	ok=ok and poses.get(id)==mesh.global_transform and visibility.is_empty()
+	poses.clear()
+	renderer.poll_rigid_instances(2,poses,visibility)
+	ok=ok and poses.is_empty() and visibility.get(id)==false
+	visibility.clear()
+	renderer.poll_rigid_instances(1,poses,visibility)
+	ok=ok and visibility.get(id)==true
+	visibility.clear()
+	mesh.free()
+	renderer.poll_rigid_instances(1,poses,visibility)
+	return ok and visibility.get(id)==false
+
 func _ready():
 	if original:
 		$Cluster.preserve_scene_materials = true
@@ -19,7 +49,7 @@ func _ready():
 		$Cluster/Sphere.material_override = original_material
 		var proxy := StandardMaterial3D.new()
 		proxy.albedo_color = Color.BLUE
-		passed = $Cluster.set_indirect_material($Cluster/Sphere,0,proxy)
+		passed = $Cluster.set_indirect_material($Cluster/Sphere,0,proxy) and check_rigid_updates()
 	if shared or not testing:
 		$Cluster.ray_sources.append($NormalBox)
 		$Cluster.share_shadows=true
@@ -29,6 +59,12 @@ func _ready():
 		$Environment.compositor=Compositor.new()
 
 func _process(delta):
+	if testing and original and frame==0 and not $Cluster.is_native():
+		waiting_frames+=1
+		if waiting_frames>=300:
+			push_error("Original-material layer failed to activate")
+			get_tree().quit(1)
+		return
 	time += delta
 	frame += 1
 	if not testing:
@@ -87,10 +123,12 @@ func _input(event):
 
 func read_projection(renderer: RefCounted):
 	var stats: PackedInt32Array = renderer.counters()
-	finish_projection.call_deferred(stats[129])
+	finish_projection.call_deferred(stats[129],stats[130],stats[131])
 
-func finish_projection(projected: int):
-	print("overlay projected=", projected)
-	passed = passed and projected > 0
+func finish_projection(projected: int, refreshes: int, tiles: int):
+	var extent: Vector2i = $Cluster._resolution
+	var total := ceili(float(extent.x * extent.y) / 64.0)
+	print("overlay projected=", projected, " refreshes=", refreshes, " tiles=", tiles, "/", total)
+	passed = passed and projected > 0 and refreshes > 0 and tiles > 0 and tiles < total
 	print("SCENE PASS" if passed else "SCENE FAIL")
 	get_tree().quit(0 if passed else 1)

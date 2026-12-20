@@ -55,7 +55,9 @@ func step(i: int):
 			print("STEADY rigid speed=", speed, " expected=", expected_speed)
 			valid = valid and absf(speed - expected_speed) < 0.0001
 			gpu.release()
-			finish.call_deferred(valid and check_blocks(Vector2i(160, 96)) and check_blocks(Vector2i(161, 91)))
+			for size in [Vector2i(160, 96), Vector2i(161, 91)]:
+				valid = valid and check_blocks(size) and check_overlay(size)
+			finish.call_deferred(valid)
 		return
 	if i % 42 != 0 and i % 42 != 41:
 		return
@@ -114,3 +116,48 @@ func check_blocks(size: Vector2i) -> bool:
 	check.release()
 	print("STEADY blocks ", size, " match=", matches)
 	return matches
+
+# Hold the opaque input fixed at two metres. Compare every HDR component
+# through motion, an empty visibility queue and a return to the same pixels.
+func check_overlay(size: Vector2i) -> bool:
+	var rd := RenderingServer.get_rendering_device()
+	var fmt := RDTextureFormat.new()
+	fmt.width = size.x
+	fmt.height = size.y
+	fmt.format = RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT
+	fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RenderingDevice.TEXTURE_USAGE_CAN_COPY_FROM_BIT | RenderingDevice.TEXTURE_USAGE_CAN_COPY_TO_BIT
+	var color := rd.texture_create(fmt, RDTextureView.new())
+	fmt.format = RenderingDevice.DATA_FORMAT_R32_SFLOAT
+	fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice.TEXTURE_USAGE_CAN_COPY_TO_BIT
+	var depth := rd.texture_create(fmt, RDTextureView.new())
+	rd.texture_clear(depth, Color((100.0 / 2.0 - 1.0) / 999.0, 0, 0), 0, 1, 0, 1)
+	var reference := []
+	var matches := true
+	var lit := false
+	for extra in [0, 16384]:
+		var check := ClusterRendererRD.new()
+		check.set_features(7 | 512 | 4096 | extra)
+		var panel := QuadMesh.new()
+		panel.size = Vector2(1, 1)
+		check.add_mesh(panel, Transform3D.IDENTITY, Color.WHITE, Color.BLACK, 0.7)
+		if not check.initialize(size):
+			check.release()
+			matches = false
+			break
+		for x in [0.0, 0.04, 12.0, 0.04, 0.0]:
+			var cam := Transform3D(Basis.IDENTITY, Vector3(x, 0, 2))
+			check.render(cam, 60, 1, Vector3.ZERO, Color.BLACK, 1)
+			rd.texture_clear(color, Color.BLACK, 0, 1, 0, 1)
+			if not check.composite_scene(color, depth, RID(), size, 0.1, 100.0):
+				matches = false
+			var pixels := rd.texture_get_data(color, 0)
+			if extra == 0:
+				reference.append(pixels)
+				lit = lit or pixels.decode_half(8 * ((size.y >> 1) * size.x + (size.x >> 1))) > 0
+			else:
+				matches = matches and pixels == reference.pop_front()
+		check.release()
+	rd.free_rid(color)
+	rd.free_rid(depth)
+	print("STEADY overlay ", size, " match=", matches, " lit=", lit)
+	return matches and lit

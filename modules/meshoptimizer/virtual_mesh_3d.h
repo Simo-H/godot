@@ -44,6 +44,7 @@ class VirtualMesh3D : public Node3D {
 
 	int build(const int *p_indices, int p_count);
 	void rebuild();
+	void build_arrays(const Array &p_arrays);
 	bool request(int p_id);
 	void select_pages(int p_id, const Vector<Plane> &p_planes, const Transform3D &p_view, float p_scale, bool p_ortho);
 
