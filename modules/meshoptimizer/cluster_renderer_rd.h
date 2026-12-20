@@ -6,6 +6,7 @@
 #include "scene/resources/mesh.h"
 #include "servers/rendering/rendering_device.h"
 #include "core/os/thread.h"
+#include "core/os/semaphore.h"
 
 // Scene preparation runs before initialize(). Only thread-safe shader and pipeline creation runs off the render thread.
 class ClusterRendererRD : public RefCounted {
@@ -123,7 +124,7 @@ class ClusterRendererRD : public RefCounted {
 		Ref<FileAccess> file;
 		Vector<Tile> staged;
 		Vector<int> levels;
-		int base = 0;
+		int base = 0, expected_tiles = 0;
 		int64_t task = -1;
 		bool complete = false;
 	};
@@ -132,6 +133,14 @@ class ClusterRendererRD : public RefCounted {
 		int index = 0, page = 0;
 		PackedByteArray data;
 	};
+	// A single writer owns the static tile file until registration finishes.
+	Thread archive_writer;
+	Mutex archive_mutex;
+	Semaphore archive_pending;
+	Vector<MapBake *> archive_jobs;
+	bool archive_failed = false;
+	static void bake_archive(void *p_data);
+	bool finish_archive();
 	Vector<MapBake *> bakes;
 	Vector<TileRead> tile_reads;
 	Vector<int> tile_bases;
@@ -321,6 +330,7 @@ class ClusterRendererRD : public RefCounted {
 		~LightingBuild();
 	} lighting_build;
 	int startup_phase = 0;
+	Vector<RID> startup_blas;
 	RID startup_aliases, startup_depth, startup_diffuse, startup_specular;
 	bool allocate_scene(Vector2i p_resolution);
 	bool initialize_pass(int p_phase);
@@ -368,7 +378,7 @@ public:
 	int add_mesh(const Ref<Mesh> &p_mesh, const Transform3D &p_transform, Color p_color, Color p_emission, float p_roughness);
 	int initialize_step(Vector2i p_resolution);
 	bool initialize(Vector2i p_resolution);
-	~ClusterRendererRD() { finish_reads(); finish_texture_jobs(true); }
+	~ClusterRendererRD() { finish_archive(); finish_reads(); finish_texture_jobs(true); }
 	void set_out_of_core(bool p_enabled);
 	void set_instance_enabled(int p_id, bool p_enabled);
 	void set_instance_transform(int p_id, Transform3D p_transform);

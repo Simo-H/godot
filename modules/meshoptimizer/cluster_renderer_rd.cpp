@@ -901,10 +901,14 @@ RID ClusterRendererRD::keep(RID p_id) {
 
 void ClusterRendererRD::LightingBuild::run(void *p_data) {
 	LightingBuild &job = *static_cast<LightingBuild *>(p_data);
+	const uint64_t start = OS::get_singleton()->get_ticks_usec();
 	RD *rd = RD::get_singleton();
 	job.shader = rd->shader_create_from_bytecode(job.bytecode);
 	if (job.shader.is_valid()) {
 		job.pipeline = rd->compute_pipeline_create(job.shader);
+	}
+	if (OS::get_singleton()->get_environment("GODOT_CLUSTER_STARTUP_TIMING") == "1") {
+		print_line(vformat("Cluster lighting pipeline: %d us", OS::get_singleton()->get_ticks_usec() - start));
 	}
 	job.complete.set();
 }
@@ -957,7 +961,7 @@ bool ClusterRendererRD::prepare_static_shaders() {
 			compile_pass(reduce, ClusterShaders::reduce) &&
 			compile_pass(tiny, ClusterShaders::micro) &&
 			compile_pass(lighting, ClusterShaders::trace) &&
-			compile_pass(overlay, ClusterShaders::fullscreen, ClusterShaders::add_indirect);
+			compile_pass(overlay, ClusterShaders::fullscreen, ClusterShaders::add_indirect) && finish_archive();
 }
 
 bool ClusterRendererRD::compile_pass(Pass &p_pass, const char *p_code, const char *p_fragment, bool p_orm, bool p_normal) {
@@ -1178,6 +1182,8 @@ int ClusterRendererRD::initialize_step(Vector2i p_resolution) {
 	if (startup_phase == 6 && lighting_build.thread.is_started() && !lighting_build.complete.is_set()) {
 		return 0;
 	}
+	static const bool timing = OS::get_singleton()->get_environment("GODOT_CLUSTER_STARTUP_TIMING") == "1";
+	const uint64_t start = timing ? OS::get_singleton()->get_ticks_usec() : 0;
 	bool ok = startup_phase == 0 ? allocate_scene(p_resolution) : initialize_pass(startup_phase);
 	if (ok && startup_phase == 0 && !lighting.bytecode.is_empty() && !lighting_build.thread.is_started()) {
 		ok = compile_pass(lighting, ClusterShaders::trace);
@@ -1189,11 +1195,15 @@ int ClusterRendererRD::initialize_step(Vector2i p_resolution) {
 		startup_phase = -1;
 		return -1;
 	}
+	if (timing) {
+		print_line(vformat("Cluster startup phase %d: %d us", startup_phase, OS::get_singleton()->get_ticks_usec() - start));
+	}
 	ready = ++startup_phase == 7;
 	return ready ? 1 : 0;
 }
 
 bool ClusterRendererRD::allocate_scene(Vector2i p_resolution) {
+	ERR_FAIL_COND_V(!finish_archive(), false);
 	RD *rd = RD::get_singleton();
 	ERR_FAIL_COND_V(!rd || !rd->has_feature(RD::SUPPORTS_RAY_QUERY), false);
 	ERR_FAIL_COND_V(pages.size() + patches.size() + clone_pages.size() > 0xffffff || !resources.is_empty() || (disk && archive.size() != pages.size()) || (leaves.is_empty() && !virtual_faces) || leaves.size() + proxies.size() > 1000000, false);
@@ -1257,24 +1267,31 @@ bool ClusterRendererRD::allocate_scene(Vector2i p_resolution) {
 	// Keep fixed ray geometry dense. Logical indices in leaves remain stable
 	// for archives, charts, deformation and copy construction.
 	Vector<Triangle> fixed;
-	ray_offsets.resize(starts.size());
-	for (int i = 0; i < starts.size(); i++) {
-		ray_offsets.write[i] = fixed.size();
-		if (!patches.has(i)) {
-			fixed.append_array(leaves.slice(starts[i], starts[i] + source_count(i)));
+	// With no dynamic patches, leaves already has the required layout,
+	// including independent poses at the tail. Share its storage until upload.
+	if (patches.is_empty()) {
+		fixed = leaves;
+		ray_offsets = starts;
+	} else {
+		ray_offsets.resize(starts.size());
+		for (int i = 0; i < starts.size(); i++) {
+			ray_offsets.write[i] = fixed.size();
+			if (!patches.has(i)) {
+				fixed.append_array(leaves.slice(starts[i], starts[i] + source_count(i)));
+			}
 		}
-	}
-	if (pose_triangles) {
-		fixed.append_array(leaves.slice(leaves.size() - pose_triangles));
+		if (pose_triangles) {
+			fixed.append_array(leaves.slice(leaves.size() - pose_triangles));
+		}
 	}
 	fixed_faces = fixed.size();
 	if (fixed.is_empty()) {
 		fixed.push_back(Triangle{});
 	}
 	const auto build_input = RD::BUFFER_CREATION_DEVICE_ADDRESS_BIT | RD::BUFFER_CREATION_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT;
-	triangles = keep(rd->vertex_buffer_create(fixed.size() * sizeof(Triangle), fixed.to_byte_array(), RD::BUFFER_CREATION_AS_STORAGE_BIT | build_input));
+	triangles = keep(rd->vertex_buffer_create(fixed.size() * sizeof(Triangle), fixed.span().reinterpret<uint8_t>(), RD::BUFFER_CREATION_AS_STORAGE_BIT | build_input));
 	metadata = keep(rd->storage_buffer_create((table.size() + clone_pages.size() + patches.size()) * sizeof(Cluster)));
-	material_buffer = keep(rd->storage_buffer_create(materials.size() * sizeof(MaterialData), materials.to_byte_array()));
+	material_buffer = keep(rd->storage_buffer_create(materials.size() * sizeof(MaterialData), materials.span().reinterpret<uint8_t>()));
 	commands = keep(rd->storage_buffer_create(224, {}, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT));
 	visible = keep(rd->storage_buffer_create(live_draw_base() * sizeof(uint32_t)));
 	cache = keep(rd->storage_buffer_create(MAX(1u, card_texels) * 2 * sizeof(F4)));
@@ -1307,7 +1324,7 @@ bool ClusterRendererRD::allocate_scene(Vector2i p_resolution) {
 
 	if (!bones.is_empty()) {
 		bind_pages = keep(rd->storage_buffer_create(capacity * sizeof(Triangle)));
-		bind_rays = keep(rd->storage_buffer_create(fixed.size() * sizeof(Triangle), fixed.to_byte_array()));
+		bind_rays = keep(rd->storage_buffer_create(fixed.size() * sizeof(Triangle), fixed.span().reinterpret<uint8_t>()));
 		palette = keep(rd->storage_buffer_create(bones.size() * sizeof(Bone), bones.to_byte_array()));
 	}
 	stream();
@@ -1351,7 +1368,7 @@ bool ClusterRendererRD::allocate_scene(Vector2i p_resolution) {
 		page.source = capacity + refs.size() / 2 - 1;
 		rd->buffer_update(metadata, (table.size() + clone_pages.size() + patch.slot) * sizeof(Cluster), sizeof(Cluster), &page);
 	}
-	RID aliases = keep(rd->storage_buffer_create(MAX(8, int(refs.size() * 4)), refs.to_byte_array()));
+	RID aliases = keep(rd->storage_buffer_create(MAX(8, int(refs.size() * 4)), refs.span().reinterpret<uint8_t>()));
 
 	// Address only the three position lanes of each triangle. Absolute
 	// indices let all surfaces and independent poses share one index buffer.
@@ -1364,7 +1381,7 @@ bool ClusterRendererRD::allocate_scene(Vector2i p_resolution) {
 		}
 	}
 	RD::AccelerationStructureGeometry geom;
-	geom.index_buffer = keep(rd->index_buffer_create(indices.size(), RD::INDEX_BUFFER_FORMAT_UINT32, indices.to_byte_array(), false, build_input));
+	geom.index_buffer = keep(rd->index_buffer_create(indices.size(), RD::INDEX_BUFFER_FORMAT_UINT32, indices.span().reinterpret<uint8_t>(), false, build_input));
 	ERR_FAIL_COND_V(geom.index_buffer.is_null(), false);
 	Vector<float> masks;
 	masks.resize(materials.size());
@@ -1380,7 +1397,7 @@ bool ClusterRendererRD::allocate_scene(Vector2i p_resolution) {
 	if (!patches.is_empty()) {
 		memset(masks.ptrw() + live_masks, 0, 9 * patches.size() * sizeof(float));
 	}
-	mask_buffer = keep(rd->storage_buffer_create(masks.size() * sizeof(float), masks.to_byte_array()));
+	mask_buffer = keep(rd->storage_buffer_create(masks.size() * sizeof(float), masks.span().reinterpret<uint8_t>()));
 	geom.vertex_count = fixed.size() * 8;
 	geom.vertex_stride = sizeof(F4);
 	geom.vertex_format = RD::DATA_FORMAT_R32G32B32_SFLOAT;
@@ -1413,7 +1430,8 @@ bool ClusterRendererRD::allocate_scene(Vector2i p_resolution) {
 			flags.set_flag(RD::ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT);
 		}
 		instance.blas = keep(rd->blas_create(Span<RD::AccelerationStructureGeometry>(&geom, 1), flags));
-		ERR_FAIL_COND_V(instance.blas.is_null() || rd->blas_build(instance.blas) != OK, false);
+		ERR_FAIL_COND_V(instance.blas.is_null(), false);
+		startup_blas.push_back(instance.blas);
 		instances.push_back(instance);
 	}
 	for (int i = 0; i < clone_pages.size(); i++) {
@@ -1425,7 +1443,8 @@ bool ClusterRendererRD::allocate_scene(Vector2i p_resolution) {
 			geom.index_offset = instance.id * 3 * sizeof(uint32_t);
 			geom.index_count = 3 * source_count(source);
 			instance.blas = keep(rd->blas_create(Span<RD::AccelerationStructureGeometry>(&geom, 1), RD::ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT | RD::ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT));
-			ERR_FAIL_COND_V(instance.blas.is_null() || rd->blas_build(instance.blas) != OK, false);
+			ERR_FAIL_COND_V(instance.blas.is_null(), false);
+			startup_blas.push_back(instance.blas);
 		}
 		instance.transform = transforms[starts.size() + i];
 		instances.push_back(instance);
@@ -1471,7 +1490,7 @@ bool ClusterRendererRD::allocate_scene(Vector2i p_resolution) {
 	ray_slots.resize(MIN(candidates, 16u));
 	requested_cuts.resize(ray_slots.size());
 	requested_cuts.fill(0);
-	ray_scores = keep(rd->storage_buffer_create(scores.size() * 4, scores.to_byte_array()));
+	ray_scores = keep(rd->storage_buffer_create(scores.size() * 4, scores.span().reinterpret<uint8_t>()));
 	uint32_t detail_faces = MAX(1u, ray_stride * uint32_t(ray_slots.size()));
 	ray_detail = keep(rd->vertex_buffer_create(detail_faces * sizeof(Triangle), {}, RD::BUFFER_CREATION_AS_STORAGE_BIT | build_input));
 	if (candidates) {
@@ -1481,11 +1500,11 @@ bool ClusterRendererRD::allocate_scene(Vector2i p_resolution) {
 				indices.write[3 * i + j] = 8 * i + j;
 			}
 		}
-		ray_indices = keep(rd->index_buffer_create(indices.size(), RD::INDEX_BUFFER_FORMAT_UINT32, indices.to_byte_array(), false, build_input));
+		ray_indices = keep(rd->index_buffer_create(indices.size(), RD::INDEX_BUFFER_FORMAT_UINT32, indices.span().reinterpret<uint8_t>(), false, build_input));
 		ERR_FAIL_COND_V(ray_indices.is_null(), false);
 	}
 	world = keep(rd->tlas_create(instances.size(), 0));
-	ERR_FAIL_COND_V(world.is_null() || rd->tlas_build(world, instances) != OK, false);
+	ERR_FAIL_COND_V(world.is_null(), false);
 
 
 	if (!bones.is_empty()) {
@@ -1534,7 +1553,7 @@ bool ClusterRendererRD::allocate_scene(Vector2i p_resolution) {
 	tile_capacity = MAX(1u, uint32_t(tiles.size()));
 	tile_demand_dirty = true;
 	maps_dirty = false;
-	tile_table = keep(rd->storage_buffer_create(tile_capacity * sizeof(Tile), tiles.to_byte_array()));
+	tile_table = keep(rd->storage_buffer_create(tile_capacity * sizeof(Tile), tiles.span().reinterpret<uint8_t>()));
 	tile_requests = keep(rd->storage_buffer_create(tile_capacity * 4));
 	RD::TextureFormat fmt;
 	fmt.width = width;
@@ -1582,6 +1601,20 @@ bool ClusterRendererRD::allocate_scene(Vector2i p_resolution) {
 }
 
 bool ClusterRendererRD::initialize_pass(int p_phase) {
+	// Only unique geometries enter the queue. Rigid aliases share their
+	// source BLAS. Spread builds over the existing five pipeline steps so
+	// the first upload frame does not also build the entire ray scene.
+	RD *rd = RD::get_singleton();
+	if (p_phase >= 1 && p_phase <= 5) {
+		const int begin = startup_blas.size() * (p_phase - 1) / 5;
+		const int end = startup_blas.size() * p_phase / 5;
+		for (int i = begin; i < end; i++) {
+			ERR_FAIL_COND_V(rd->blas_build(startup_blas[i]) != OK, false);
+		}
+	} else if (p_phase == 6) {
+		ERR_FAIL_COND_V(rd->tlas_build(world, instances) != OK, false);
+		startup_blas.clear();
+	}
 	switch (p_phase) {
 		case 1:
 			return setup_pass(temporal, ClusterShaders::temporal, { gbuffer, indirect, startup_depth, startup_diffuse, raster_pages, commands, material_buffer, old_points, motion, startup_aliases, triangles, live_faces, lit_blocks });
@@ -2795,6 +2828,8 @@ PackedInt32Array ClusterRendererRD::counters() {
 
 void ClusterRendererRD::release() {
 	startup_phase = 0;
+	finish_archive();
+	startup_blas.clear();
 	lighting_build.discard();
 	finish_reads();
 	for (const RaySlot &slot : ray_slots) {
@@ -3381,7 +3416,10 @@ void ClusterRendererRD::bake_map(void *p_data) {
 	} else {
 		job.file->seek(uint64_t(job.base) * 16384);
 	}
-	Ref<Image> image = job.image->duplicate();
+	Ref<Image> image = job.image;
+	if (!job.expected_tiles) {
+		image = image->duplicate();
+	}
 	int w = image->get_width(), h = image->get_height(), nx, ny;
 	if (image->is_compressed() && image->decompress() != OK) {
 		return;
@@ -3472,6 +3510,44 @@ void ClusterRendererRD::finish_texture_jobs(bool p_wait) {
 	}
 }
 
+// The mesh builder reserves descriptor ranges in scene order. Only this
+// worker touches the file and per-job outputs. It never reads the growing
+// material and tile arrays. One extra wake after the last job ends the batch.
+void ClusterRendererRD::bake_archive(void *p_data) {
+	ClusterRendererRD &renderer = *static_cast<ClusterRendererRD *>(p_data);
+	for (int i = 0;; i++) {
+		renderer.archive_pending.wait();
+		MapBake *job = nullptr;
+		{
+			MutexLock lock(renderer.archive_mutex);
+			if (i == renderer.archive_jobs.size()) {
+				return;
+			}
+			job = renderer.archive_jobs[i];
+		}
+		bake_map(job);
+		job->image.unref();
+	}
+}
+
+bool ClusterRendererRD::finish_archive() {
+	if (archive_writer.is_started()) {
+		archive_pending.post();
+		archive_writer.wait_to_finish();
+	}
+	for (MapBake *job : archive_jobs) {
+		if (!job->complete || job->staged.size() != job->expected_tiles || job->staged.size() != job->levels.size() || job->base + job->staged.size() > tiles.size()) {
+			archive_failed = true;
+		} else {
+			memcpy(tiles.ptrw() + job->base, job->staged.ptr(), job->staged.size() * sizeof(Tile));
+			memcpy(mip_levels.ptrw() + job->base, job->levels.ptr(), job->levels.size() * sizeof(int));
+		}
+		memdelete(job);
+	}
+	archive_jobs.clear();
+	return !archive_failed;
+}
+
 bool ClusterRendererRD::add_virtual(int p_id, int p_channel, const Ref<Image> &p_image, int p_slots, F4 *r_descriptor) {
 	ERR_FAIL_INDEX_V(p_id, starts.size(), false);
 	bool dynamic = ready && patches.has(p_id) && !r_descriptor;
@@ -3549,6 +3625,7 @@ bool ClusterRendererRD::add_virtual(int p_id, int p_channel, const Ref<Image> &p
 		return false;
 	}
 	MapBake initial;
+	bool queued = false;
 	if (!dynamic) {
 		if (tile_file.is_null()) {
 			Error error;
@@ -3560,9 +3637,26 @@ bool ClusterRendererRD::add_virtual(int p_id, int p_channel, const Ref<Image> &p
 		initial.file = tile_file;
 		initial.image = p_image;
 		initial.base = base;
-		bake_map(&initial);
-		if (!initial.complete) {
-			return false;
+		if (lighting_build.thread.is_started() && !archive_writer.is_started()) {
+			archive_writer.start(bake_archive, this);
+		}
+		queued = archive_writer.is_started();
+		if (queued) {
+			MapBake *job = memnew(MapBake);
+			job->file = tile_file;
+			job->base = base;
+			job->expected_tiles = total;
+			job->image = p_image->duplicate();
+			{
+				MutexLock lock(archive_mutex);
+				archive_jobs.push_back(job);
+			}
+			archive_pending.post();
+		} else {
+			bake_map(&initial);
+			if (!initial.complete) {
+				return false;
+			}
 		}
 	}
 	if (owners.is_empty()) {
@@ -3580,10 +3674,10 @@ bool ClusterRendererRD::add_virtual(int p_id, int p_channel, const Ref<Image> &p
 	for (int i = 0; i < total; i++) {
 		// Neutral fallback descriptors until the worker publishes the whole chain.
 		uint32_t fallback = p_channel == 1 ? 0xffff8080u : 0xffffffffu;
-		tiles.write[base + i] = dynamic ? Tile{ 0, fallback } : initial.staged[i];
+		tiles.write[base + i] = (dynamic || queued) ? Tile{ 0, fallback } : initial.staged[i];
 		age.write[base + i] = 0;
 		primary_age.write[base + i] = 0;
-		mip_levels.write[base + i] = dynamic ? 0 : initial.levels[i];
+		mip_levels.write[base + i] = (dynamic || queued) ? 0 : initial.levels[i];
 		tile_channels.write[base + i] = p_channel;
 		tile_bases.write[base + i] = dynamic ? base : -1;
 	}

@@ -17,9 +17,18 @@ func start():
 	# Unload before adopting the driver pipeline, then reuse the renderer.
 	var cancelled := ClusterRendererRD.new()
 	valid = cancelled.prepare_rigid_lighting(false, false)
+	var slot := cancelled.add_mesh(QuadMesh.new(), Transform3D.IDENTITY, Color.WHITE, Color.BLACK, 1.0)
+	valid = cancelled.set_virtual_texture(slot, Image.create_empty(257, 129, false, Image.FORMAT_RGBA8), 32) and valid
 	cancelled.release()
 	valid = cancelled.prepare_rigid_lighting(false, false) and valid
 	cancelled.release()
+	# Cancel after BLAS submission but before TLAS creation. Retry
+	# with the same renderer and verify its first frame below.
+	for phase in 6:
+		if gpu.initialize_step(Vector2i(160, 90)) != 0:
+			valid = false
+			break
+	gpu.release()
 	if not gpu.initialize(Vector2i(160, 90)):
 		finish.call_deferred(false)
 
@@ -143,9 +152,21 @@ func check_overlay(size: Vector2i) -> bool:
 	for extra in [0, 16384]:
 		var check := ClusterRendererRD.new()
 		check.set_features(7 | 16 | 512 | 4096 | extra)
+		if extra:
+			matches = check.prepare_rigid_lighting(true, false) and matches
 		var panel := QuadMesh.new()
 		panel.size = Vector2(2.1, 1.65)
 		check.add_mesh(panel, Transform3D.IDENTITY, Color.WHITE, Color.BLACK, 0.7)
+		# Compare synchronous and queued mip chains, including edge tiles.
+		var tex := Image.create_empty(129, 65, false, Image.FORMAT_RGBA8)
+		tex.fill(Color(0.9, 0.82, 0.71))
+		matches = check.set_virtual_texture(0, tex, 32) and matches
+		var orm := Image.create_empty(65, 33, false, Image.FORMAT_RGBA8)
+		orm.fill(Color(1.0, 0.7, 0.0))
+		matches = check.set_virtual_map(0, 0, orm, 32) and matches
+		tex.fill(Color.BLACK)
+		if extra:
+			matches = check.prepare_static_shaders() and matches
 		# Exercise both old visibility lists. A hidden small quad must lose
 		# the depth test, while the exposed one must survive the merge.
 		var detail := QuadMesh.new()

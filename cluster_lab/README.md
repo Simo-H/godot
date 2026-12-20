@@ -329,3 +329,11 @@ For a rigid layer with fast lighting and temporal history, 24 stable lighting up
 Fast lighting builds an indirect GPU work list during depth resolution. It dispatches shadow requests, diffuse lighting, temporal reprojection and final shading only for occupied 8 by 8 blocks, or groups of 64 consecutive pixels if the dimensions are not multiples of eight. The depth pass writes the empty background. The temporal history commit clears invalid depth keys and motion vectors across the whole screen. The queue is retained alongside cached visibility.
 
 Set GODOT_CLUSTER_TIMING=1 before launch to print GPU stage times in microseconds for refreshed frames. These times exclude Forward+ composition and game simulation. Leave timing disabled for end-to-end frame measurements.
+
+### Rigid layer startup
+
+After `prepare_rigid_lighting`, the snapshot builder can submit static virtual textures while building the mesh archive. A single worker writes mip chains into nonoverlapping ranges in registration order. The builder snapshots input images before returning. Call `prepare_static_shaders` on the snapshot thread to join the writer and publish its descriptors before render-thread setup. Initialization also checks for outstanding writes. A failed bake prevents activation. Drop the failed renderer and build a new snapshot to retry.
+
+Unpatched scenes upload the existing triangle layout directly. Stepped initialization submits unique bottom-level acceleration structures over five pipeline setup steps and builds the top-level structure before the lighting pass becomes available. Synchronous initialization runs those steps consecutively. Releasing a partially initialized renderer drains the writer and drops unsubmitted geometry.
+
+Set `GODOT_CLUSTER_STARTUP_TIMING=1` to log CPU time in microseconds for the lighting pipeline worker and each initialization step. Phase 0 allocates the scene, phases 1 through 5 submit geometry and set up passes, and phase 6 finishes the ray scene and lighting bindings. The measurements exclude GPU completion, frame scheduling delays and time spent waiting between steps.
