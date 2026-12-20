@@ -217,7 +217,11 @@ layout(std430,binding=0) readonly buffer Geometry { Triangle tri[]; };
 layout(std430,binding=1) readonly buffer Objects { Material obj[]; };
 layout(std430,binding=2) readonly buffer Micro { uint tiny[]; };
 layout(std430,binding=3) buffer Draw { uint args[]; };
+#ifdef PACKED_VISIBILITY
+layout(std430,binding=4) buffer Winners { uint64_t win[]; };
+#else
 layout(std430,binding=4) buffer Winners { uvec2 win[]; };
+#endif
 layout(binding=5,rgba32f) uniform image2D visibility;
 layout(binding=6,r32f) uniform writeonly image2D linear_depth;
 layout(std430,binding=7) buffer Dispatch { uint groups_x, groups_y, groups_z, probe_groups; };
@@ -244,8 +248,13 @@ void main() {
 			z=old.w==0.0 ? 0.0 : camera(old.xyz).z;
 			// Each pixel is visited exactly once. Retire even occluded hits
 			// here, avoiding a separate full-screen clear on the next view.
+#ifdef PACKED_VISIBILITY
+			uvec2 hit=unpackUint2x32(win[i]).yx;
+			if(hit.y!=0u) win[i]=uint64_t(0);
+#else
 			uvec2 hit=win[i];
 			if(any(notEqual(hit,uvec2(0)))) win[i]=uvec2(0);
+#endif
 			if(hit.y!=0u) {
 				float d=1.0/uintBitsToFloat(hit.x);
 				if(z==0.0 || d<z) {
@@ -297,8 +306,14 @@ void main() {
 		if(any(lessThan(weights,vec3(0)))) continue;
 		uint depth=floatBitsToUint(dot(weights,1.0/vec3(a.z,b.z,c.z)));
 		uint idx=uint(y*size.x+x);
+#ifdef PACKED_VISIBILITY
+		// Inverse depths are positive. High bits select nearest, low bits
+		// preserve the original highest-triangle-ID tie break at equal depth.
+		atomicMax(win[idx],packUint2x32(uvec2(id+1u,depth)));
+#else
 		if(v.mode==0u) atomicMax(win[idx].x,depth);
 		else if(win[idx].x==depth) atomicMax(win[idx].y,id+1u);
+#endif
 	}
 }
 )glsl";

@@ -329,6 +329,7 @@ class ClusterRendererRD : public RefCounted {
 		void discard();
 		~LightingBuild();
 	} lighting_build;
+	bool packed_visibility = false;
 	int startup_phase = 0;
 	Vector<RID> startup_blas;
 	RID startup_aliases, startup_depth, startup_diffuse, startup_specular;

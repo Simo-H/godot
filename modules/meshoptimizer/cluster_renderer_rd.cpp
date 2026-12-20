@@ -8,6 +8,7 @@
 #include "servers/rendering/rendering_server.h"
 #ifdef VULKAN_ENABLED
 #include "drivers/vulkan/godot_vulkan.h"
+#include "drivers/vulkan/rendering_device_driver_vulkan.h"
 #endif
 
 void ClusterRendererRD::_bind_methods() {
@@ -991,6 +992,15 @@ bool ClusterRendererRD::compile_pass(Pass &p_pass, const char *p_code, const cha
 		variant = variant.replace("/*ORM*/", orm ? "true" : "false");
 		variant = variant.replace("/*GLASS*/", (glass_count || !patches.is_empty()) ? "true" : "false");
 	}
+#ifdef VULKAN_ENABLED
+	if (&p_pass == &tiny && OS::get_singleton()->get_current_rendering_driver_name() == "vulkan") {
+		const auto *driver = static_cast<const RenderingDeviceDriverVulkan *>(RD::get_singleton()->get_device_driver());
+		packed_visibility = driver->supports_buffer_int64_atomics() && OS::get_singleton()->get_environment("GODOT_CLUSTER_LEGACY_MICRO") != "1";
+		if (packed_visibility) {
+			variant = String(ClusterShaders::common).replace("#version 460", "#version 460\n#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require\n#extension GL_EXT_shader_atomic_int64 : require\n#define PACKED_VISIBILITY") + p_code;
+		}
+	}
+#endif
 	if (!p_pass.bytecode.is_empty() && p_pass.variant == variant) {
 		return true;
 	}
@@ -1002,7 +1012,7 @@ bool ClusterRendererRD::compile_pass(Pass &p_pass, const char *p_code, const cha
 		RD::ShaderStageSPIRVData stage;
 		stage.shader_stage = p_fragment ? (i ? RD::SHADER_STAGE_FRAGMENT : RD::SHADER_STAGE_VERTEX) : RD::SHADER_STAGE_COMPUTE;
 		String error;
-		String code = &p_pass == &lighting ? variant : String(ClusterShaders::common) + (i ? p_fragment : p_code);
+		String code = !variant.is_empty() ? variant : String(ClusterShaders::common) + (i ? p_fragment : p_code);
 		stage.spirv = rd->shader_compile_spirv_from_source(stage.shader_stage, code, RD::SHADER_LANGUAGE_GLSL, &error);
 		ERR_FAIL_COND_V_MSG(stage.spirv.is_empty(), false, error);
 		stages.push_back(stage);
@@ -2509,7 +2519,7 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 	}
 	if (!same_visibility) {
 		if (resident && (feature_mask & 2)) {
-			for (int phase = 0; phase < 2; phase++) {
+			for (int phase = 0; phase < (packed_visibility ? 1 : 2); phase++) {
 				view.mode = phase;
 				compute(tiny, view, resident, true);
 			}
@@ -2701,7 +2711,8 @@ PackedInt32Array ClusterRendererRD::counters() {
 	PackedByteArray bytes = RD::get_singleton()->buffer_get_data(commands);
 	PackedInt32Array stats;
 	ERR_FAIL_COND_V(bytes.size() != 224, stats);
-	stats.resize(135);
+	stats.resize(136);
+	stats.write[135] = packed_visibility;
 	stats.write[134] = -1;
 	stats.write[132] = single_pass_frames;
 	stats.write[133] = visibility_draws;

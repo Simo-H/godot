@@ -70,6 +70,9 @@ func check_frame(i: int):
 		first_reveal = c[0]
 		good = good and c[8]==0
 	if i==16:
+		print("Packed micro visibility=", c[135])
+		if OS.get_environment("GODOT_CLUSTER_LEGACY_MICRO") == "1":
+			good = good and c[135] == 0
 		high = c[0]
 		good = good and high>=first_reveal and high>initial and c[10]>0
 	if i==35:
@@ -83,6 +86,12 @@ func check_frame(i: int):
 		reference = RenderingServer.get_rendering_device().texture_get_data(rid,0)
 	if i in [3,18,49]:
 		var result := RenderingServer.get_rendering_device().texture_get_data(rid,0)
+		if OS.get_cmdline_user_args().has("--hash-visibility"):
+			var digest := HashingContext.new()
+			digest.start(HashingContext.HASH_SHA256)
+			digest.update(result)
+			digest.update(RenderingServer.get_rendering_device().texture_get_data(gpu.get_depth(), 0))
+			print("Visibility color and depth ", i, " ", digest.finish().hex_encode())
 		var different := 0
 		for j in range(0,result.size(),4):
 			if absi(result[j]-reference[j])>5 or absi(result[j+1]-reference[j+1])>5 or absi(result[j+2]-reference[j+2])>5:
