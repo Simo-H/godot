@@ -18,6 +18,8 @@ func _ready():
 		for x in 128:
 			image.fill_rect(Rect2i(x*8,y*8,8,8),Color.WHITE if ((x+y)&1)==0 else Color.BLACK)
 	good=gpu.set_virtual_texture(front,image,64)
+	# A graph added after the prediction must still drive emission and albedo.
+	good=gpu.prepare_rigid_lighting(false,false) and good
 	var nodes := [{"op":"constant","value":Color(0.25,0.25,0.25)},{"op":"sqrt","a":3}]
 	for i in 12:
 		nodes.append({"op":"saturate","a":4+i})

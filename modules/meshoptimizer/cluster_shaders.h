@@ -744,11 +744,6 @@ void main() {
 	ivec2 size=imageSize(visibility);
 	uint total=uint(size.x*size.y);
 	bool sparse_history=(uint(v.light.w)&16896u)==16896u;
-	if(v.mode==2u && sparse_history) {
-		uint tile=blocks[gl_WorkGroupID.x];
-		id=block_pixel(tile,gl_LocalInvocationIndex,size);
-		if(gl_LocalInvocationIndex==0u) depth_key[total+tile]=vec2(float(v.frame&65535u),float(v.frame>>16u)+1.);
-	}
 	if(v.mode<=1u && v.base_pages!=0u) id=block_pixel(blocks[gl_WorkGroupID.x],gl_LocalInvocationIndex,size);
 	if(id>=total) return;
 	ivec2 p=ivec2(id%uint(size.x),id/uint(size.x));
@@ -758,7 +753,7 @@ void main() {
 		// Every previous-frame read finished in the prior dispatch.
 		depth_key[id]=g.w<0.5 ? vec2(0) : vec2(camera(g.xyz).z,resolve(uint(g.w)-1u).p[0].w+1.);
 		if(g.w<0.5) {
-			if(!sparse_history) imageStore(velocity,p,vec4(0));
+			imageStore(velocity,p,vec4(0));
 			return;
 		}
 		// Preserve the probe interpolation tag independently of history age.
@@ -877,6 +872,8 @@ layout(std430,binding=25) buffer LiveCards { vec4 cards[]; };
 layout(std430,binding=26) readonly buffer RayDetail { Triangle fine_faces[]; };
 layout(std430,binding=27) buffer RayDemand { uint owners[16]; uint score[]; };
 layout(std430,binding=28) readonly buffer Blocks { uint blocks[]; };
+layout(std430,binding=29) writeonly buffer NextDepth { vec2 next_depth[]; };
+layout(std430,binding=30) readonly buffer Filtered { uvec2 filtered[]; };
 Triangle ray_face(uint idx) {
 	if(idx>=0x800000u) return fine_faces[idx-0x800000u];
 	if(idx<v.clusters) return tri[idx];
@@ -961,7 +958,7 @@ Material textured(Material m,Triangle t,vec2 bary) {
 	m.emission.w=1.0;
 	vec2 uv=t.uv[0].xy*(1.0-bary.x-bary.y)+t.uv[0].zw*bary.x+t.uv[1].xy*bary.y;
 	m.color.rgb*=sample_base(m,t,uv,0.0);
-	if(m.maps[0].y!=0u) {
+	if(/*ORM*/ && m.maps[0].y!=0u) {
 		uvec4 src=m.maps[0];
 		vec3 orm=sample_map(m,t,src,uv);
 		m.emission.w=orm.r;
@@ -969,7 +966,7 @@ Material textured(Material m,Triangle t,vec2 bary) {
 		m.pbr.x*=orm.b;
 	}
 	uint graph=m.maps[0].w;
-	if(graph!=0u) {
+	if(/*GRAPH*/ && graph!=0u) {
 		vec4 reg[64];
 		vec3 point=t.p[0].xyz*(1.-bary.x-bary.y)+t.p[1].xyz*bary.x+t.p[2].xyz*bary.y;
 		reg[0]=m.color;
@@ -1088,8 +1085,9 @@ bool glass_path=false;
 int query_hit(vec3 o, vec3 d, float tmax, out float distance_to_hit) {
 	rayQueryEXT q;
 	distance_to_hit=0.0;
-	rayQueryInitializeEXT(q, scene, gl_RayFlagsNoneEXT, 255, o, 0.002, d, tmax);
+	rayQueryInitializeEXT(q, scene, /*OPAQUE*/ ? gl_RayFlagsOpaqueEXT : gl_RayFlagsNoneEXT, 255, o, 0.002, d, tmax);
 	while(rayQueryProceedEXT(q)) {
+		if(/*OPAQUE*/) continue;
 		if(rayQueryGetIntersectionTypeEXT(q,false)!=gl_RayQueryCandidateIntersectionTriangleEXT) continue;
 		uint actor=rayQueryGetIntersectionInstanceIdEXT(q,false);
 		uint index=rayQueryGetIntersectionPrimitiveIndexEXT(q,false)+rayQueryGetIntersectionInstanceCustomIndexEXT(q,false);
@@ -1144,7 +1142,7 @@ vec3 normal_at(Triangle t, vec3 p) {
 }
 vec3 mapped_normal(Material m, Triangle t,vec3 p,vec3 n) {
 	uvec4 src=m.maps[1];
-	if(src.y==0u) return n;
+	if(!/*NORMAL*/ || src.y==0u) return n;
 	vec2 b=coordinates(t,p);
 	vec2 du=t.uv[0].zw-t.uv[0].xy,dv=t.uv[1].xy-t.uv[0].xy;
 	float det=du.x*dv.y-du.y*dv.x;
@@ -1750,8 +1748,20 @@ R"glsl(
 	if(i>=uint(size.x*size.y)) return;
 	ivec2 pixel=ivec2(i%uint(size.x),i/uint(size.x));
 	vec4 g=imageLoad(visibility,pixel);
-	if(g.w<0.5) { if((uint(v.light.w)&16384u)==0u) imageStore(result,pixel,vec4(0.055,0.07,0.105,1)); return; }
+	// All previous-depth reads completed in the temporal dispatch. Record
+	// empty lanes too, including when lane zero is outside the silhouette.
+	bool publish=(uint(v.light.w)&16900u)==16900u && (v.mode==1u || v.mode==3u);
+	uint frame_pixels=uint(size.x*size.y);
+	if(publish && gl_LocalInvocationIndex==0u) {
+		next_depth[frame_pixels+blocks[gl_WorkGroupID.x]]=vec2(float(v.frame&65535u),float(v.frame>>16u)+1.);
+	}
+	if(g.w<0.5) {
+		if(publish) next_depth[i]=vec2(0);
+		if((uint(v.light.w)&16384u)==0u) imageStore(result,pixel,vec4(0.055,0.07,0.105,1));
+		return;
+	}
 	Triangle s=surface_at(uint(g.w)-1u);
+	if(publish) next_depth[i]=vec2(camera(g.xyz).z,s.p[0].w+1.);
 	Material m=mat[uint(s.p[0].w)];
 	s=transform_triangle(m,s);
 	vec3 p=g.xyz, view=normalize(v.eye.xyz-p);
@@ -1822,7 +1832,13 @@ R"glsl(
 			if(other.w<0.5) continue;
 			float dist=dot(other.xyz-p,n)/tolerance;
 			float weight=exp(-float(x*x+y*y)*0.08-dist*dist);
-			gi+=weight*imageLoad(diffuse,q).rgb;
+			if(publish) {
+				uint offset=uint(q.y*size.x+q.x)+(v.frame&1u)*frame_pixels;
+				uvec2 value=filtered[offset];
+				gi+=weight*vec3(unpackHalf2x16(value.x),unpackHalf2x16(value.y).x);
+			} else {
+				gi+=weight*imageLoad(diffuse,q).rgb;
+			}
 			total+=weight;
 		}
 		gi/=max(total,0.001);

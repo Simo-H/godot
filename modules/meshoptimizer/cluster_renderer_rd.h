@@ -5,9 +5,9 @@
 #include "core/io/file_access.h"
 #include "scene/resources/mesh.h"
 #include "servers/rendering/rendering_device.h"
-#include "servers/rendering/renderer_rd/pipeline_deferred_rd.h"
+#include "core/os/thread.h"
 
-// Scene preparation runs before initialize(). All RD calls run on the render thread.
+// Scene preparation runs before initialize(). Only thread-safe shader and pipeline creation runs off the render thread.
 class ClusterRendererRD : public RefCounted {
 	GDCLASS(ClusterRendererRD, RefCounted);
 	struct F4 {
@@ -307,19 +307,25 @@ class ClusterRendererRD : public RefCounted {
 	void draw(const Push &p_view, bool p_first);
 	uint32_t frame = 0, width = 0, height = 0, card_texels = 0;
 	bool ready = false;
-	struct LightingPipeline : public PipelineDeferredRD {
-		bool pending() const {
-			return task != WorkerThreadPool::INVALID_TASK_ID && !WorkerThreadPool::get_singleton()->is_task_completed(task);
-		}
-	};
-	LightingPipeline pending_lighting;
-	bool deferred_lighting = false;
+	// The render pump can pick up pool jobs while yielding. Driver compilation
+	// must not run there, even when the rest of the worker pool is busy.
+	struct LightingBuild {
+		Thread thread;
+		SafeFlag complete;
+		Vector<uint8_t> bytecode;
+		String variant;
+		RID shader, pipeline;
+		static void run(void *p_data);
+		void start(const Pass &p_pass);
+		void discard();
+		~LightingBuild();
+	} lighting_build;
 	int startup_phase = 0;
 	RID startup_aliases, startup_depth, startup_diffuse, startup_specular;
 	bool allocate_scene(Vector2i p_resolution);
 	bool initialize_pass(int p_phase);
 	RID keep(RID p_id);
-	bool compile_pass(Pass &p_pass, const char *p_code, const char *p_fragment = nullptr);
+	bool compile_pass(Pass &p_pass, const char *p_code, const char *p_fragment = nullptr, bool p_orm = false, bool p_normal = false);
 	bool setup_pass(Pass &p_pass, const char *p_code, const Vector<RID> &p_inputs, const char *p_fragment = nullptr);
 	void compute(const Pass &p_pass, const Push &p_push, uint32_t p_count, bool p_compact = false);
 
@@ -357,6 +363,7 @@ public:
 	void watch_rigid_instance(int p_id, Object *p_node, Transform3D p_origin, Transform3D p_delta);
 	void poll_rigid_instances(uint32_t p_mask, Dictionary p_poses, Dictionary p_visibility);
 	bool prepare_static_shaders();
+	bool prepare_rigid_lighting(bool p_orm, bool p_normal);
 	int add_mesh_arrays(const Array &p_arrays, const Transform3D &p_transform, Color p_color, Color p_emission, float p_roughness);
 	int add_mesh(const Ref<Mesh> &p_mesh, const Transform3D &p_transform, Color p_color, Color p_emission, float p_roughness);
 	int initialize_step(Vector2i p_resolution);

@@ -942,6 +942,15 @@ var _build_epoch := 0
 class RigidBuild extends RefCounted:
 	var surfaces := []
 	func run(renderer: RefCounted, slots: int) -> bool:
+		# Overlap the driver build with mesh simplification and texture baking.
+		if renderer.has_method("prepare_rigid_lighting"):
+			var orm := false
+			var normal := false
+			for surface in surfaces:
+				orm = orm or surface[9] != null
+				normal = normal or surface[10] != null
+			if not renderer.prepare_rigid_lighting(orm, normal):
+				return false
 		for id in surfaces.size():
 			var data: Array=surfaces[id]
 			if renderer.add_mesh_arrays(data[0],data[1],data[2],data[3],data[4])!=id:

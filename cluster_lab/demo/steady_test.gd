@@ -14,6 +14,12 @@ func _ready():
 	RenderingServer.call_on_render_thread(start)
 
 func start():
+	# Unload before adopting the driver pipeline, then reuse the renderer.
+	var cancelled := ClusterRendererRD.new()
+	valid = cancelled.prepare_rigid_lighting(false, false)
+	cancelled.release()
+	valid = cancelled.prepare_rigid_lighting(false, false) and valid
+	cancelled.release()
 	if not gpu.initialize(Vector2i(160, 90)):
 		finish.call_deferred(false)
 

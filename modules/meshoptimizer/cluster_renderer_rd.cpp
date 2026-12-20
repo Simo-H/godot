@@ -5,6 +5,7 @@
 #include "core/object/worker_thread_pool.h"
 #include "virtual_mesh_3d.h"
 #include "core/os/os.h"
+#include "servers/rendering/rendering_server.h"
 #ifdef VULKAN_ENABLED
 #include "drivers/vulkan/godot_vulkan.h"
 #endif
@@ -13,6 +14,7 @@ void ClusterRendererRD::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("initialize_step", "resolution"), &ClusterRendererRD::initialize_step);
 	ClassDB::bind_method(D_METHOD("watch_rigid_instance", "id", "node", "origin", "delta"), &ClusterRendererRD::watch_rigid_instance);
 	ClassDB::bind_method(D_METHOD("poll_rigid_instances", "mask", "poses", "visibility"), &ClusterRendererRD::poll_rigid_instances);
+	ClassDB::bind_method(D_METHOD("prepare_rigid_lighting", "orm", "normal"), &ClusterRendererRD::prepare_rigid_lighting);
 	ClassDB::bind_method(D_METHOD("prepare_static_shaders"), &ClusterRendererRD::prepare_static_shaders);
 	ClassDB::bind_method(D_METHOD("add_mesh_arrays", "arrays", "transform", "color", "emission", "roughness"), &ClusterRendererRD::add_mesh_arrays);
 	ClassDB::bind_method(D_METHOD("set_ray_geometry", "id", "alpha", "opacity", "cutoff", "height", "scale"), &ClusterRendererRD::set_ray_geometry);
@@ -897,8 +899,56 @@ RID ClusterRendererRD::keep(RID p_id) {
 	return p_id;
 }
 
-// CPU compilation runs while the original scene is visible. RID creation and
-// framebuffer-specific pipeline setup remain on the rendering thread.
+void ClusterRendererRD::LightingBuild::run(void *p_data) {
+	LightingBuild &job = *static_cast<LightingBuild *>(p_data);
+	RD *rd = RD::get_singleton();
+	job.shader = rd->shader_create_from_bytecode(job.bytecode);
+	if (job.shader.is_valid()) {
+		job.pipeline = rd->compute_pipeline_create(job.shader);
+	}
+	job.complete.set();
+}
+
+void ClusterRendererRD::LightingBuild::start(const Pass &p_pass) {
+	complete.clear();
+	variant = p_pass.variant;
+	bytecode = p_pass.bytecode;
+	thread.start(run, this);
+}
+
+static void free_cluster_lighting(RID p_pipeline, RID p_shader) {
+	if (p_pipeline.is_valid()) {
+		RD::get_singleton()->free_rid(p_pipeline);
+	}
+	RD::get_singleton()->free_rid(p_shader);
+}
+
+void ClusterRendererRD::LightingBuild::discard() {
+	if (thread.is_started()) {
+		thread.wait_to_finish();
+	}
+	if (shader.is_valid() && RenderingServer::get_singleton()) {
+		RenderingServer::get_singleton()->call_on_render_thread(callable_mp_static(&free_cluster_lighting).bind(pipeline, shader));
+	}
+	shader = pipeline = RID();
+	bytecode.clear();
+	variant = String();
+}
+
+ClusterRendererRD::LightingBuild::~LightingBuild() {
+	discard();
+}
+
+bool ClusterRendererRD::prepare_rigid_lighting(bool p_orm, bool p_normal) {
+	ERR_FAIL_COND_V(!resources.is_empty() || !RD::get_singleton() || lighting_build.thread.is_started(), false);
+	if (!compile_pass(lighting, ClusterShaders::trace, nullptr, p_orm, p_normal)) {
+		return false;
+	}
+	lighting_build.start(lighting);
+	return true;
+}
+
+// The snapshot worker finishes CPU compilation while Forward+ remains visible.
 bool ClusterRendererRD::prepare_static_shaders() {
 	ERR_FAIL_COND_V(!resources.is_empty() || !RD::get_singleton(), false);
 	return compile_pass(temporal, ClusterShaders::temporal) &&
@@ -910,7 +960,7 @@ bool ClusterRendererRD::prepare_static_shaders() {
 			compile_pass(overlay, ClusterShaders::fullscreen, ClusterShaders::add_indirect);
 }
 
-bool ClusterRendererRD::compile_pass(Pass &p_pass, const char *p_code, const char *p_fragment) {
+bool ClusterRendererRD::compile_pass(Pass &p_pass, const char *p_code, const char *p_fragment, bool p_orm, bool p_normal) {
 	String variant;
 	if (&p_pass == &lighting) {
 		variant = String(ClusterShaders::common) + p_code;
@@ -922,6 +972,19 @@ bool ClusterRendererRD::compile_pass(Pass &p_pass, const char *p_code, const cha
 		}
 		variant = variant.replace("/*POOL_SIZE*/", itos(shadow_capacity) + "u");
 		variant = variant.replace("/*RAY_CASES*/", snippets);
+		// Graph programs and coverage are fixed before allocation. Reserved
+		// live slots can acquire transparent geometry or new maps later.
+		const bool live = !patches.is_empty();
+		bool normals = live || p_normal || !program.is_empty();
+		bool orm = live || p_orm;
+		for (const MaterialData &material : materials) {
+			normals |= material.maps[1][1] != 0;
+			orm |= material.maps[0][1] != 0;
+		}
+		variant = variant.replace("/*GRAPH*/", program.is_empty() ? "false" : "true");
+		variant = variant.replace("/*OPAQUE*/", !live && coverage_info.is_empty() ? "true" : "false");
+		variant = variant.replace("/*NORMAL*/", normals ? "true" : "false");
+		variant = variant.replace("/*ORM*/", orm ? "true" : "false");
 		variant = variant.replace("/*GLASS*/", (glass_count || !patches.is_empty()) ? "true" : "false");
 	}
 	if (!p_pass.bytecode.is_empty() && p_pass.variant == variant) {
@@ -946,15 +1009,24 @@ bool ClusterRendererRD::compile_pass(Pass &p_pass, const char *p_code, const cha
 
 bool ClusterRendererRD::setup_pass(Pass &p_pass, const char *p_code, const Vector<RID> &p_inputs, const char *p_fragment) {
 	RD *rd = RD::get_singleton();
-	if (&p_pass == &lighting && deferred_lighting) {
-		// The deferred owner frees its pipeline before the shader in release().
-		p_pass.pipeline = pending_lighting.get_rid();
-		ERR_FAIL_COND_V(p_pass.pipeline.is_null(), false);
-		p_pass.inputs = p_inputs;
-		p_pass.bindings = keep(make_bindings(p_pass.shader, p_inputs));
-		return p_pass.bindings.is_valid();
-	}
 	ERR_FAIL_COND_V(!compile_pass(p_pass, p_code, p_fragment), false);
+	if (&p_pass == &lighting && lighting_build.thread.is_started()) {
+		lighting_build.thread.wait_to_finish();
+		// A failed texture import or changed scene may invalidate the prediction.
+		// Never install a pipeline with a different material contract.
+		if (lighting_build.variant == p_pass.variant && lighting_build.pipeline.is_valid()) {
+			p_pass.shader = keep(lighting_build.shader);
+			p_pass.pipeline = keep(lighting_build.pipeline);
+			lighting_build.shader = lighting_build.pipeline = RID();
+			lighting_build.discard();
+			p_pass.bytecode.clear();
+			p_pass.variant = String();
+			p_pass.inputs = p_inputs;
+			p_pass.bindings = keep(make_bindings(p_pass.shader, p_inputs));
+			return p_pass.bindings.is_valid();
+		}
+		lighting_build.discard();
+	}
 	p_pass.shader = keep(rd->shader_create_from_bytecode(p_pass.bytecode));
 	p_pass.bytecode.clear();
 	p_pass.variant = String();
@@ -1103,21 +1175,14 @@ int ClusterRendererRD::initialize_step(Vector2i p_resolution) {
 	ERR_FAIL_COND_V(ready || startup_phase < 0, -1);
 	// The driver can spend seconds compiling the first ray-query pipeline
 	// after a shader change. Poll without holding up any Forward+ frames.
-	if (startup_phase == 6 && deferred_lighting && pending_lighting.pending()) {
+	if (startup_phase == 6 && lighting_build.thread.is_started() && !lighting_build.complete.is_set()) {
 		return 0;
 	}
 	bool ok = startup_phase == 0 ? allocate_scene(p_resolution) : initialize_pass(startup_phase);
-	if (ok && startup_phase == 0 && !lighting.bytecode.is_empty()) {
+	if (ok && startup_phase == 0 && !lighting.bytecode.is_empty() && !lighting_build.thread.is_started()) {
 		ok = compile_pass(lighting, ClusterShaders::trace);
 		if (ok) {
-			lighting.shader = keep(RD::get_singleton()->shader_create_from_bytecode(lighting.bytecode));
-			ok = lighting.shader.is_valid();
-		}
-		if (ok) {
-			pending_lighting.create_compute_pipeline(lighting.shader);
-			deferred_lighting = true;
-			lighting.bytecode.clear();
-			lighting.variant = String();
+			lighting_build.start(lighting);
 		}
 	}
 	if (!ok) {
@@ -1529,7 +1594,7 @@ bool ClusterRendererRD::initialize_pass(int p_phase) {
 		case 5:
 			return setup_pass(tiny, ClusterShaders::micro, { raster_pages, material_buffer, micro_ids, commands, winners, gbuffer, depth_out, lighting_queue, lit_blocks, output, probes });
 		case 6:
-			return setup_pass(lighting, ClusterShaders::trace, { triangles, material_buffer, cache, world, gbuffer, output, commands, indirect, raster_pages, albedo, light_buffer, tile_table, tile_requests, code_buffer, motion, startup_specular, hdr, startup_aliases, shadow_table, shadow_pool, probes, shadow_changes, world_probes, mask_buffer, live_faces, live_cache, ray_detail, ray_scores, lit_blocks });
+			return setup_pass(lighting, ClusterShaders::trace, { triangles, material_buffer, cache, world, gbuffer, output, commands, indirect, raster_pages, albedo, light_buffer, tile_table, tile_requests, code_buffer, motion, startup_specular, hdr, startup_aliases, shadow_table, shadow_pool, probes, shadow_changes, world_probes, mask_buffer, live_faces, live_cache, ray_detail, ray_scores, lit_blocks, startup_depth, startup_diffuse });
 		default:
 			return false;
 	}
@@ -2557,12 +2622,13 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 			const bool rigid_reprojection = rigid && same_pages;
 			old.base_pages = rigid_reprojection ? 2 : ((feature_mask & 512) ? 1 : 0);
 			compute(temporal, old, width * height, old.base_pages != 0);
-			// Reprojection is complete. Overwrite the single depth/key
-			// bank using the current camera, then snapshot posed vertices.
+			// Native shading already visits every occupied block and resolves
+			// each object. Publish the new history there after reprojection.
 			old = view;
-			old.mode = 2;
-			const bool sparse_history = (feature_mask & 16896) == 16896;
-			compute(temporal, old, width * height, sparse_history);
+			if ((feature_mask & 16896) != 16896) {
+				old.mode = 2;
+				compute(temporal, old, width * height);
+			}
 			old.mode = 3;
 			old.clusters = resident;
 			old.base_pages = extra_triangles - control_capacity + live_count;
@@ -2729,10 +2795,7 @@ PackedInt32Array ClusterRendererRD::counters() {
 
 void ClusterRendererRD::release() {
 	startup_phase = 0;
-	if (deferred_lighting) {
-		pending_lighting.free();
-		deferred_lighting = false;
-	}
+	lighting_build.discard();
 	finish_reads();
 	for (const RaySlot &slot : ray_slots) {
 		if (slot.blas.is_valid()) {
