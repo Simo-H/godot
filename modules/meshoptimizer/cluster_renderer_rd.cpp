@@ -17,7 +17,7 @@ void ClusterRendererRD::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("add_instances", "source", "transforms"), &ClusterRendererRD::add_instances);
 	ClassDB::bind_method(D_METHOD("set_graph_value", "id", "node", "value"), &ClusterRendererRD::set_graph_value);
 	ClassDB::bind_method(D_METHOD("get_motion"), &ClusterRendererRD::get_motion);
-	ClassDB::bind_method(D_METHOD("composite_scene", "color", "depth", "velocity", "size", "near_plane", "far_plane"), &ClusterRendererRD::composite_scene);
+	ClassDB::bind_method(D_METHOD("composite_scene", "color", "depth", "velocity", "size", "near_plane", "far_plane", "projection_offset"), &ClusterRendererRD::composite_scene, DEFVAL(Vector2()));
 	ClassDB::bind_method(D_METHOD("set_virtual_map", "id", "channel", "image", "slots"), &ClusterRendererRD::set_virtual_map);
 	ClassDB::bind_method(D_METHOD("set_morph_weights", "id", "weights"), &ClusterRendererRD::set_morph_weights);
 	ClassDB::bind_method(D_METHOD("set_morphs", "id", "positions", "normals"), &ClusterRendererRD::set_morphs);
@@ -880,13 +880,23 @@ bool ClusterRendererRD::setup_pass(Pass &p_pass, const char *p_code, const Vecto
 		depth.enable_depth_test = true;
 		depth.enable_depth_write = true;
 		depth.depth_compare_operator = RD::COMPARE_OP_GREATER;
-		p_pass.pipeline = keep(rd->render_pipeline_create(p_pass.shader, rd->framebuffer_get_format(&p_pass == &composite ? scene_fb : framebuffer), RD::INVALID_ID,
-				RD::RENDER_PRIMITIVE_TRIANGLES, {}, {}, depth, RD::PipelineColorBlendState::create_disabled(&p_pass == &composite ? 2 : 1)));
+		RD::PipelineColorBlendState blend = RD::PipelineColorBlendState::create_disabled(&p_pass == &composite ? 2 : 1);
+		if (&p_pass == &overlay) {
+			depth.enable_depth_test = false;
+			depth.enable_depth_write = false;
+			auto &color = blend.attachments.write[0];
+			color.enable_blend = true;
+			color.src_color_blend_factor = RD::BLEND_FACTOR_ONE;
+			color.dst_color_blend_factor = RD::BLEND_FACTOR_ONE;
+			color.write_a = false;
+		}
+		p_pass.pipeline = keep(rd->render_pipeline_create(p_pass.shader, rd->framebuffer_get_format(&p_pass == &raster ? framebuffer : scene_fb), RD::INVALID_ID,
+				RD::RENDER_PRIMITIVE_TRIANGLES, {}, {}, depth, blend));
 	} else {
 		p_pass.pipeline = keep(rd->compute_pipeline_create(p_pass.shader));
 	}
 	ERR_FAIL_COND_V(p_pass.pipeline.is_null(), false);
-	if (&p_pass == &subdivide) {
+	if (&p_pass == &subdivide || &p_pass == &overlay) {
 		return p_pass.pipeline.is_valid();
 	}
 	p_pass.inputs = p_inputs;
@@ -1009,6 +1019,7 @@ bool ClusterRendererRD::initialize(Vector2i p_resolution) {
 	}
 	wanted.resize(pages.size());
 	wanted.fill(0);
+	stream_dirty = true;
 	if (disk && !loaded && backing.is_valid()) {
 		backing->flush();
 		ERR_FAIL_COND_V(backing->get_error() != OK, false);
@@ -1320,6 +1331,7 @@ bool ClusterRendererRD::initialize(Vector2i p_resolution) {
 	static_tiles = tiles.size();
 	tile_slots = owners.size();
 	tile_capacity = MAX(1u, uint32_t(tiles.size()));
+	tile_demand_dirty = true;
 	maps_dirty = false;
 	tile_table = keep(rd->storage_buffer_create(tile_capacity * sizeof(Tile), tiles.to_byte_array()));
 	tile_requests = keep(rd->storage_buffer_create(tile_capacity * 4));
@@ -1376,7 +1388,9 @@ void ClusterRendererRD::feedback(PackedByteArray p_bytes, int64_t p_generation) 
 	const uint32_t *bits = reinterpret_cast<const uint32_t *>(p_bytes.ptr());
 	for (int i = 0; i < table.size(); i++) {
 		if (table[i].parent >= 0) {
-			wanted.write[i] = bits[i] ? 8 : MAX(0, int(wanted[i]) - 1);
+			uint32_t next = bits[i] ? 8 : MAX(0, int(wanted[i]) - 1);
+			stream_dirty |= (wanted[i] == 0) != (next == 0);
+			wanted.write[i] = next;
 		}
 	}
 }
@@ -1604,6 +1618,24 @@ void ClusterRendererRD::stream_rays(Vector<uint8_t> &r_keep) {
 }
 
 void ClusterRendererRD::stream() {
+	// While reprojecting, feedback may arrive without changing residency.
+	// Skip repacking the same page tree, but never strand a read or a BLAS.
+	uint32_t policy = (feature_mask & 2048) | uint32_t(pressure);
+	if (!stream_dirty && policy == stream_policy && task < 0 && reads.is_empty()) {
+		bool settled = true;
+		for (int i = 0; i < ray_slots.size(); i++) {
+			uint32_t target = policy == 2048 ? requested_cuts[i] : 0;
+			if (uint32_t(ray_slots[i].owner + 1) != target) {
+				settled = false;
+				break;
+			}
+		}
+		if (settled) {
+			return;
+		}
+	}
+	stream_policy = policy;
+	stream_dirty = false;
 	if (task >= 0 && WorkerThreadPool::get_singleton()->is_task_completed(task)) {
 		finish_reads();
 	}
@@ -1656,7 +1688,10 @@ void ClusterRendererRD::stream() {
 			used += table[child].count;
 		}
 	}
+	uint32_t prior_builds = ray_builds;
 	stream_rays(keep_page);
+	// Revisit the CPU archive once a promoted cut no longer pins its pages.
+	stream_dirty = pending != 0 || prior_builds != ray_builds;
 	// Keep a second, CPU-only working set of recently evicted immutable pages.
 	// Never pin GPU slots or charge the fallback roots against this cache.
 	Vector<uint64_t> cold_pages;
@@ -1838,7 +1873,9 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 	finish_texture_jobs(false);
 	ERR_FAIL_COND_V(maps_dirty && !sync_maps(), RID());
 	uint32_t prior_uploads = tile_uploads;
-	if (!tiles.is_empty()) {
+	if (!tiles.is_empty() && (tile_demand_dirty || tile_task >= 0 || !tile_reads.is_empty() ||
+								 old_pressure != pressure || static_features != feature_mask)) {
+		tile_demand_dirty = false;
 		update_tiles();
 	}
 
@@ -1850,9 +1887,21 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 	const bool same_visibility = rigid && same_pages &&
 			static_camera == p_camera && static_fov == p_fov && static_error == p_error;
 	reused_visibility += same_visibility;
-	const bool steady = same_visibility && !static_dirty && old_pressure == pressure &&
-			prior_uploads == tile_uploads && prior_bakes == baked_maps &&
-			static_light == p_light && static_power == p_power;
+	composite_camera = p_camera;
+	const bool unchanged = rigid && same_pages && !static_dirty && old_pressure == pressure &&
+			prior_bakes == baked_maps && static_light == p_light && static_power == p_power;
+	// Only indirect light is reprojected. The current scene always supplies
+	// the original opaque materials, shadows, depth and motion vectors.
+	if ((feature_mask & 12288) == 12288 && unchanged && !same_visibility && stable_cards >= 24 &&
+			static_error == p_error && static_fov == p_fov && reuse_age < 5 &&
+			static_camera.origin.distance_squared_to(p_camera.origin) <= 0.75f * 0.75f &&
+			static_camera.basis.get_rotation_quaternion().angle_to(p_camera.basis.get_rotation_quaternion()) < 0.01745f) {
+		steady_frames = 0;
+		reuse_age++;
+		projected_frames++;
+		return output;
+	}
+	const bool steady = same_visibility && unchanged && prior_uploads == tile_uploads;
 	steady_frames = steady ? MIN(steady_frames + 1, 128u) : 0;
 	const uint32_t refresh_interval = steady_frames >= 128 ? 32 : (steady_frames >= 32 ? 4 : 1);
 	if (reuse_age + 1 < refresh_interval) {
@@ -2369,7 +2418,8 @@ PackedInt32Array ClusterRendererRD::counters() {
 	PackedByteArray bytes = RD::get_singleton()->buffer_get_data(commands);
 	PackedInt32Array stats;
 	ERR_FAIL_COND_V(bytes.size() != 224, stats);
-	stats.resize(129);
+	stats.resize(130);
+	stats.write[129] = projected_frames;
 	stats.write[128] = reused_visibility;
 	stats.write[122] = ray_plans;
 	stats.write[123] = ray_builds;
@@ -2513,6 +2563,11 @@ void ClusterRendererRD::release() {
 		rd->free_rid(scene_fb);
 	}
 	scene_fb = RID();
+	if (overlay.bindings.is_valid() && rd->uniform_set_is_valid(overlay.bindings)) {
+		rd->free_rid(overlay.bindings);
+	}
+	overlay = Pass{};
+	depth_sampler = RID();
 	composite = Pass{};
 	map_uploads[0] = map_uploads[1] = draws = 0;
 	for (int i = resources.size() - 1; i >= 0; i--) {
@@ -2523,6 +2578,7 @@ void ClusterRendererRD::release() {
 	owners.fill(-1);
 	age.fill(0);
 	primary_age.fill(0);
+	tile_demand_dirty = true;
 	for (int i = 0; i < tiles.size(); i++) {
 		tiles.write[i].slot = 0;
 	}
@@ -2538,7 +2594,7 @@ void ClusterRendererRD::release() {
 	dirty_count = 0;
 	moved = false;
 	ready = false;
-	frame = reused_visibility = steady_frames = stable_cards = reuse_age = reused_frames = render_calls = 0;
+	frame = projected_frames = reused_visibility = steady_frames = stable_cards = reuse_age = reused_frames = render_calls = 0;
 	static_dirty = true;
 }
 
@@ -3040,6 +3096,7 @@ bool ClusterRendererRD::sync_maps() {
 		rd->buffer_update(tile_table, 0, count * sizeof(Tile), tiles.ptr());
 	}
 	tile_epoch++;
+	tile_demand_dirty = true;
 	maps_dirty = false;
 	return true;
 }
@@ -3293,6 +3350,7 @@ void ClusterRendererRD::texture_feedback(PackedByteArray p_bytes, int64_t p_gene
 	if (!ready || p_generation != tile_epoch || p_bytes.size() != tiles.size() * 4) {
 		return;
 	}
+	tile_demand_dirty = true;
 	tick++;
 	const uint32_t *bits = reinterpret_cast<const uint32_t *>(p_bytes.ptr());
 	for (int i = 0; i < tiles.size(); i++) {
@@ -3540,9 +3598,10 @@ bool ClusterRendererRD::set_morph_weights(int p_id, const PackedFloat32Array &p_
 
 // Render-thread entry point for the Forward+ compositor. The viewport owns
 // the three attachments. Resize or resource invalidation recreates the FB.
-bool ClusterRendererRD::composite_scene(RID p_color, RID p_depth, RID p_velocity, Vector2i p_size, float p_near, float p_far) {
+bool ClusterRendererRD::composite_scene(RID p_color, RID p_depth, RID p_velocity, Vector2i p_size, float p_near, float p_far, Vector2 p_projection_offset) {
+	const bool preserve = feature_mask & 4096;
 	if (!ready || !frame || p_size.x <= 0 || p_size.y <= 0 || p_near <= 0 || p_far <= p_near ||
-			p_color.is_null() || p_depth.is_null() || p_velocity.is_null()) {
+			p_color.is_null() || p_depth.is_null() || (!preserve && p_velocity.is_null())) {
 		return false;
 	}
 	RD *rd = RD::get_singleton();
@@ -3553,19 +3612,57 @@ bool ClusterRendererRD::composite_scene(RID p_color, RID p_depth, RID p_velocity
 		scene_color = p_color;
 		scene_depth = p_depth;
 		scene_velocity = p_velocity;
-		scene_fb = rd->framebuffer_create({ p_color, p_velocity, p_depth });
+		scene_fb = preserve ? rd->framebuffer_create({ p_color }) : rd->framebuffer_create({ p_color, p_velocity, p_depth });
+		if (overlay.bindings.is_valid() && rd->uniform_set_is_valid(overlay.bindings)) {
+			rd->free_rid(overlay.bindings);
+		}
+		overlay.bindings = RID();
 		if (scene_fb.is_null()) {
 			return false;
 		}
 	}
-	if (composite.bindings.is_null() && !setup_pass(composite, ClusterShaders::fullscreen, { hdr, depth_out, motion }, ClusterShaders::merge)) {
+	Pass &pass = preserve ? overlay : composite;
+	if (preserve && overlay.bindings.is_null()) {
+		if (overlay.pipeline.is_null() && !setup_pass(overlay, ClusterShaders::fullscreen, {}, ClusterShaders::add_indirect)) {
+			return false;
+		}
+		if (depth_sampler.is_null()) {
+			depth_sampler = keep(rd->sampler_create(RD::SamplerState()));
+		}
+		Vector<RD::Uniform> uniforms;
+		for (int i = 0; i < 3; i++) {
+			RD::Uniform u;
+			u.binding = i;
+			u.uniform_type = i == 2 ? RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE : RD::UNIFORM_TYPE_IMAGE;
+			if (i == 2) {
+				u.append_id(depth_sampler);
+			}
+			u.append_id(i == 2 ? p_depth : (i == 1 ? depth_out : hdr));
+			uniforms.push_back(u);
+		}
+		overlay.bindings = rd->uniform_set_create(uniforms, overlay.shader, 0);
+		if (overlay.bindings.is_null()) {
+			return false;
+		}
+	} else if (!preserve && composite.bindings.is_null() && !setup_pass(composite, ClusterShaders::fullscreen, { hdr, depth_out, motion }, ClusterShaders::merge)) {
 		return false;
 	}
 	Push constants = {};
 	constants.eye = F4(Vector3(p_size.x, p_size.y, p_near), p_far);
+	if (preserve && (composite_camera != static_camera || p_projection_offset != Vector2())) {
+		// The perspective projection's third column contains the negative
+		// NDC jitter. Match the current depth sample to unjittered rays.
+		constants.tint = F4(Vector3(p_projection_offset.x, p_projection_offset.y, 0), 0);
+		Transform3D relative = static_camera.affine_inverse() * composite_camera;
+		constants.mode = 1;
+		constants.right = F4(relative.basis.get_column(0), height * 0.5f / Math::tan(Math::deg_to_rad(static_fov * 0.5f)));
+		constants.up = F4(relative.basis.get_column(1), 0);
+		constants.forward = F4(relative.basis.get_column(2), 0);
+		constants.light = F4(relative.origin, 0);
+	}
 	auto list = rd->draw_list_begin(scene_fb);
-	rd->draw_list_bind_render_pipeline(list, composite.pipeline);
-	rd->draw_list_bind_uniform_set(list, composite.bindings, 0);
+	rd->draw_list_bind_render_pipeline(list, pass.pipeline);
+	rd->draw_list_bind_uniform_set(list, pass.bindings, 0);
 	rd->draw_list_set_push_constant(list, &constants, sizeof(constants));
 	rd->draw_list_draw(list, false, 1, 3);
 	rd->draw_list_end();

@@ -138,6 +138,18 @@ func set_copy_palette(source: MeshInstance3D, copy: int, matrices: Array[Transfo
 
 
 ## Register opaque materials for ray-only surfaces before deferred preparation.
+## Register an opaque cluster target with a separate material for ray hits.
+## The original ShaderMaterial continues shading the visible surface.
+func set_indirect_material(source: MeshInstance3D, surface: int, material: BaseMaterial3D) -> bool:
+	if not preserve_scene_materials or _gpu or not source or not source.mesh or not material:
+		return false
+	if surface < 0 or surface >= source.mesh.get_surface_count() or material.transparency != BaseMaterial3D.TRANSPARENCY_DISABLED:
+		return false
+	if not _ray_materials.has(source):
+		_ray_materials[source] = {}
+	_ray_materials[source][surface] = material
+	return true
+
 func set_ray_material(source: MeshInstance3D, surface: int, material: Material) -> bool:
 	if _gpu or not source or not source.mesh or surface<0 or surface>=source.mesh.get_surface_count() or not material:
 		return false
@@ -182,6 +194,11 @@ var last_stats := PackedInt32Array()
 @export var stream_ray_geometry := false
 ## Write HDR color, reversed depth and motion during Forward+ composition.
 @export var native_composition := true
+## Keep opaque scene shaders and add ray lighting at matching depths.
+## Set before preparation. Requires native composition.
+@export var preserve_scene_materials := false
+## Reproject only the indirect overlay for small movements on rigid layers.
+@export var reproject_indirect := false
 ## Shared 64x64 albedo, normal and ORM tile slots. Zero keeps resident textures.
 @export_range(0, 2048) var virtual_texture_slots := 0
 ## GPU skeletons and morphs with acceleration structure rebuilds.
@@ -207,8 +224,10 @@ class ClusterEffect extends CompositorEffect:
 		if not buffers or buffers.get_view_count()!=1 or buffers.get_msaa_3d()!=0:
 			failed=true
 			return
+		var projection := data.get_render_scene_data().get_cam_projection()
+		var offset := Vector2(projection.z.x, projection.z.y)
 		submitted=renderer.composite_scene(buffers.get_color_layer(0),buffers.get_depth_layer(0),
-			buffers.get_velocity_layer(0),buffers.get_internal_size(),clip.x,clip.y)
+			buffers.get_velocity_layer(0) if needs_motion_vectors else RID(),buffers.get_internal_size(),clip.x,clip.y,offset)
 		failed=not submitted
 
 var _effect: ClusterEffect
@@ -913,7 +932,7 @@ func _prepare():
 	scene_builds+=1
 	_gpu = ClassDB.instantiate("ClusterRendererRD")
 	var features := 7 | (128 if extra_gi_bounce else 0) | (8 if virtual_sun_shadows or virtual_local_shadows else 0) | (16 if adaptive_probes or world_radiance else 0) | (32 if world_radiance else 0)
-	features |= (2048 if stream_ray_geometry and out_of_core else 0) | (256 if adaptive_residency else 0) | (512 if fast_lighting and not inspect_frame else 0) | (1024 if low_memory else 0)
+	features |= (8192 if preserve_scene_materials and reproject_indirect else 0) | (4096 if preserve_scene_materials else 0) | (2048 if stream_ray_geometry and out_of_core else 0) | (256 if adaptive_residency else 0) | (512 if fast_lighting and not inspect_frame else 0) | (1024 if low_memory else 0)
 	_gpu.set_features(features)
 	if not _gpu.set_shadow_capacity(shadow_pages):
 		push_warning("Shadow capacity must be a power of two from 256 to 8192.")
@@ -1219,6 +1238,7 @@ func _prepare():
 	if native_composition and not has_world_effects and _camera and not _camera.compositor and get_viewport().msaa_3d==0 and not get_viewport().use_xr and RenderingServer.get_current_rendering_method()=="forward_plus":
 		_effect=ClusterEffect.new()
 		_effect.renderer=_gpu
+		_effect.needs_motion_vectors=not preserve_scene_materials
 		_compositor=Compositor.new()
 		_compositor.compositor_effects=[_effect]
 		_camera.compositor=_compositor
@@ -1249,6 +1269,8 @@ func _start():
 			_gpu.set_instance_enabled(id,false)
 
 func _show_entry(entry: Array, value: bool):
+	if preserve_scene_materials:
+		return
 	if is_instance_valid(entry[0]) and not entry[9]:
 		var shadow_only := share_shadows and int(entry[10])!=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		entry[0].cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY if value and shadow_only else entry[10]
@@ -1272,10 +1294,10 @@ func _process(_delta):
 	var camera := get_viewport().get_camera_3d()
 	if _effect and (_effect.failed or camera!=_camera or not is_instance_valid(_camera) or _camera.compositor!=_compositor):
 		_detach()
-		_quad.visible=_enabled
+		_quad.visible=_enabled and not preserve_scene_materials
 	if _effect:
 		_effect.clip=Vector2(camera.near,camera.far)
-	if not camera or camera.projection != Camera3D.PROJECTION_PERSPECTIVE:
+	if (preserve_scene_materials and not _effect) or not camera or camera.projection != Camera3D.PROJECTION_PERSPECTIVE:
 		_show_cluster(false)
 		return
 	if not _update_segments():
@@ -1308,10 +1330,11 @@ func _process(_delta):
 		if not shown:
 			poses.append(Transform3D.IDENTITY)
 			continue
-		if is_zero_approx(n.global_basis.determinant()):
+		var current := n.global_transform
+		if is_zero_approx(current.basis.determinant()):
 			_show_cluster(false)
 			return
-		poses.append(n.global_transform*entry[1].affine_inverse())
+		poses.append(Transform3D.IDENTITY if current == entry[1] else current * entry[1].affine_inverse())
 		if entry[4] or entry[5]:
 			var palette: Array[Transform3D] = []
 			var weights := PackedFloat32Array()
@@ -1370,8 +1393,9 @@ func _process(_delta):
 	if is_instance_valid(key_light) and key_light.is_visible_in_tree():
 		power = key_light.light_color.srgb_to_linear()*key_light.light_energy*light_multiplier
 		pos = key_light.global_position
-	_quad.layers = camera.cull_mask
-	_quad.global_position = camera.global_position
+	if not preserve_scene_materials:
+		_quad.layers = camera.cull_mask
+		_quad.global_position = camera.global_position
 	_clip_time+=_delta
 	RenderingServer.call_on_render_thread(_render.bind(camera.get_camera_transform(),fov,pixel_error,pos,power,poses,animations,lights,updates,_slot_changes,_clip_time,_uploads,_retired_slots))
 	_retired_slots={}

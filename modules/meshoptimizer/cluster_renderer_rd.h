@@ -182,7 +182,8 @@ class ClusterRendererRD : public RefCounted {
 	RID tile_table, tile_requests, code_buffer;
 	void texture_feedback(PackedByteArray p_bytes, int64_t p_generation);
 	void update_tiles();
-	Pass skin, temporal, composite;
+	Pass skin, temporal, composite, overlay;
+	RID depth_sampler;
 	Vector<int> clone_pages;
 	Vector<uint32_t> copy_first;
 	Vector<Cluster> copy_bounds;
@@ -213,7 +214,8 @@ class ClusterRendererRD : public RefCounted {
 	bool add_virtual(int p_id, int p_channel, const Ref<Image> &p_image, int p_slots, F4 *r_descriptor = nullptr);
 	Push previous = {};
 	bool history_valid = false;
-	Transform3D static_camera;
+	Transform3D static_camera, composite_camera;
+	uint32_t projected_frames = 0;
 	Vector3 static_light;
 	Color static_power;
 	float static_fov = 0, static_error = 0;
@@ -262,6 +264,8 @@ class ClusterRendererRD : public RefCounted {
 	RID raster_pages, requests, pyramid, micro_ids, lighting_queue, lit_blocks, winners, albedo, depth_out;
 	Vector<Cluster> table;
 	Vector<uint32_t> wanted;
+	bool stream_dirty = true, tile_demand_dirty = true;
+	uint32_t stream_policy = 0;
 	Vector<uint32_t> pixels;
 	Vector<ObjectID> texture_ids;
 	Vector<Ref<Image>> images;
@@ -303,7 +307,7 @@ public:
 	void set_ray_only(int p_id, bool p_enabled);
 	int add_instances(int p_source, const Array &p_transforms);
 	RID get_motion() const { return ready ? motion : RID(); }
-	bool composite_scene(RID p_color, RID p_depth, RID p_velocity, Vector2i p_size, float p_near, float p_far);
+	bool composite_scene(RID p_color, RID p_depth, RID p_velocity, Vector2i p_size, float p_near, float p_far, Vector2 p_projection_offset = Vector2());
 	bool set_virtual_map(int p_id, int p_channel, const Ref<Image> &p_image, int p_slots);
 	bool set_morph_weights(int p_id, const PackedFloat32Array &p_weights);
 	bool set_morphs(int p_id, const Array &p_positions, const Array &p_normals);
@@ -337,7 +341,7 @@ public:
 	void set_texture(int p_id, const Ref<Image> &p_image);
 	void set_budget(int p_triangles);
 	void set_live_budget(int p_triangles, int p_split, int p_retention);
-	void set_features(int p_mask) { feature_mask = p_mask & 4095; }
+	void set_features(int p_mask) { feature_mask = p_mask & 16383; }
 	RID get_depth() const { return ready ? depth_out : RID(); }
 	void set_material(int p_id, Color p_color, Color p_emission, float p_roughness);
 	void set_offset(int p_id, Vector3 p_offset);

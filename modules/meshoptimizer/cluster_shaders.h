@@ -622,6 +622,46 @@ void main() {
 }
 )glsl";
 
+// Forward+ owns the opaque material, direct light, depth and motion.
+static const char *add_indirect = R"glsl(
+layout(binding=0,rgba16f) uniform readonly image2D hdr;
+layout(binding=1,r32f) uniform readonly image2D linear_depth;
+layout(binding=2) uniform sampler2D scene_depth;
+layout(location=0) out vec4 color;
+void main() {
+	vec2 size=vec2(imageSize(hdr));
+	vec2 sample_point=gl_FragCoord.xy*size/v.eye.xy;
+	float d=texelFetch(scene_depth,ivec2(gl_FragCoord.xy),0).r;
+	float scene_z=v.eye.z*v.eye.w/(v.eye.z+d*(v.eye.w-v.eye.z));
+	if(v.mode==0u) {
+		ivec2 p=ivec2(sample_point);
+		float z=imageLoad(linear_depth,p).x;
+		if(d<=0. || z<v.eye.z || abs(scene_z-z)>max(0.002,0.0001*z)) discard;
+		color=vec4(imageLoad(hdr,p).rgb,0.);
+		return;
+	}
+	vec2 xy=(sample_point+(v.power.xy-1.)*size*0.5)*vec2(1.,-1.)/v.right.w;
+	vec3 q=mat3(v.right.xyz,v.up.xyz,v.forward.xyz)*vec3(xy,-1.)*scene_z+v.light.xyz;
+	float z=-q.z;
+	vec2 uv=q.xy*vec2(1.,-1.)*(v.right.w/max(z,0.0001))+size*0.5-0.5;
+	// Estimate surface slope from the live depth before testing taps.
+	vec2 slope=clamp(vec2(dFdx(z),dFdy(z))*v.eye.xy/size,vec2(-3.*z/v.right.w),vec2(3.*z/v.right.w));
+	if(d<=0. || z<v.eye.z || z>v.eye.w) discard;
+	vec4 sum=vec4(0);
+	for(int k=0;k<4;k++) {
+		ivec2 p=ivec2(floor(uv))+ivec2(k&1,k>>1);
+		if(any(lessThan(p,ivec2(0))) || any(greaterThanEqual(p,ivec2(size)))) continue;
+		vec2 delta=vec2(p)-uv;
+		float depth=imageLoad(linear_depth,p).x;
+		if(depth<=0. || abs(depth-z-dot(slope,delta))>max(0.002,0.35*z/v.right.w)) continue;
+		vec2 w=1.-abs(delta);
+		sum+=vec4(imageLoad(hdr,p).rgb,1.)*(w.x*w.y);
+	}
+	if(sum.w<0.01) discard;
+	color=vec4(sum.rgb/sum.w,0.);
+}
+)glsl";
+
 // Reconstruct the previous pose at current barycentric coordinates.
 static const char *temporal = R"glsl(
 layout(local_size_x=64) in;
@@ -1718,7 +1758,7 @@ R"glsl(
 		imageStore(diffuse,pixel,vec4(gi/float(strata),1));
 		return;
 	}
-	vec3 color=direct_light(p,n,m,view);
+	vec3 color=(uint(v.light.w)&4096u)!=0u ? vec3(0) : direct_light(p,n,m,view);
 	if(v.mode!=2u) {
 		// Reject neighbors off the local plane to preserve silhouette edges.
 		vec3 gi=vec3(0);
