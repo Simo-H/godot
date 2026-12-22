@@ -344,4 +344,28 @@ On Vulkan 1.2 devices with 64-bit integer shaders and 64-bit buffer atomics, eac
 
 Run the editor with `--headless --path cluster_lab/demo --script res://navigation_compare.gd` to compare 512 paths across two transforms. Compare the printed digest with the same script on the baseline build. Each region iteration stores world-space bounds for the path endpoint search. A block contains up to 16 consecutive polygons. Candidate faces retain their original order, layer filtering and distance comparisons.
 
-With the separate render thread and variable frame timing, frames with no physics step synchronize with the previous draw before process callbacks. The regular submit barrier still covers commands queued during processing. Set `GODOT_PACE_IDLE=0` before launch to disable the early wait for comparison. This changes callback timing and can reduce CPU overlap on workloads that depend on running callbacks while the previous draw is pending. No physics steps are skipped.
+### Idle frame pacing
+
+Set `rendering/driver/threads/idle_frame_pacing` in Project Settings. Godot reads this value at startup. It affects frames with no physics step when the separate render thread and render loop are enabled and fixed FPS simulation is off. It never skips a physics update or replaces the usual synchronization after process callbacks.
+
+| Project value | Mode | Before process callbacks |
+| --- | --- | --- |
+| 0 | Off | Allow callbacks to overlap the previous draw. |
+| 1 | Bounded (default) | After four valid samples, estimate the remaining draw time, subtract estimated process time and a 0.5 ms margin, then request at most 4 ms of sleep. |
+| 2 | Full | Synchronize with the render thread. This can reduce CPU overlap. |
+
+Bounded uses the previous CPU draw completion and callback costs, smoothed with an exponential moving average. It skips delays below 1 ms, resets after long gaps, and does not spin. OS scheduling can make actual sleep longer than requested. Render-thread completion does not imply GPU completion or presentation.
+
+Use the generated property on the matching .NET build to switch during play. Save the user's choice separately if it should persist across launches.
+
+```csharp
+Godot.Engine.IdleFramePacing = Godot.Engine.IdleFramePacingMode.Bounded;
+```
+
+For GDScript use `Engine.idle_frame_pacing = Engine.IDLE_FRAME_PACING_BOUNDED`. Off and Full are available through the same enum.
+
+For A/B tests set `GODOT_PACE_IDLE` before launching the process. The strings `off`, `bounded` and `full` override the project value and runtime changes. The old numeric overrides `0` and `1` still mean Off and Full. Use `bounded` for the middle mode. Unset the variable to restore runtime control.
+
+Set `GODOT_PACING_TRACE=1` to log mean times in microseconds per 120 eligible no-step frames. The input-to-submit estimate covers the interval from the input flush boundary through callbacks and the normal render-thread sync. It excludes device polling, physical input arrival, GPU execution and scanout. Use one mode per process for trace comparisons.
+
+Run `--headless --path cluster_lab/demo --script res://pacing_test.gd` with no override. When testing an override, append `-- --forced=2` for Full, `-- --forced=1` for Bounded or `-- --forced=0` for Off.

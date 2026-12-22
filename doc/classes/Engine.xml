@@ -312,6 +312,10 @@
 		</method>
 	</methods>
 	<members>
+		<member name="idle_frame_pacing" type="int" setter="set_idle_frame_pacing" getter="get_idle_frame_pacing" enum="Engine.IdleFramePacingMode" default="1">
+			Controls when process callbacks run on frames with no physics step. Only applies with a separate render thread, the render loop enabled and no fixed frame rate simulation. The normal synchronization before drawing always runs.
+			Initialized from [member ProjectSettings.rendering/driver/threads/idle_frame_pacing]. Changing this property takes effect on the next eligible frame and does not save a project setting. A valid [code]GODOT_PACE_IDLE[/code] environment override takes precedence for the lifetime of the process.
+		</member>
 		<member name="max_fps" type="int" setter="set_max_fps" getter="get_max_fps" default="0">
 			The maximum number of frames that can be rendered every second (FPS). A value of [code]0[/code] means the framerate is uncapped.
 			Limiting the FPS can be useful to reduce the host machine's power consumption, which reduces heat, noise emissions, and improves battery life.
@@ -353,4 +357,15 @@
 			[b]Note:[/b] This does not automatically adjust [member physics_ticks_per_second]. With values above [code]1.0[/code] physics simulation may become less precise, as each physics tick will stretch over a larger period of engine time. If you're modifying [member Engine.time_scale] to speed up simulation by a large factor, consider also increasing [member physics_ticks_per_second] to make the simulation more reliable.
 		</member>
 	</members>
+	<constants>
+		<constant name="IDLE_FRAME_PACING_OFF" value="0" enum="IdleFramePacingMode">
+			Allow process callbacks to overlap the previous draw.
+		</constant>
+		<constant name="IDLE_FRAME_PACING_BOUNDED" value="1" enum="IdleFramePacingMode">
+			Estimate the time left on the previous draw and subtract recent processing time. Request up to 4 ms of sleep before callbacks. Scheduling can cause longer delays.
+		</constant>
+		<constant name="IDLE_FRAME_PACING_FULL" value="2" enum="IdleFramePacingMode">
+			Wait for the rendering thread to finish the previous draw before callbacks. This may reduce throughput.
+		</constant>
+	</constants>
 </class>

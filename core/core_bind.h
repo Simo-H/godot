@@ -579,6 +579,22 @@ protected:
 
 public:
 	static Engine *get_singleton() { return singleton; }
+
+	enum IdleFramePacingMode {
+		IDLE_FRAME_PACING_OFF,
+		IDLE_FRAME_PACING_BOUNDED,
+		IDLE_FRAME_PACING_FULL,
+	};
+
+private:
+	SafeNumeric<int> idle_frame_pacing{ IDLE_FRAME_PACING_BOUNDED };
+	int idle_frame_override = -1;
+
+public:
+	void configure_idle_frame_pacing(int p_setting);
+	void set_idle_frame_pacing(IdleFramePacingMode p_mode);
+	IdleFramePacingMode get_idle_frame_pacing() const;
+
 	void set_physics_ticks_per_second(int p_ips);
 	int get_physics_ticks_per_second() const;
 
@@ -713,6 +729,7 @@ public:
 
 } // namespace CoreBind
 
+VARIANT_ENUM_CAST(CoreBind::Engine::IdleFramePacingMode);
 VARIANT_ENUM_CAST(CoreBind::Logger::ErrorType);
 VARIANT_ENUM_CAST(CoreBind::ResourceLoader::ThreadLoadStatus);
 VARIANT_ENUM_CAST(CoreBind::ResourceLoader::CacheMode);

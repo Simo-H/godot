@@ -1953,6 +1953,30 @@ double Engine::get_physics_interpolation_fraction() const {
 	return ::Engine::get_singleton()->get_physics_interpolation_fraction();
 }
 
+void Engine::configure_idle_frame_pacing(int p_setting) {
+	idle_frame_override = -1;
+	const String value = ::OS::get_singleton()->get_environment("GODOT_PACE_IDLE").strip_edges().to_lower();
+	if (value == "0" || value == "off") {
+		idle_frame_override = IDLE_FRAME_PACING_OFF;
+	} else if (value == "bounded") {
+		idle_frame_override = IDLE_FRAME_PACING_BOUNDED;
+	} else if (value == "1" || value == "full") {
+		idle_frame_override = IDLE_FRAME_PACING_FULL;
+	} else if (!value.is_empty()) {
+		WARN_PRINT("Ignoring invalid GODOT_PACE_IDLE. Use off, bounded or full.");
+	}
+	set_idle_frame_pacing(static_cast<IdleFramePacingMode>(p_setting));
+}
+
+void Engine::set_idle_frame_pacing(IdleFramePacingMode p_mode) {
+	ERR_FAIL_INDEX(int(p_mode), int(IDLE_FRAME_PACING_FULL) + 1);
+	idle_frame_pacing.set(p_mode);
+}
+
+Engine::IdleFramePacingMode Engine::get_idle_frame_pacing() const {
+	return static_cast<IdleFramePacingMode>(idle_frame_override >= 0 ? idle_frame_override : idle_frame_pacing.get());
+}
+
 void Engine::set_max_fps(int p_fps) {
 	::Engine::get_singleton()->set_max_fps(p_fps);
 }
@@ -2138,6 +2162,11 @@ void Engine::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_physics_jitter_fix", "physics_jitter_fix"), &Engine::set_physics_jitter_fix);
 	ClassDB::bind_method(D_METHOD("get_physics_jitter_fix"), &Engine::get_physics_jitter_fix);
 	ClassDB::bind_method(D_METHOD("get_physics_interpolation_fraction"), &Engine::get_physics_interpolation_fraction);
+	BIND_ENUM_CONSTANT(IDLE_FRAME_PACING_OFF);
+	BIND_ENUM_CONSTANT(IDLE_FRAME_PACING_BOUNDED);
+	BIND_ENUM_CONSTANT(IDLE_FRAME_PACING_FULL);
+	ClassDB::bind_method(D_METHOD("set_idle_frame_pacing", "mode"), &Engine::set_idle_frame_pacing);
+	ClassDB::bind_method(D_METHOD("get_idle_frame_pacing"), &Engine::get_idle_frame_pacing);
 	ClassDB::bind_method(D_METHOD("set_max_fps", "max_fps"), &Engine::set_max_fps);
 	ClassDB::bind_method(D_METHOD("get_max_fps"), &Engine::get_max_fps);
 
@@ -2190,6 +2219,7 @@ void Engine::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "print_to_stdout"), "set_print_to_stdout", "is_printing_to_stdout");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "physics_ticks_per_second"), "set_physics_ticks_per_second", "get_physics_ticks_per_second");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "max_physics_steps_per_frame"), "set_max_physics_steps_per_frame", "get_max_physics_steps_per_frame");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "idle_frame_pacing", PROPERTY_HINT_ENUM, "Off,Bounded,Full"), "set_idle_frame_pacing", "get_idle_frame_pacing");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "max_fps"), "set_max_fps", "get_max_fps");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "time_scale"), "set_time_scale", "get_time_scale");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "physics_jitter_fix"), "set_physics_jitter_fix", "get_physics_jitter_fix");
