@@ -25,6 +25,12 @@ Use **Open-CSharp-Editor.cmd** to edit the sample, or **Run-CSharp-RTX.cmd** to 
 
 To rebuild, run .\build-managed.ps1 -Python followed by your Python executable path. This builds the Mono editor, generates glue, builds GodotSharp and the editor tools, and compiles the C# sample. It requires .NET 10, SCons, zstandard, Visual Studio C++ tools and NuGet access on first restore. The desktop editor build and in-editor C# execution were tested. Standalone .NET exports and project migration are outside this test.
 
+### Managed collection lifetimes
+
+Regenerate the C# glue and rebuild the managed assemblies when updating from an older engine build. Generated native calls retain the managed owners of borrowed array and dictionary storage through the call, including temporary empty collections used for optional arguments. Export again with the matching GodotSharp assembly.
+
+Run `res://CollectionLifetimeTest.tscn` in the built managed demo with `--render-thread separate` to upload 20,000 meshes with temporary arrays while another thread forces garbage collection. Set `DOTNET_TieredCompilation=0` in the test process to exercise optimized bindings immediately. Expect `GC PASS`.
+
 ## Launch the GPU demos
 
 - **Run-Streamed-Rig.cmd** combines disk-backed geometry, eight bone influences, GPU morphs, an emissive texture graph, virtual albedo, normal and ORM mips, motion vectors and temporal lighting. Escape exits.
