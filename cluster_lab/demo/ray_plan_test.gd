@@ -16,10 +16,13 @@ func check(rd: RenderingDevice, shader: RID, pipeline: RID, count: int, slots: i
 			schedule[i] = count - i
 			schedule[slots + i] = i * 64
 	if scenario >= 2:
-		# Two 64-face islands leave two holes. Only scenario 3 needs compaction.
+		# Two 64-face islands leave two holes. Scenarios 3 and 4 need compaction.
 		schedule[0] = 1
 		schedule[1] = 2
 		schedule[slots + 1] = 128
+	if scenario == 4:
+		schedule[2] = 3
+		schedule[slots + 2] = 320
 	var prior := schedule.slice(0, slots)
 	var hot: Array[int] = []
 	var weights := PackedInt64Array()
@@ -33,8 +36,12 @@ func check(rd: RenderingDevice, shader: RID, pipeline: RID, count: int, slots: i
 			size = 1 + (i * 37) % 192
 		if scenario >= 2:
 			eligible = true
-			hits = 4 - i
-			size = [64, 64, 64 if scenario == 2 else 128, 1][i]
+			if scenario == 4:
+				hits = maxi(0, 4 - i)
+				size = 192 if i == 3 else 64
+			else:
+				hits = 4 - i
+				size = [64, 64, 64 if scenario == 2 else 128, 1][i]
 		schedule[2 * slots + i] = size
 		scores.append(-2147483648 + hits if eligible else hits)
 		decayed.append(-2147483648 + (hits >> 1) if eligible else 0)
@@ -110,6 +117,9 @@ func check(rd: RenderingDevice, shader: RID, pipeline: RID, count: int, slots: i
 		ok = ok and offsets[1] == 128
 	if scenario == 3:
 		ok = ok and offsets == PackedInt32Array([0, 64, 128, 0])
+	if scenario == 4:
+		# Only slot 1 must move. A full repack would also evict slot 2.
+		ok = ok and offsets == PackedInt32Array([0, 64, 320, 128, 0, 0])
 	if not ok:
 		printerr("scenario=", scenario, " offsets=", offsets, " count=", count, " slots=", slots, " enabled=", enabled, " expected=", expected, " got=", actual)
 	rd.free_rid(bindings)
@@ -146,6 +156,7 @@ func run() -> void:
 						ok = check(rd, shader, pipeline, count, slots, enabled, scenario) and ok
 	for scenario in [2, 3]:
 		ok = check(rd, shader, pipeline, 4, 4, true, scenario) and ok
+	ok = check(rd, shader, pipeline, 6, 6, true, 4) and ok
 	rd.free_rid(pipeline)
 	rd.free_rid(shader)
 	rd.free()

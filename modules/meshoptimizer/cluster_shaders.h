@@ -845,6 +845,7 @@ layout(std430,binding=1) buffer Schedule { uint schedule[]; };
 shared uvec2 ranks[256];
 shared uint prior[64], retained[64], incoming[64], bases[64], lengths[64];
 shared uvec2 gaps[65];
+shared uint following[65];
 uint faces(uint owner) {
 	return owner==0u ? 0u : schedule[2u*v.clusters+owner-1u];
 }
@@ -937,21 +938,25 @@ void main() {
 	barrier();
 	// Each retained interval contributes one following gap, plus the head.
 	for(uint j=lane;j<=slots;j+=64u) {
-		uint start=0u, end=v.sun;
+		uint start=0u, end=v.sun, successor=slots+1u;
 		if(j>0u) {
 			start=bases[j-1u]+lengths[j-1u];
 			if(lengths[j-1u]==0u) end=0u;
 		}
 		for(uint k=0u;k<slots;k++) {
-			if(lengths[k]!=0u && bases[k]>=start) end=min(end,bases[k]);
+			if(lengths[k]!=0u && bases[k]>=start && bases[k]<end) {
+				end=bases[k];
+				successor=k+1u;
+			}
 		}
 		gaps[j]=uvec2(start,end-start);
+		following[j]=successor;
 	}
 	barrier();
 	// Best-fit over at most 65 gaps. Compact only when fragmentation
 	// prevents an admitted cut from fitting, as moves require BLAS builds.
 	if(lane!=0u) return;
-	bool repack=false;
+	uint pending=0u;
 	uint vacancy=0u;
 	for(uint k=0u;k<slots;k++) {
 		if(incoming[k]==0u) continue;
@@ -967,18 +972,48 @@ void main() {
 		}
 		if(best<=slots) {
 			bases[vacancy]=gaps[best].x;
-			gaps[best].x+=size;
-			gaps[best].y-=size;
+			// Split the gap and splice the new range into physical order.
+			gaps[vacancy+1u]=uvec2(gaps[best].x+size,gaps[best].y-size);
+			following[vacancy+1u]=following[best];
+			following[best]=vacancy+1u;
+			gaps[best].y=0u;
 		} else {
-			repack=true;
+			bases[vacancy]=v.sun;
+			pending+=size;
 		}
 		vacancy++;
 	}
-	uint cursor=0u;
+	if(pending!=0u) {
+		// Find the shortest run of adjacent gaps that can hold the
+		// deferred cuts. Sliding just these ranges leaves other BLAS intact.
+		uint left=0u, right=0u, space=0u, span=0u;
+		uint first=0u, count=slots+2u;
+		while(right<=slots) {
+			space+=gaps[right].y;
+			span++;
+			while(space>=pending) {
+				if(span<count) { first=left; count=span; }
+				space-=gaps[left].y;
+				left=following[left];
+				span--;
+			}
+			right=following[right];
+		}
+		uint cursor=gaps[first].x;
+		for(uint i=1u;i<count;i++) {
+			first=following[first];
+			bases[first-1u]=cursor;
+			cursor+=lengths[first-1u];
+		}
+		for(uint k=0u;k<slots;k++) {
+			if(bases[k]!=v.sun) continue;
+			bases[k]=cursor;
+			cursor+=lengths[k];
+		}
+	}
 	for(uint k=0u;k<slots;k++) {
 		schedule[k]=retained[k];
-		schedule[slots+k]=retained[k]==0u ? 0u : (repack ? cursor : bases[k]);
-		cursor+=lengths[k];
+		schedule[slots+k]=bases[k];
 	}
 }
 )glsl";
