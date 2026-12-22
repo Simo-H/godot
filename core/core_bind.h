@@ -587,7 +587,7 @@ public:
 	};
 
 private:
-	SafeNumeric<int> idle_frame_pacing{ IDLE_FRAME_PACING_OFF };
+	SafeNumeric<int> idle_frame_pacing{ IDLE_FRAME_PACING_BOUNDED };
 	int idle_frame_override = -1;
 
 public:

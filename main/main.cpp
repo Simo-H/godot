@@ -2246,7 +2246,7 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 	Engine::get_singleton()->set_max_physics_steps_per_frame(GLOBAL_DEF_BASIC(PropertyInfo(Variant::INT, "physics/common/max_physics_steps_per_frame", PROPERTY_HINT_RANGE, "1,100,1"), 8));
 	Engine::get_singleton()->set_physics_jitter_fix(GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "physics/common/physics_jitter_fix", PROPERTY_HINT_RANGE, "0,2,0.001,or_greater"), 0.5));
 	Engine::get_singleton()->set_max_fps(GLOBAL_DEF(PropertyInfo(Variant::INT, "application/run/max_fps", PROPERTY_HINT_RANGE, "0,1000,1"), 0));
-	CoreBind::Engine::get_singleton()->configure_idle_frame_pacing(GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/driver/threads/idle_frame_pacing", PROPERTY_HINT_ENUM, "Off,Bounded,Full"), 0));
+	CoreBind::Engine::get_singleton()->configure_idle_frame_pacing(GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/driver/threads/idle_frame_pacing", PROPERTY_HINT_ENUM, "Off,Bounded,Full"), CoreBind::Engine::IDLE_FRAME_PACING_BOUNDED));
 	if (max_fps >= 0) {
 		Engine::get_singleton()->set_max_fps(max_fps);
 	}

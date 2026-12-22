@@ -312,7 +312,7 @@
 		</method>
 	</methods>
 	<members>
-		<member name="idle_frame_pacing" type="int" setter="set_idle_frame_pacing" getter="get_idle_frame_pacing" enum="Engine.IdleFramePacingMode" default="0">
+		<member name="idle_frame_pacing" type="int" setter="set_idle_frame_pacing" getter="get_idle_frame_pacing" enum="Engine.IdleFramePacingMode" default="1">
 			Controls when process callbacks run on frames with no physics step. Only applies with a separate render thread, the render loop enabled and no fixed frame rate simulation. The normal synchronization before drawing always runs.
 			Initialized from [member ProjectSettings.rendering/driver/threads/idle_frame_pacing]. Changing this property takes effect on the next eligible frame and does not save a project setting. A valid [code]GODOT_PACE_IDLE[/code] environment override takes precedence for the lifetime of the process.
 		</member>

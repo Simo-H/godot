@@ -2948,7 +2948,7 @@
 			If [code]true[/code], performs a previous depth pass before rendering 3D materials. This increases performance significantly in scenes with high overdraw, when complex materials and lighting are used. However, in scenes with few occluded surfaces, the depth prepass may reduce performance. If your game is viewed from a fixed angle that makes it easy to avoid overdraw (such as top-down or side-scrolling perspective), consider disabling the depth prepass to improve performance. This setting can be changed at run-time to optimize performance depending on the scene currently being viewed.
 			[b]Note:[/b] Depth prepass is only supported when using the Forward+ or Compatibility rendering method. When using the Mobile rendering method, there is no depth prepass performed.
 		</member>
-		<member name="rendering/driver/threads/idle_frame_pacing" type="int" setter="" getter="" default="0">
+		<member name="rendering/driver/threads/idle_frame_pacing" type="int" setter="" getter="" default="1">
 			Startup value of [member Engine.idle_frame_pacing]. Select Off, Bounded or Full. Only applies when using the separate rendering thread. Change [member Engine.idle_frame_pacing] during play to switch modes without restarting.
 			[code]GODOT_PACE_IDLE[/code] can force [code]off[/code], [code]bounded[/code] or [code]full[/code]. For compatibility, environment values [code]0[/code] and [code]1[/code] force Off and Full respectively.
 		</member>

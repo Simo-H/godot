@@ -350,8 +350,8 @@ Set `rendering/driver/threads/idle_frame_pacing` in Project Settings. Godot read
 
 | Project value | Mode | Before process callbacks |
 | --- | --- | --- |
-| 0 | Off (default) | Allow callbacks to overlap the previous draw. |
-| 1 | Bounded | After four valid samples, estimate the remaining draw time, subtract estimated process time and a 0.5 ms margin, then request at most 4 ms of sleep. |
+| 0 | Off | Allow callbacks to overlap the previous draw. |
+| 1 | Bounded (default) | After four valid samples, estimate the remaining draw time, subtract estimated process time and a 0.5 ms margin, then request at most 4 ms of sleep. |
 | 2 | Full | Synchronize with the render thread. This can reduce CPU overlap. |
 
 Bounded uses the previous CPU draw completion and callback costs, smoothed with an exponential moving average. It skips delays below 1 ms, resets after long gaps, and does not spin. OS scheduling can make actual sleep longer than requested. Render-thread completion does not imply GPU completion or presentation.
