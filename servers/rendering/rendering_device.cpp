@@ -8725,7 +8725,10 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 	main_queue = driver->command_queue_create(main_queue_family, true);
 	ERR_FAIL_COND_V(!main_queue, FAILED);
 
-	transfer_queue_family = driver->command_queue_family_get(RDD::COMMAND_QUEUE_FAMILY_TRANSFER_BIT);
+	// A/B diagnostic for drivers that stall on dedicated transfer queues.
+	// Keep distinct logical queues, fences and semaphore dependencies.
+	const bool graphics_transfers = OS::get_singleton()->get_current_rendering_driver_name() == "vulkan" && OS::get_singleton()->get_environment("GODOT_VULKAN_GRAPHICS_TRANSFERS") == "1";
+	transfer_queue_family = graphics_transfers ? main_queue_family : driver->command_queue_family_get(RDD::COMMAND_QUEUE_FAMILY_TRANSFER_BIT);
 	if (!transfer_queue_family) {
 		// Use main queue family if transfer queue family is not supported.
 		transfer_queue_family = main_queue_family;
