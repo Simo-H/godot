@@ -348,6 +348,12 @@ On Vulkan 1.2 devices with 64-bit integer shaders and 64-bit buffer atomics, eac
 
 Run the editor with `--headless --path cluster_lab/demo --script res://navigation_compare.gd` to compare 512 paths across two transforms. Compare the printed digest with the same script on the baseline build. Each region iteration stores world-space bounds for the path endpoint search. A block contains up to 16 consecutive polygons. Candidate faces retain their original order, layer filtering and distance comparisons.
 
+### Loading with a saturated worker pool
+
+A pool worker waiting for a task group can claim a queued task from that group and process its remaining indices. This allows a mesh loader holding a shader version lock to complete compilation even when other workers need the same lock. It does not run unrelated queued jobs from that wait.
+
+For the regression test, use an empty scratch project with `threading/worker_pool/max_threads` set to 2, then 12. Run the headless editor with `--path <scratch> --script <absolute-path-to-cluster_lab/demo/nested_group_test.gd>` and the default single-threaded rendering server. Use a separate process with a timeout because the test deliberately occupies every pool thread before requesting compilation work. Expect `NESTED GROUP PASS` after both high and low priority groups complete.
+
 ### Idle frame pacing
 
 Set `rendering/driver/threads/idle_frame_pacing` in Project Settings. Godot reads this value at startup. It affects frames with no physics step when the separate render thread and render loop are enabled and fixed FPS simulation is off. It never skips a physics update or replaces the usual synchronization after process callbacks.
