@@ -75,6 +75,8 @@ void RenderingServerDefault::request_frame_drawn_callback(const Callable &p_call
 }
 
 void RenderingServerDefault::_draw(bool p_swap_buffers, double frame_step) {
+	static const bool trace_pacing = OS::get_singleton()->get_environment("GODOT_PACING_TRACE") == "1";
+	const uint64_t draw_start = trace_pacing ? OS::get_singleton()->get_ticks_usec() : 0;
 	GodotProfileZoneGroupedFirst(_profile_zone, "rasterizer->begin_frame");
 	RSG::rasterizer->begin_frame(frame_step);
 
@@ -107,13 +109,16 @@ void RenderingServerDefault::_draw(bool p_swap_buffers, double frame_step) {
 	RSG::scene->render_probes();
 
 	GodotProfileZoneGrouped(_profile_zone, "viewport->draw_viewports");
+	const uint64_t viewport_start = trace_pacing ? OS::get_singleton()->get_ticks_usec() : 0;
 	RSG::viewport->draw_viewports(p_swap_buffers);
 
 	GodotProfileZoneGrouped(_profile_zone, "canvas_render->update");
 	RSG::canvas_render->update();
 
 	GodotProfileZoneGrouped(_profile_zone, "rasterizer->end_frame");
+	const uint64_t end_start = trace_pacing ? OS::get_singleton()->get_ticks_usec() : 0;
 	RSG::rasterizer->end_frame(p_swap_buffers);
+	const uint64_t end_finish = trace_pacing ? OS::get_singleton()->get_ticks_usec() : 0;
 
 #ifndef XR_DISABLED
 	if (xr_server != nullptr) {
@@ -211,8 +216,15 @@ void RenderingServerDefault::_draw(bool p_swap_buffers, double frame_step) {
 
 	GodotProfileZoneGrouped(_profile_zone, "memory_info");
 	RSG::utilities->update_memory_info();
-	if (create_thread) {
-		IdleFramePacer::draw_finished(OS::get_singleton()->get_ticks_usec());
+	if (create_thread || trace_pacing) {
+		const uint64_t finish = OS::get_singleton()->get_ticks_usec();
+		if (create_thread) {
+			IdleFramePacer::draw_finished(finish);
+		}
+		if (trace_pacing && finish - draw_start >= 25000) {
+			print_line(vformat("Render spike end_us=%d total_us=%d begin_us=%d scene_us=%d viewport_canvas_us=%d end_frame_us=%d post_us=%d",
+					finish, finish - draw_start, time_usec - draw_start, viewport_start - time_usec, end_start - viewport_start, end_finish - end_start, finish - end_finish));
+		}
 	}
 }
 
