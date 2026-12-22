@@ -1355,6 +1355,8 @@ private:
 
 		// --- Top Level ---
 		uint32_t max_instance_count = 0;
+		bool allow_tlas_update = false;
+		LocalVector<uint8_t> active_instances;
 
 		struct InstanceBuffer {
 			RDD::BufferID driver_id;

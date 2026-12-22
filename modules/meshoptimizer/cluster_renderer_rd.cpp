@@ -1542,7 +1542,8 @@ bool ClusterRendererRD::allocate_scene(Vector2i p_resolution) {
 		ray_indices = keep(rd->index_buffer_create(indices.size(), RD::INDEX_BUFFER_FORMAT_UINT32, indices.span().reinterpret<uint8_t>(), false, build_input));
 		ERR_FAIL_COND_V(ray_indices.is_null(), false);
 	}
-	world = keep(rd->tlas_create(instances.size(), 0));
+	const bool refit_world = OS::get_singleton()->get_current_rendering_driver_name() == "vulkan" && OS::get_singleton()->get_environment("GODOT_CLUSTER_TLAS_REFIT") != "0";
+	world = keep(rd->tlas_create(instances.size(), refit_world ? RD::ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT : 0));
 	ERR_FAIL_COND_V(world.is_null(), false);
 
 
