@@ -274,7 +274,7 @@ class ClusterRendererRD : public RefCounted {
 	RID indirect;
 	Vector<RID> resources;
 	RID triangles, metadata, material_buffer, commands, visible, cache, world, gbuffer, framebuffer, output;
-	Pass select, raster, lighting, reduce, tiny, match_cards;
+	Pass select, raster, lighting, reduce, tiny, match_cards, rank_rays;
 	RID raster_pages, requests, pyramid, micro_ids, micro_queue, lighting_queue, lit_blocks, winners, albedo, depth_out;
 	Vector<Cluster> table;
 	Vector<uint32_t> wanted;
@@ -306,7 +306,7 @@ class ClusterRendererRD : public RefCounted {
 	Vector<Vector<int>> ray_cuts;
 	Vector<RID> fallback_blas;
 	Vector<uint32_t> requested_cuts;
-	RID ray_detail, ray_scores, ray_indices;
+	RID ray_detail, ray_scores, ray_schedule, ray_indices;
 	uint32_t ray_stride = 0, ray_builds = 0, ray_drops = 0, ray_plans = 0, ray_stamp = 0;
 	void ray_feedback(PackedByteArray p_bytes, int64_t p_generation, int64_t p_frame);
 	void stream_rays(Vector<uint8_t> &r_keep);
