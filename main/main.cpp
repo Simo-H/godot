@@ -5040,6 +5040,7 @@ bool Main::iteration() {
 	XRServer::get_singleton()->_process();
 #endif // XR_DISABLED
 
+	static const bool trace_pacing = OS::get_singleton()->get_environment("GODOT_PACING_TRACE") == "1";
 	GodotProfileZoneGrouped(_profile_zone, "physics");
 	for (int iters = 0; iters < advance.physics_steps; ++iters) {
 		GodotProfileZone("Physics Step");
@@ -5071,6 +5072,7 @@ bool Main::iteration() {
 		PhysicsServer2D::get_singleton()->flush_queries();
 #endif // PHYSICS_2D_DISABLED
 
+		const uint64_t before_callbacks = trace_pacing ? OS::get_singleton()->get_ticks_usec() : 0;
 		GodotProfileZoneGrouped(_physics_zone, "physics_process");
 		if (OS::get_singleton()->get_main_loop()->physics_process(physics_step * time_scale)) {
 #ifndef PHYSICS_3D_DISABLED
@@ -5085,6 +5087,7 @@ bool Main::iteration() {
 			break;
 		}
 
+		const uint64_t after_callbacks = trace_pacing ? OS::get_singleton()->get_ticks_usec() : 0;
 #if !defined(NAVIGATION_2D_DISABLED) || !defined(NAVIGATION_3D_DISABLED)
 		uint64_t navigation_begin = OS::get_singleton()->get_ticks_usec();
 
@@ -5103,6 +5106,7 @@ bool Main::iteration() {
 		message_queue->flush();
 #endif // !defined(NAVIGATION_2D_DISABLED) || !defined(NAVIGATION_3D_DISABLED)
 
+		const uint64_t before_step = trace_pacing ? OS::get_singleton()->get_ticks_usec() : 0;
 #ifndef PHYSICS_3D_DISABLED
 		GodotProfileZoneGrouped(_profile_zone, "3D physics");
 		PhysicsServer3D::get_singleton()->end_sync();
@@ -5115,10 +5119,20 @@ bool Main::iteration() {
 		PhysicsServer2D::get_singleton()->step(physics_step * time_scale);
 #endif // PHYSICS_2D_DISABLED
 
+		const uint64_t after_step = trace_pacing ? OS::get_singleton()->get_ticks_usec() : 0;
 		message_queue->flush();
 
 		GodotProfileZoneGrouped(_profile_zone, "main loop iteration end");
 		OS::get_singleton()->get_main_loop()->iteration_end();
+
+		if (trace_pacing) {
+			const uint64_t finish = OS::get_singleton()->get_ticks_usec();
+			if (finish - physics_begin >= 12000) {
+				print_line(vformat("Physics spike tick=%d end_us=%d total_us=%d prepare_sync_us=%d callbacks_us=%d navigation_flush_us=%d step_us=%d finish_us=%d",
+						Engine::get_singleton()->get_physics_frames(), finish, finish - physics_begin, before_callbacks - physics_begin, after_callbacks - before_callbacks,
+						before_step - after_callbacks, after_step - before_step, finish - after_step));
+			}
+		}
 
 		physics_process_ticks = MAX(physics_process_ticks, OS::get_singleton()->get_ticks_usec() - physics_begin); // keep the largest one for reference
 		physics_process_max = MAX(OS::get_singleton()->get_ticks_usec() - physics_begin, physics_process_max);
@@ -5134,7 +5148,6 @@ bool Main::iteration() {
 	const auto pacing = CoreBind::Engine::get_singleton()->get_idle_frame_pacing();
 	const bool eligible = OS::get_singleton()->is_separate_thread_rendering_enabled() && fixed_fps == -1 && RenderingServer::get_singleton()->is_render_loop_enabled();
 	const bool bounded = eligible && pacing == CoreBind::Engine::IDLE_FRAME_PACING_BOUNDED;
-	static const bool trace_pacing = OS::get_singleton()->get_environment("GODOT_PACING_TRACE") == "1";
 	const uint64_t input_ready = trace_pacing ? OS::get_singleton()->get_ticks_usec() : 0;
 	if (!bounded) {
 		idle_pacer.reset();
