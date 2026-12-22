@@ -836,6 +836,48 @@ void main() {
 }
 )glsl";
 
+// Only runs when a rigid ray cut is promoted. The fixed cut owns the
+// radiance charts. Independent simplification can reorder or flip edges.
+static const char *match_cards = R"glsl(
+layout(local_size_x=64) in;
+layout(std430,binding=0) readonly buffer Proxy { Triangle proxy[]; };
+layout(std430,binding=1) buffer Detail { Triangle detail[]; };
+float edge_distance2(vec3 d,vec3 e) {
+	vec3 r=d-e*clamp(dot(d,e)/max(dot(e,e),1e-24),0.,1.);
+	return dot(r,r);
+}
+void main() {
+	uint i=gl_GlobalInvocationID.x;
+	if(i>=v.surfaces) return;
+	i+=v.base_pages;
+	vec3 a=detail[i].p[0].xyz, b=detail[i].p[1].xyz, c=detail[i].p[2].xyz;
+	vec3 center=(a+b+c)/3.;
+	vec3 normal=cross(b-a,c-a);
+	normal*=inversesqrt(max(dot(normal,normal),1e-24));
+	float scale=max(dot(b-a,b-a),max(dot(c-a,c-a),dot(b-c,b-c)));
+	float best=3.402823e38;
+	uint match=v.pool_size;
+	for(uint j=v.pool_size;j<v.pool_size+v.clusters;j++) {
+		vec3 d=center-proxy[j].p[0].xyz;
+		vec3 e=proxy[j].p[1].xyz-proxy[j].p[0].xyz;
+		vec3 f=proxy[j].p[2].xyz-proxy[j].p[0].xyz;
+		vec3 n=cross(e,f);
+		float nn=dot(n,n);
+		if(nn<1e-24) continue;
+		// Prefer the correct side of thin walls, even at seams.
+		float cost=scale*0.25*(1.-clamp(dot(normal,n)*inversesqrt(nn),-1.,1.));
+		float h=dot(d,n);
+		if(cost+h*h/nn>=best) continue;
+		float u=dot(cross(d,f),n), w=dot(cross(e,d),n);
+		if(u>=0. && w>=0. && u+w<=nn) cost+=h*h/nn;
+		else cost+=min(edge_distance2(d,e),min(edge_distance2(d,f),edge_distance2(d-e,f-e)));
+		if(cost<best) { best=cost; match=j; }
+	}
+	// Detail-only metadata. Leave position, material UVs and normals intact.
+	detail[i].uv[1].z=float(match);
+}
+)glsl";
+
 static const char *trace = R"glsl(
 #extension GL_EXT_ray_query : require
 layout(local_size_x=64) in;
@@ -1097,6 +1139,10 @@ uint card_index(Triangle s,vec2 bary) {
 layout(std430,binding=23) readonly buffer Coverage { float mask_data[]; };
 uint hit_instance=0u;
 bool glass_path=false;
+bool sample_demand() {
+	return (uint(v.light.w)&2048u)!=0u && (v.mode==1u || v.mode==4u || v.mode==7u) &&
+			((gl_GlobalInvocationID.x+v.frame)&15u)==0u;
+}
 int query_hit(vec3 o, vec3 d, float tmax, out float distance_to_hit) {
 	rayQueryEXT q;
 	distance_to_hit=0.0;
@@ -1135,8 +1181,7 @@ int query_hit(vec3 o, vec3 d, float tmax, out float distance_to_hit) {
 		uint face=rayQueryGetIntersectionPrimitiveIndexEXT(q,true)+rayQueryGetIntersectionInstanceCustomIndexEXT(q,true);
 		// Sample secondary rays only. Baking the entire surface cache must
 		// not perpetually request all off-screen geometry.
-		if((uint(v.light.w)&2048u)!=0u && (v.mode==1u || v.mode==4u || v.mode==7u) &&
-				((gl_GlobalInvocationID.x+v.frame)&15u)==0u && (face<v.clusters || face>=0x800000u)) {
+		if(sample_demand() && (face<v.clusters || face>=0x800000u)) {
 			uint source=uint(ray_face(face).p[0].w);
 			if(source<uint(score.length())) atomicAdd(score[source],1u);
 		}
@@ -1147,6 +1192,15 @@ int query_hit(vec3 o, vec3 d, float tmax, out float distance_to_hit) {
 int trace_ray(vec3 o, vec3 d, float tmax) {
 	float t;
 	return query_hit(o,d,tmax,t);
+}
+// Visibility only needs a blocker. Keep nearest-hit traversal for
+// residency feedback and for any material requiring a coverage test.
+bool visibility_blocked(vec3 o,vec3 d,float tmax) {
+	if(!/*OPAQUE*/ || sample_demand()) return trace_ray(o,d,tmax)>=0;
+	rayQueryEXT q;
+	rayQueryInitializeEXT(q,scene,gl_RayFlagsOpaqueEXT|gl_RayFlagsTerminateOnFirstHitEXT,255,o,0.002,d,tmax);
+	while(rayQueryProceedEXT(q)) {}
+	return rayQueryGetIntersectionTypeEXT(q,true)==gl_RayQueryCommittedIntersectionTriangleEXT;
 }
 vec3 normal_at(Triangle t, vec3 p) {
 	vec3 a=t.p[1].xyz-t.p[0].xyz, b=t.p[2].xyz-t.p[0].xyz, d=p-t.p[0].xyz;
@@ -1350,7 +1404,7 @@ float shadowed(int light,vec3 p,vec3 n,vec3 d,float dist) {
 		for(bank=0u;bank<8u;bank++) {
 			if(sun_id()==0u || sun_id()==uint(light)) break;
 		}
-		if(bank>=8u || sun_id()==0u) return trace_ray(p+n*0.008,d,dist-0.005)>=0?1.:0.;
+		if(bank>=8u || sun_id()==0u) return visibility_blocked(p+n*0.008,d,dist-0.005)?1.:0.;
 		if(lights[light].power.w!=1.) {
 			vec2 uv=local_uv(-d)-0.5;
 			vec2 f=fract(uv);
@@ -1374,7 +1428,7 @@ float shadowed(int light,vec3 p,vec3 n,vec3 d,float dist) {
 				return blocked/weight;
 			}
 			record_stat(35,1u);
-			return trace_ray(p+n*0.008,d,dist-0.005)>=0?1.:0.;
+			return visibility_blocked(p+n*0.008,d,dist-0.005)?1.:0.;
 		}
 		uint level=shadow_level(p);
 		float scale=float(32u>>level);
@@ -1415,7 +1469,7 @@ float shadowed(int light,vec3 p,vec3 n,vec3 d,float dist) {
 		}
 		record_stat(35,1u);
 	}
-	return trace_ray(p+n*0.008,d,dist-0.005)>=0?1.:0.;
+	return visibility_blocked(p+n*0.008,d,dist-0.005)?1.:0.;
 }
 vec3 direct_light(vec3 p,vec3 n,Material m,vec3 eye) {
 	vec3 base=m.color.rgb*(1.0-m.pbr.x);
@@ -1492,7 +1546,16 @@ void write_card(uint face,uint index,uint bank,vec4 value) {
 	else cards[index*2u+uint(bank!=0u)]=value;
 }
 vec3 lookup(int hit,uint slot) {
-	return hit<0 ? vec3(0.07,0.09,0.14) : read_card(uint(hit),card_index(ray_face(uint(hit)),hit_bary),slot).rgb;
+	if(hit<0) return vec3(0.07,0.09,0.14);
+	Triangle t=ray_face(uint(hit));
+	vec2 bary=hit_bary;
+	if(uint(hit)>=0x800000u) {
+		vec3 point=t.p[0].xyz*(1.-bary.x-bary.y)+t.p[1].xyz*bary.x+t.p[2].xyz*bary.y;
+		t=tri[uint(t.uv[1].z)];
+		bary=max(coordinates(t,point),vec2(0));
+		bary/=max(1.,bary.x+bary.y);
+	}
+	return read_card(uint(hit),card_index(t,bary),slot).rgb;
 }
 )glsl"
 R"glsl(
@@ -1546,7 +1609,7 @@ vec3 gather_level(vec3 p,vec3 n,vec3 local,uint level) {
 		if(dot(n,delta)<0.015 || len<0.04) continue;
 		vec3 w=mix(1.-f,f,vec3(off));
 		float weight=w.x*w.y*w.z;
-		if(weight<0.001 || trace_ray(p+n*0.008,delta/len,len-0.015)>=0) continue;
+		if(weight<0.001 || visibility_blocked(p+n*0.008,delta/len,len-0.015)) continue;
 		for(int j=0;j<3;j++)
 			result+=volume[id].lobe[2*j+(n[j]<0.?1:0)].rgb*n[j]*n[j]*weight;
 		total+=weight;
@@ -1806,7 +1869,7 @@ R"glsl(
 				if(probe.normal.w>0. && weight>0.) {
 					vec3 delta=probe.point.xyz+probe.normal.xyz*0.012-o;
 					float span=length(delta);
-					if(span>0.018 && trace_ray(o,delta/span,span-0.006)>=0) continue;
+					if(span>0.018 && visibility_blocked(o,delta/span,span-0.006)) continue;
 				}
 				weight*=smoothstep(0.92,1.,dot(n,probe.normal.xyz));
 				gi+=weight*probe.radiance.rgb;
