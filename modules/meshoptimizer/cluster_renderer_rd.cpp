@@ -1241,8 +1241,7 @@ bool ClusterRendererRD::allocate_scene(Vector2i p_resolution) {
 			table.write[i].sphere.w += rigs[table[i].material].margin;
 		}
 	}
-	wanted.resize(pages.size());
-	wanted.fill(0);
+	bool has_children = false;
 	stream_dirty = true;
 	if (disk && !loaded && backing.is_valid()) {
 		backing->flush();
@@ -1257,9 +1256,16 @@ bool ClusterRendererRD::allocate_scene(Vector2i p_resolution) {
 		page.first = UINT32_MAX;
 		if (page.parent < 0) {
 			roots += page.count;
-			wanted.write[i] = 1;
+		} else {
+			has_children = true;
 		}
 	}
+	// The left child identifies the pair. Roots are pinned independently.
+	wanted.resize(has_children ? (table.size() + 31) / 32 : 0);
+	wanted.fill(0);
+	demand_window.resize(wanted.size() * DEMAND_FRAMES);
+	demand_window.fill(0);
+	demand_cursor = 0;
 	ERR_FAIL_COND_V(roots > 1000000, false);
 	capacity = total ? MIN(MAX(roots, budget), uint32_t(MIN(total, uint64_t(1000000)))) : 1u;
 	// Allocate a square radiance chart per leaf triangle. Increase density on
@@ -1318,7 +1324,7 @@ bool ClusterRendererRD::allocate_scene(Vector2i p_resolution) {
 	visible = keep(rd->storage_buffer_create(live_draw_base() * sizeof(uint32_t)));
 	cache = keep(rd->storage_buffer_create(MAX(1u, card_texels) * 2 * sizeof(F4)));
 	raster_pages = keep(rd->storage_buffer_create(capacity * sizeof(Triangle)));
-	requests = keep(rd->storage_buffer_create(MAX(1, int(table.size())) * 4));
+	requests = keep(rd->storage_buffer_create(MAX(1, int(wanted.size())) * 4));
 	pyramid = keep(rd->storage_buffer_create(((width + 3) / 4 * ((height + 3) / 4) * 5 + 64) * 4));
 	micro_ids = keep(rd->storage_buffer_create(capacity * 4));
 	micro_queue = keep(rd->storage_buffer_create(12, {}, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT));
@@ -1682,16 +1688,23 @@ bool ClusterRendererRD::initialize_pass(int p_phase) {
 // Feedback is delivered several frames after submission. Ignore callbacks
 // belonging to a previous initialization of this renderer.
 void ClusterRendererRD::feedback(PackedByteArray p_bytes, int64_t p_generation) {
-	if (!ready || p_generation != generation || p_bytes.size() != table.size() * 4) {
+	if (!ready || p_generation != generation || p_bytes.size() != wanted.size() * 4 || wanted.is_empty()) {
 		return;
 	}
-	const uint32_t *bits = reinterpret_cast<const uint32_t *>(p_bytes.ptr());
-	for (int i = 0; i < table.size(); i++) {
-		if (table[i].parent >= 0) {
-			uint32_t next = bits[i] ? 8 : MAX(0, int(wanted[i]) - 1);
-			stream_dirty |= (wanted[i] == 0) != (next == 0);
-			wanted.write[i] = next;
+	// A bit stays active for eight feedback samples, just like the old
+	// per-page countdown. Rotate only on successful readbacks.
+	const int words = wanted.size();
+	uint32_t *history = demand_window.ptrw();
+	uint32_t *active = wanted.ptrw();
+	memcpy(history + demand_cursor * words, p_bytes.ptr(), p_bytes.size());
+	demand_cursor = (demand_cursor + 1) % DEMAND_FRAMES;
+	for (int i = 0; i < words; i++) {
+		uint32_t mask = 0;
+		for (int j = 0; j < DEMAND_FRAMES; j++) {
+			mask |= history[j * words + i];
 		}
+		stream_dirty |= active[i] != mask;
+		active[i] = mask;
 	}
 }
 
@@ -1970,7 +1983,7 @@ void ClusterRendererRD::stream() {
 	// or the parent remains the drawable fallback for the whole region.
 	for (int i = 0; i < queue.size(); i++) {
 		const Cluster &p = table[queue[i]];
-		if (!p.left || !wanted[p.left] || !wanted[p.right]) {
+		if (!p.left || !(wanted[p.left >> 5] & (1u << (p.left & 31)))) {
 			continue;
 		}
 		uint32_t pair_count = table[p.left].count + table[p.right].count;
@@ -2242,8 +2255,8 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 	// Partial tiles use a linear visibility layout and the original grid scan.
 	const bool compact_probes = (feature_mask & 16912) == 16912 && ((width | height) & 7) == 0;
 	if (!same_visibility) {
-		if (!table.is_empty()) {
-			rd->buffer_clear(requests, 0, table.size() * 4);
+		if (!wanted.is_empty()) {
+			rd->buffer_clear(requests, 0, wanted.size() * 4);
 		}
 		const uint32_t dispatch[3] = { 0, 1, 1 };
 		rd->buffer_update(micro_queue, 0, sizeof(dispatch), dispatch);
@@ -2560,7 +2573,7 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 	// when feedback replaces fallback samples with resident texels.
 	view.base_pages = (prior_uploads != tile_uploads || prior_bakes != baked_maps) ? 1 : 0;
 	// Keep aging demand from the retained request buffer on a visibility hit.
-	if (!table.is_empty()) {
+	if (!wanted.is_empty()) {
 		rd->buffer_get_data_async(requests, callable_mp(this, &ClusterRendererRD::feedback).bind(int64_t(generation)));
 	}
 	if (!same_visibility) {
