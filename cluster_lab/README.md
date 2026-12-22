@@ -178,7 +178,7 @@ The VisualShader adapter in demo/addons/cluster_renderer/visual_graph.gd handles
 
 The temporal shader retains three previous world-space vertices per resident triangle. It checks vertex and material identity at each raster slot, then reconstructs the previous position from current barycentric coordinates. This includes rigid motion, bone deformation, blend shapes and camera movement. A changed triangle after page compaction skips reuse. get_motion() returns an RGBA32F texture. XY is the previous UV minus the current UV. ZW are internal reprojection data. First frames, direct-only frames and disabled temporal filtering output zero velocity.
 
-The diffuse pass compares the reprojected surface and world-space location, clamps history to a 3 by 3 neighborhood and accumulates up to twelve frames. Reflections reuse 75 percent of a clamped previous sample only when the primary reprojection is valid and the reflected primitive is unchanged. Direct lighting remains current. History can still trail rapidly changing shading. Depth and identity, double-buffered diffuse and reflection history, and motion together use 56 bytes per pixel, about 27.7 MiB at 960 by 540, plus 48 bytes per raster triangle for previous vertices. Counters 34 and 35 report diffuse history acceptance and rejection, 38 counts native composite draws and 39 and 40 report matched and mismatched reflected hits.
+The diffuse pass compares the reprojected surface, world-space location and shading normal. It clamps history to a 3 by 3 neighborhood of similarly oriented surfaces and accumulates up to twelve frames. The spatial filter also reduces contributions across creases. A 10-bit octahedral normal shares the existing history word with the sample age. The signed diffuse alpha carries the normal and probe flag before filtering. A normal dot product below 0.95 rejects diffuse history, and below 0.985 forces a new reflection ray. Run `res://normal_history_test.tscn` to check that a rotating mirror discards its old reflection link and accepts history again on the next stable frame. Reflections reuse 75 percent of a clamped previous sample only when the primary reprojection is valid and the reflected primitive is unchanged. Direct lighting remains current. History can still trail rapidly changing shading. Depth and identity, double-buffered diffuse and reflection history, and motion together use 56 bytes per pixel, about 27.7 MiB at 960 by 540, plus 48 bytes per raster triangle for previous vertices. Counters 34 and 35 report diffuse history acceptance and rejection, 38 counts native composite draws and 39 and 40 report matched and mismatched reflected hits.
 
 See demo/residency_test.gd for a two-process archive example that alternates a skinned sphere with a rigid sphere and forces texture replacement. The graph adds green emission to the first sphere.
 
@@ -312,6 +312,10 @@ Run the maps test with --pressure to exercise a 128 to 32 slot transition and re
 Keep the engine [MIT notice](../LICENSE.txt) and [third-party notices](../COPYRIGHT.txt) with binary distributions. Check additional dependencies and game content separately. See [Godot's distribution guidance](https://docs.godotengine.org/en/stable/about/complying_with_licenses.html).
 
 
+### Geometry page requests
+
+The visibility shader atomically sets the bit for the left child of each requested sibling pair. For N pages of a hierarchy, one feedback sample transfers 4 × ceil(N / 32) bytes. Root-only scenes skip the clear and readback. The CPU combines the last eight successful samples before scheduling sibling pairs. Both pages must fit or their parent stays visible. Run `res://stream_test.tscn` with and without `-- --disk` to exercise occlusion, reveal, eviction and comparison with hardware rasterization.
+
 ### Demand-driven hardware ray geometry
 
 Enable both out_of_core and stream_ray_geometry before adding ClusterLayer to the scene. For direct rendering, enable disk mode and include bit 11 (2048) in set_features before initialize and while rendering. Leaving it off keeps the normal ray cut. Turning it off after initialization returns all instances to the fixed cut on the next render.
@@ -389,6 +393,8 @@ For GDScript use `Engine.idle_frame_pacing = Engine.IDLE_FRAME_PACING_BOUNDED`. 
 For A/B tests set `GODOT_PACE_IDLE` before launching the process. The strings `off`, `bounded` and `full` override the project value and runtime changes. The old numeric overrides `0` and `1` still mean Off and Full. Use `bounded` for the middle mode. Unset the variable to restore runtime control.
 
 Set `GODOT_PACING_TRACE=1` to log mean times in microseconds per 120 eligible no-step frames. The input-to-submit estimate covers the interval from the input flush boundary through callbacks and the normal render-thread sync. It excludes device polling, physical input arrival, GPU execution and scanout. Use one mode per process for trace comparisons.
+
+On Vulkan the pacing trace lists the queue family and index for each queue and each slow submission or present call. Set `GODOT_VULKAN_GRAPHICS_TRANSFERS=1` before launch to test uploads on the graphics queue family. This keeps the transfer queue's logical synchronization and leaves presentation mode unchanged. The default selects the driver's preferred transfer family. Compare repeated runs on the same hardware before enabling this diagnostic option in a project.
 
 The pacing trace also splits physics ticks of at least 12 ms into preparation and query synchronization, main-loop callbacks, navigation and its deferred flush, physics server stepping, and final deferred work. Times include waits. A long physics tick alone does not establish a slow physics simulation.
 
