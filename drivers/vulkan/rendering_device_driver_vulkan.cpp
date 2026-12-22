@@ -3246,6 +3246,10 @@ RDD::CommandQueueID RenderingDeviceDriverVulkan::command_queue_create(CommandQue
 
 	ERR_FAIL_COND_V_MSG(picked_queue_index >= queue_family.size(), CommandQueueID(), "Couldn't find a Vulkan command queue in the picked family.");
 
+	if (OS::get_singleton()->get_environment("GODOT_PACING_TRACE") == "1") {
+		print_line(vformat("Vulkan queue family=%d index=%d main=%d", family_index, picked_queue_index, int(p_identify_as_main_queue)));
+	}
+
 #if defined(SWAPPY_FRAME_PACING_ENABLED)
 	if (swappy_frame_pacer_enable) {
 		// Reuse the stored VkQueue handle; the Android Emulator's gfxstream driver returns a different one from each vkGetDeviceQueue() call.
@@ -3352,7 +3356,7 @@ Error RenderingDeviceDriverVulkan::command_queue_execute_and_present(CommandQueu
 		if (trace_pacing) {
 			const uint64_t finish = OS::get_singleton()->get_ticks_usec();
 			if (finish - before_lock >= 25000) {
-				print_line(vformat("Vulkan submit spike end_us=%d lock_us=%d call_us=%d", finish, before_submit - before_lock, finish - before_submit));
+				print_line(vformat("Vulkan submit spike end_us=%d lock_us=%d call_us=%d family=%d index=%d", finish, before_submit - before_lock, finish - before_submit, command_queue->queue_family, command_queue->queue_index));
 			}
 		}
 
@@ -3421,7 +3425,7 @@ Error RenderingDeviceDriverVulkan::command_queue_execute_and_present(CommandQueu
 		if (trace_pacing) {
 			const uint64_t finish = OS::get_singleton()->get_ticks_usec();
 			if (finish - before_lock >= 25000) {
-				print_line(vformat("Vulkan present spike end_us=%d lock_us=%d call_us=%d", finish, before_present - before_lock, finish - before_present));
+				print_line(vformat("Vulkan present spike end_us=%d lock_us=%d call_us=%d family=%d index=%d", finish, before_present - before_lock, finish - before_present, command_queue->queue_family, command_queue->queue_index));
 			}
 		}
 

@@ -278,6 +278,9 @@ class ClusterRendererRD : public RefCounted {
 	RID raster_pages, requests, pyramid, micro_ids, micro_queue, lighting_queue, lit_blocks, winners, albedo, depth_out;
 	Vector<Cluster> table;
 	Vector<uint32_t> wanted;
+	static constexpr int DEMAND_FRAMES = 8;
+	Vector<uint32_t> demand_window;
+	int demand_cursor = 0;
 	bool stream_dirty = true, tile_demand_dirty = true;
 	uint32_t stream_policy = 0;
 	Vector<uint32_t> pixels;
