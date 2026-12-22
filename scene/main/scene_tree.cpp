@@ -854,6 +854,11 @@ void SceneTree::process_tweens(double p_delta, bool p_physics) {
 }
 
 void SceneTree::finalize() {
+	// The last iteration may have queued a draw even when it requested
+	// exit. Finish that draw before deleting nodes used by render callbacks.
+	if (OS::get_singleton()->is_separate_thread_rendering_enabled() && RenderingServer::get_singleton()) {
+		RenderingServer::get_singleton()->sync();
+	}
 	_flush_delete_queue();
 
 	_flush_ugc();

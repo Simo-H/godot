@@ -8133,11 +8133,15 @@ RenderingDevice::DriverWorkarounds RenderingDevice::get_driver_workarounds() con
 void RenderingDevice::swap_buffers(bool p_present) {
 	ERR_RENDER_THREAD_GUARD();
 
+	static const bool trace_pacing = OS::get_singleton()->get_environment("GODOT_PACING_TRACE") == "1";
+	const uint64_t start = trace_pacing ? OS::get_singleton()->get_ticks_usec() : 0;
 	GodotProfileZoneGroupedFirst(_profile_zone, "_end_frame");
 	_end_frame();
 
 	GodotProfileZoneGrouped(_profile_zone, "_execute_frame");
+	const uint64_t execute = trace_pacing ? OS::get_singleton()->get_ticks_usec() : 0;
 	_execute_frame(p_present);
+	const uint64_t begin = trace_pacing ? OS::get_singleton()->get_ticks_usec() : 0;
 
 	// Advance to the next frame and begin recording again.
 	frame = (frame + 1) % frames.size();
@@ -8149,6 +8153,12 @@ void RenderingDevice::swap_buffers(bool p_present) {
 	// disk cache. No worker or draw call should have to query its size.
 	if (pipeline_cache_enabled && frames_drawn % 60 == 0 && pipeline_cache_dirty.is_set()) {
 		update_pipeline_cache();
+	}
+	if (trace_pacing) {
+		const uint64_t finish = OS::get_singleton()->get_ticks_usec();
+		if (finish - start >= 25000) {
+			print_line(vformat("Device spike end_us=%d record_us=%d submit_present_us=%d begin_next_us=%d", finish, execute - start, begin - execute, finish - begin));
+		}
 	}
 }
 
@@ -8489,8 +8499,16 @@ void RenderingDevice::_stall_for_frame(uint32_t p_frame) {
 
 	if (frames[p_frame].fence_signaled) {
 		GodotProfileZoneGroupedFirst(_profile_zone, "driver->fence_wait");
+		static const bool trace_fences = OS::get_singleton()->get_environment("GODOT_PACING_TRACE") == "1";
+		const uint64_t start = trace_fences ? OS::get_singleton()->get_ticks_usec() : 0;
 		driver->fence_wait(frames[p_frame].fence);
 		frames[p_frame].fence_signaled = false;
+		if (trace_fences) {
+			const uint64_t finish = OS::get_singleton()->get_ticks_usec();
+			if (finish - start >= 25000) {
+				print_line(vformat("Device fence spike end_us=%d wait_us=%d", finish, finish - start));
+			}
+		}
 
 		// Flush any pending requests for asynchronous buffer downloads.
 		if (!frames[p_frame].download_buffer_get_data_requests.is_empty()) {

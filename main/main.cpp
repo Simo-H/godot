@@ -5386,6 +5386,11 @@ void Main::cleanup(bool p_force) {
 
 	ResourceLoader::clear_translation_remaps();
 
+	// Scene exit can enqueue additional render-thread callbacks. Drain them
+	// while the worker threads are still attached to script runtimes.
+	if (_start_success && rendering_server && OS::get_singleton()->is_separate_thread_rendering_enabled()) {
+		rendering_server->sync();
+	}
 	WorkerThreadPool::get_singleton()->exit_languages_threads();
 
 	ScriptServer::finish_languages();

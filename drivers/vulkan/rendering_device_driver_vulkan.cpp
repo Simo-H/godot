@@ -3267,6 +3267,7 @@ RDD::CommandQueueID RenderingDeviceDriverVulkan::command_queue_create(CommandQue
 }
 
 Error RenderingDeviceDriverVulkan::command_queue_execute_and_present(CommandQueueID p_cmd_queue, VectorView<SemaphoreID> p_wait_semaphores, VectorView<CommandBufferID> p_cmd_buffers, VectorView<SemaphoreID> p_cmd_semaphores, FenceID p_cmd_fence, VectorView<SwapChainID> p_swap_chains) {
+	static const bool trace_pacing = OS::get_singleton()->get_environment("GODOT_PACING_TRACE") == "1";
 	DEV_ASSERT(p_cmd_queue.id != 0);
 
 	VkResult err;
@@ -3342,9 +3343,17 @@ Error RenderingDeviceDriverVulkan::command_queue_execute_and_present(CommandQueu
 		submit_info.signalSemaphoreCount = signal_semaphores.size();
 		submit_info.pSignalSemaphores = signal_semaphores.ptr();
 
+		const uint64_t before_lock = trace_pacing ? OS::get_singleton()->get_ticks_usec() : 0;
 		device_queue.submit_mutex.lock();
+		const uint64_t before_submit = trace_pacing ? OS::get_singleton()->get_ticks_usec() : 0;
 		err = vkQueueSubmit(device_queue.queue, 1, &submit_info, vk_fence);
 		device_queue.submit_mutex.unlock();
+		if (trace_pacing) {
+			const uint64_t finish = OS::get_singleton()->get_ticks_usec();
+			if (finish - before_lock >= 25000) {
+				print_line(vformat("Vulkan submit spike end_us=%d lock_us=%d call_us=%d", finish, before_submit - before_lock, finish - before_submit));
+			}
+		}
 
 		if (err == VK_ERROR_DEVICE_LOST) {
 			print_lost_device_info();
@@ -3394,7 +3403,9 @@ Error RenderingDeviceDriverVulkan::command_queue_execute_and_present(CommandQueu
 		present_info.pImageIndices = image_indices.ptr();
 		present_info.pResults = results.ptr();
 
+		const uint64_t before_lock = trace_pacing ? OS::get_singleton()->get_ticks_usec() : 0;
 		device_queue.submit_mutex.lock();
+		const uint64_t before_present = trace_pacing ? OS::get_singleton()->get_ticks_usec() : 0;
 #if defined(SWAPPY_FRAME_PACING_ENABLED)
 		if (swappy_frame_pacer_enable) {
 			err = SwappyVk_queuePresent(device_queue.queue, &present_info);
@@ -3406,6 +3417,12 @@ Error RenderingDeviceDriverVulkan::command_queue_execute_and_present(CommandQueu
 #endif
 
 		device_queue.submit_mutex.unlock();
+		if (trace_pacing) {
+			const uint64_t finish = OS::get_singleton()->get_ticks_usec();
+			if (finish - before_lock >= 25000) {
+				print_line(vformat("Vulkan present spike end_us=%d lock_us=%d call_us=%d", finish, before_present - before_lock, finish - before_present));
+			}
+		}
 
 		// Set the index to an invalid value. If any of the swap chains returned out of date, indicate it should be resized the next time it's acquired.
 		bool any_result_is_out_of_date = false;
