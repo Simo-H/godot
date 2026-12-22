@@ -961,6 +961,7 @@ bool ClusterRendererRD::prepare_static_shaders() {
 			compile_pass(raster, ClusterShaders::vertex, ClusterShaders::fragment) &&
 			compile_pass(reduce, ClusterShaders::reduce) &&
 			compile_pass(tiny, ClusterShaders::micro) &&
+			compile_pass(match_cards, ClusterShaders::match_cards) &&
 			compile_pass(lighting, ClusterShaders::trace) &&
 			compile_pass(overlay, ClusterShaders::fullscreen, ClusterShaders::add_indirect) && finish_archive();
 }
@@ -1174,10 +1175,17 @@ bool ClusterRendererRD::resize_live_faces(uint32_t p_size) {
 bool ClusterRendererRD::initialize(Vector2i p_resolution) {
 	ERR_FAIL_COND_V(ready || startup_phase != 0, false);
 	if (!allocate_scene(p_resolution)) {
+		if (!resources.is_empty()) {
+			release();
+		}
 		return false;
 	}
 	for (int phase = 1; phase <= 6; phase++) {
-		ERR_FAIL_COND_V(!initialize_pass(phase), false);
+		if (!initialize_pass(phase)) {
+			// Callers may discard a renderer that never became ready.
+			release();
+			return false;
+		}
 	}
 	ready = true;
 	return true;
@@ -1202,6 +1210,9 @@ int ClusterRendererRD::initialize_step(Vector2i p_resolution) {
 		}
 	}
 	if (!ok) {
+		if (!resources.is_empty()) {
+			release();
+		}
 		startup_phase = -1;
 		return -1;
 	}
@@ -1635,6 +1646,9 @@ bool ClusterRendererRD::initialize_pass(int p_phase) {
 		case 4:
 			return setup_pass(reduce, ClusterShaders::reduce, { gbuffer, pyramid });
 		case 5:
+			if (!ray_slots.is_empty() && !setup_pass(match_cards, ClusterShaders::match_cards, { triangles, ray_detail })) {
+				return false;
+			}
 			return setup_pass(tiny, ClusterShaders::micro, { raster_pages, material_buffer, micro_ids, commands, winners, gbuffer, depth_out, lighting_queue, lit_blocks, output, probes });
 		case 6:
 			return setup_pass(lighting, ClusterShaders::trace, { triangles, material_buffer, cache, world, gbuffer, output, commands, indirect, raster_pages, albedo, light_buffer, tile_table, tile_requests, code_buffer, motion, startup_specular, hdr, startup_aliases, shadow_table, shadow_pool, probes, shadow_changes, world_probes, mask_buffer, live_faces, live_cache, ray_detail, ray_scores, lit_blocks, startup_depth, startup_diffuse });
@@ -1849,13 +1863,6 @@ void ClusterRendererRD::stream_rays(Vector<uint8_t> &r_keep) {
 			detail.resize(start + table[page].count);
 			memcpy(detail.ptrw() + start, archive[page].raw.ptr(), table[page].count * sizeof(Triangle));
 		}
-		// The fixed cut owns the lighting charts. Map each new face to
-		// a chart by source order. This approximates indirect radiance only.
-		for (int j = 0; j < detail.size(); j++) {
-			const Triangle &proxy = leaves[starts[id] + uint64_t(j) * source_count(id) / detail.size()];
-			detail.write[j].uv[1].z = proxy.uv[1].z;
-			detail.write[j].uv[1].w = proxy.uv[1].w;
-		}
 		uint32_t base = i * ray_stride;
 		RD::AccelerationStructureGeometry geom;
 		geom.flags = RD::ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT;
@@ -1867,6 +1874,14 @@ void ClusterRendererRD::stream_rays(Vector<uint8_t> &r_keep) {
 		geom.index_count = detail.size() * 3;
 		geom.index_offset = base * 3 * sizeof(uint32_t);
 		ERR_FAIL_COND(rd->buffer_update(ray_detail, base * sizeof(Triangle), detail.size() * sizeof(Triangle), detail.ptr()) != OK);
+		// Rebuild the correspondence on every promotion, including when
+		// reusing a slot. Both cuts are in the same source-local space.
+		Push match = {};
+		match.base_pages = base;
+		match.surfaces = detail.size();
+		match.pool_size = ray_offsets[id];
+		match.clusters = source_count(id);
+		compute(match_cards, match, detail.size());
 		RID blas = rd->blas_create(Span<RD::AccelerationStructureGeometry>(&geom, 1), RD::ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT);
 		ERR_FAIL_COND(blas.is_null());
 		if (rd->blas_build(blas) != OK) {

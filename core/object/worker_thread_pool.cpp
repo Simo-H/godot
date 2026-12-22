@@ -59,6 +59,7 @@ void WorkerThreadPool::_process_task(Task *p_task) {
 	int pool_thread_index = thread_ids[Thread::get_caller_id()];
 	ThreadData &curr_thread = threads[pool_thread_index];
 	Task *prev_task = nullptr; // In case this is recursively called.
+	bool had_pump_task = false;
 
 	bool safe_for_nodes_backup = is_current_thread_safe_for_nodes();
 	CallQueue *call_queue_backup = MessageQueue::get_singleton() != MessageQueue::get_main_singleton() ? MessageQueue::get_singleton() : nullptr;
@@ -77,8 +78,9 @@ void WorkerThreadPool::_process_task(Task *p_task) {
 		task_mutex.lock();
 		p_task->pool_thread_index = pool_thread_index;
 		prev_task = curr_thread.current_task;
+		had_pump_task = curr_thread.has_pump_task;
 		curr_thread.current_task = p_task;
-		curr_thread.has_pump_task = p_task->is_pump_task;
+		curr_thread.has_pump_task = had_pump_task || p_task->is_pump_task;
 		if (p_task->pending_notify_yield_over) {
 			curr_thread.yield_is_over = true;
 		}
@@ -165,6 +167,7 @@ void WorkerThreadPool::_process_task(Task *p_task) {
 #ifdef THREADS_ENABLED
 	{
 		curr_thread.current_task = prev_task;
+		curr_thread.has_pump_task = had_pump_task;
 		if (low_priority) {
 			low_priority_threads_used--;
 
@@ -724,16 +727,45 @@ bool WorkerThreadPool::is_group_task_completed(GroupID p_group) const {
 
 void WorkerThreadPool::wait_for_group_task_completion(GroupID p_group) {
 #ifdef THREADS_ENABLED
-	task_mutex.lock();
-	Group **groupp = groups.getptr(p_group);
-	task_mutex.unlock();
-	if (!groupp) {
-		ERR_FAIL_MSG("Invalid Group ID.");
+	Group *group = nullptr;
+	Task *helper = nullptr;
+	{
+		MutexLock task_lock(task_mutex);
+		Group **groupp = groups.getptr(p_group);
+		ERR_FAIL_NULL_MSG(groupp, "Invalid Group ID.");
+		group = *groupp;
+
+		// A pool worker can own a shader version lock while waiting for its
+		// compilation group, with every other worker waiting for that lock.
+		// Claim only this group's work. Running unrelated tasks here could
+		// recursively acquire the very lock that prevents forward progress.
+		if (get_thread_index() >= 0 && group->index.get() < group->max) {
+			for (SelfList<Task> *entry = task_queue.first(); entry; entry = entry->next()) {
+				if (entry->self()->group == group) {
+					helper = entry->self();
+					task_queue.remove(entry);
+					break;
+				}
+			}
+			if (!helper) {
+				for (SelfList<Task> *entry = low_priority_task_queue.first(); entry; entry = entry->next()) {
+					if (entry->self()->group == group) {
+						helper = entry->self();
+						low_priority_task_queue.remove(entry);
+						// Balance _process_task's normal completion accounting.
+						low_priority_threads_used++;
+						break;
+					}
+				}
+			}
+		}
+	}
+	if (helper) {
+		// A single group task consumes all remaining indices cooperatively.
+		_process_task(helper);
 	}
 
 	{
-		Group *group = *groupp;
-
 		if (this == singleton) {
 			_unlock_unlockable_mutexes();
 		}

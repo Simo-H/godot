@@ -5211,6 +5211,12 @@ bool Main::iteration() {
 	process_ticks = OS::get_singleton()->get_ticks_usec() - process_begin;
 	process_max = MAX(process_ticks, process_max);
 	uint64_t frame_time = OS::get_singleton()->get_ticks_usec() - ticks;
+	if (trace_pacing && frame_time >= 25000) {
+		// Include physics frames, which are absent from the no-step averages.
+		print_line(vformat("Frame spike drawn=%d steps=%d frame_us=%d pre_process_us=%d physics_max_us=%d wait_us=%d process_us=%d sync_us=%d draw_us=%d",
+				Engine::get_singleton()->get_frames_drawn(), advance.physics_steps, frame_time, input_ready - ticks, physics_process_ticks,
+				process_begin - input_ready, before_sync - process_begin, submit - before_sync, frame_time - (submit - ticks)));
+	}
 
 	GodotProfileZoneGrouped(_profile_zone, "GDExtensionManager::frame");
 	GDExtensionManager::get_singleton()->frame();
@@ -5380,6 +5386,11 @@ void Main::cleanup(bool p_force) {
 
 	ResourceLoader::clear_translation_remaps();
 
+	// Scene exit can enqueue additional render-thread callbacks. Drain them
+	// while the worker threads are still attached to script runtimes.
+	if (_start_success && rendering_server && OS::get_singleton()->is_separate_thread_rendering_enabled()) {
+		rendering_server->sync();
+	}
 	WorkerThreadPool::get_singleton()->exit_languages_threads();
 
 	ScriptServer::finish_languages();

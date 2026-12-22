@@ -5098,7 +5098,7 @@ RID RenderingDevice::render_pipeline_create(RID p_shader, FramebufferFormatID p_
 	ERR_FAIL_COND_V(!pipeline.driver_id, RID());
 
 	if (pipeline_cache_enabled) {
-		update_pipeline_cache();
+		pipeline_cache_dirty.set();
 	}
 
 	pipeline.shader = p_shader;
@@ -5186,7 +5186,7 @@ RID RenderingDevice::compute_pipeline_create(RID p_shader, const Vector<Pipeline
 	ERR_FAIL_COND_V(!pipeline.driver_id, RID());
 
 	if (pipeline_cache_enabled) {
-		update_pipeline_cache();
+		pipeline_cache_dirty.set();
 	}
 
 	pipeline.shader = p_shader;
@@ -5430,7 +5430,7 @@ RID RenderingDevice::raytracing_pipeline_create(Span<PipelineShader> p_raygen_sh
 	ERR_FAIL_COND_V(!pipeline.driver_id, RID());
 
 	if (pipeline_cache_enabled) {
-		update_pipeline_cache();
+		pipeline_cache_dirty.set();
 	}
 
 	pipeline.layout_defining_shader = layout_defining_shader_rid;
@@ -8133,17 +8133,33 @@ RenderingDevice::DriverWorkarounds RenderingDevice::get_driver_workarounds() con
 void RenderingDevice::swap_buffers(bool p_present) {
 	ERR_RENDER_THREAD_GUARD();
 
+	static const bool trace_pacing = OS::get_singleton()->get_environment("GODOT_PACING_TRACE") == "1";
+	const uint64_t start = trace_pacing ? OS::get_singleton()->get_ticks_usec() : 0;
 	GodotProfileZoneGroupedFirst(_profile_zone, "_end_frame");
 	_end_frame();
 
 	GodotProfileZoneGrouped(_profile_zone, "_execute_frame");
+	const uint64_t execute = trace_pacing ? OS::get_singleton()->get_ticks_usec() : 0;
 	_execute_frame(p_present);
+	const uint64_t begin = trace_pacing ? OS::get_singleton()->get_ticks_usec() : 0;
 
 	// Advance to the next frame and begin recording again.
 	frame = (frame + 1) % frames.size();
 
 	GodotProfileZoneGrouped(_profile_zone, "_begin_frame");
 	_begin_frame(true);
+
+	// Coalesce bursts of pipeline creation. Only the main device owns a
+	// disk cache. No worker or draw call should have to query its size.
+	if (pipeline_cache_enabled && frames_drawn % 60 == 0 && pipeline_cache_dirty.is_set()) {
+		update_pipeline_cache();
+	}
+	if (trace_pacing) {
+		const uint64_t finish = OS::get_singleton()->get_ticks_usec();
+		if (finish - start >= 25000) {
+			print_line(vformat("Device spike end_us=%d record_us=%d submit_present_us=%d begin_next_us=%d", finish, execute - start, begin - execute, finish - begin));
+		}
+	}
 }
 
 void RenderingDevice::submit() {
@@ -8483,8 +8499,16 @@ void RenderingDevice::_stall_for_frame(uint32_t p_frame) {
 
 	if (frames[p_frame].fence_signaled) {
 		GodotProfileZoneGroupedFirst(_profile_zone, "driver->fence_wait");
+		static const bool trace_fences = OS::get_singleton()->get_environment("GODOT_PACING_TRACE") == "1";
+		const uint64_t start = trace_fences ? OS::get_singleton()->get_ticks_usec() : 0;
 		driver->fence_wait(frames[p_frame].fence);
 		frames[p_frame].fence_signaled = false;
+		if (trace_fences) {
+			const uint64_t finish = OS::get_singleton()->get_ticks_usec();
+			if (finish - start >= 25000) {
+				print_line(vformat("Device fence spike end_us=%d wait_us=%d", finish, finish - start));
+			}
+		}
 
 		// Flush any pending requests for asynchronous buffer downloads.
 		if (!frames[p_frame].download_buffer_get_data_requests.is_empty()) {
@@ -8889,9 +8913,8 @@ Vector<uint8_t> RenderingDevice::_load_pipeline_cache() {
 void RenderingDevice::update_pipeline_cache(bool p_closing) {
 	ERR_FAIL_COND(!pipeline_cache_enabled);
 
-	// Only the main device owns a pipeline cache. Compiler workers can finish
-	// while the render thread holds the device mutex, so keep cache bookkeeping
-	// independent of resource creation and command recording.
+	// Android can also request a save at pause. Serialize scheduling,
+	// independent of the device mutex. The worker never takes this lock.
 	static Mutex cache_mutex;
 	MutexLock lock(cache_mutex);
 	if (pipeline_cache_save_task != WorkerThreadPool::INVALID_TASK_ID) {
@@ -8899,54 +8922,39 @@ void RenderingDevice::update_pipeline_cache(bool p_closing) {
 		if (!p_closing && !pool->is_task_completed(pipeline_cache_save_task)) {
 			return;
 		}
-		// Reap completed tasks too. The writer never needs cache_mutex.
 		pool->wait_for_task_completion(pipeline_cache_save_task);
 		pipeline_cache_save_task = WorkerThreadPool::INVALID_TASK_ID;
 	}
 
-	{
-		size_t new_pipelines_cache_size = driver->pipeline_cache_query_size();
-		ERR_FAIL_COND(!new_pipelines_cache_size);
-		size_t difference = new_pipelines_cache_size - pipeline_cache_size;
-
-		bool must_save = false;
-
-		if (p_closing) {
-			must_save = difference > 0;
-		} else {
-			float save_interval = GLOBAL_GET("rendering/rendering_device/pipeline_cache/save_chunk_size_mb");
-			must_save = difference > 0 && difference / (1024.0f * 1024.0f) >= save_interval;
-		}
-
-		if (must_save) {
-			pipeline_cache_size = new_pipelines_cache_size;
-		} else {
-			return;
-		}
-	}
-
+	pipeline_cache_dirty.clear_if_set();
 	if (p_closing) {
+		pipeline_cache_save_mb = 0.0f;
 		_save_pipeline_cache(this);
 	} else {
+		pipeline_cache_save_mb = GLOBAL_GET("rendering/rendering_device/pipeline_cache/save_chunk_size_mb");
 		pipeline_cache_save_task = WorkerThreadPool::get_singleton()->add_native_task(&_save_pipeline_cache, this, false, "PipelineCacheSave");
 	}
 }
 
 void RenderingDevice::_save_pipeline_cache(void *p_data) {
 	RenderingDevice *self = static_cast<RenderingDevice *>(p_data);
-
-	// update_pipeline_cache excludes new size queries until this job finishes.
-	// Do not hold the device mutex during driver serialization or hashing.
+	const size_t size = self->driver->pipeline_cache_query_size();
+	ERR_FAIL_COND(!size);
+	if (size <= self->pipeline_cache_size || (size - self->pipeline_cache_size) / (1024.0f * 1024.0f) < self->pipeline_cache_save_mb) {
+		return;
+	}
 	Vector<uint8_t> cache_blob = self->driver->pipeline_cache_serialize();
-
 	if (cache_blob.is_empty()) {
+		self->pipeline_cache_dirty.set();
 		return;
 	}
 	print_verbose(vformat("Updated PSO cache (%.1f MiB)", cache_blob.size() / (1024.0f * 1024.0f)));
 
 	Ref<FileAccess> f = FileAccess::open(self->pipeline_cache_file_path, FileAccess::WRITE, nullptr);
-	if (f.is_valid()) {
-		f->store_buffer(cache_blob);
+	if (f.is_valid() && f->store_buffer(cache_blob)) {
+		self->pipeline_cache_size = size;
+	} else {
+		self->pipeline_cache_dirty.set();
 	}
 }
 

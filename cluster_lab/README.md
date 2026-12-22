@@ -25,6 +25,12 @@ Use **Open-CSharp-Editor.cmd** to edit the sample, or **Run-CSharp-RTX.cmd** to 
 
 To rebuild, run .\build-managed.ps1 -Python followed by your Python executable path. This builds the Mono editor, generates glue, builds GodotSharp and the editor tools, and compiles the C# sample. It requires .NET 10, SCons, zstandard, Visual Studio C++ tools and NuGet access on first restore. The desktop editor build and in-editor C# execution were tested. Standalone .NET exports and project migration are outside this test.
 
+### Managed collection lifetimes
+
+Regenerate the C# glue and rebuild the managed assemblies when updating from an older engine build. Generated native calls retain the managed owners of borrowed array and dictionary storage through the call, including temporary empty collections used for optional arguments. Export again with the matching GodotSharp assembly.
+
+Run `res://CollectionLifetimeTest.tscn` in the built managed demo with `--render-thread separate` to upload 20,000 meshes with temporary arrays while another thread forces garbage collection. Set `DOTNET_TieredCompilation=0` in the test process to exercise optimized bindings immediately. Expect `GC PASS`.
+
 ## Launch the GPU demos
 
 - **Run-Streamed-Rig.cmd** combines disk-backed geometry, eight bone influences, GPU morphs, an emissive texture graph, virtual albedo, normal and ORM mips, motion vectors and temporal lighting. Escape exits.
@@ -314,7 +320,9 @@ The baseline ray cut stays resident at hierarchy depth two, or earlier leaves. T
 
 The worker reads missing depth-three pages from the compressed geometry archive through the same queue as raster streaming. A surface stays on its baseline geometry until the whole cut is available. At most one new detailed bottom-level acceleration structure (BLAS) is built per frame. All rigid copies of a source share its BLAS. A cut change invalidates shadow and temporal reuse. The render thread records the build and top-level instance changes through RenderingDevice. GPU selection does not eliminate host submission.
 
-The pool reserves 140 bytes per triangle slot for geometry and indices, with a maximum of 4,096 triangles per cut. Only strictly finer opaque rigid cuts qualify. Independent animated meshes, coverage materials and dynamic patches keep their existing paths. Pressure drops detailed BLAS objects and restores baseline hits, but retains the bounded upload buffers. Direct hit shading uses the finer mesh. Diffuse lighting approximates chart correspondence by source order, so fine edges can still show lighting discontinuities.
+The pool reserves 140 bytes per triangle slot for geometry and indices, with a maximum of 4,096 triangles per cut. Only strictly finer opaque rigid cuts qualify. Independent animated meshes, coverage materials and dynamic patches keep their existing paths. Pressure drops detailed BLAS objects and restores baseline hits, but retains the bounded upload buffers. Direct hit shading uses the finer mesh. When a slot receives a finer mesh, a GPU pass matches each detail triangle center to a nearby triangle on the same source's resident cut. A normal penalty discourages sampling the opposite side of a thin wall. Indirect rays project the hit onto the matched chart before fetching radiance. One face still uses one chart, so a face spanning several proxy triangles can show a seam. The match runs once per promotion and uses no additional per-face buffer.
+
+Run the editor with `--path cluster_lab/demo --script res://card_match_test.gd` from a source checkout to exercise the matching shader on shuffled triangles, reversed winding, degenerates and slot boundaries. The test requires a RenderingDevice. For opaque visibility queries the shader stops at the first blocker. Queries sampled for streaming feedback retain the closest hit, as do shadow depth generation, material hits and reflections.
 
 Vulkan BLAS builds with ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT now refit in place after the first build. Use that flag only with fixed index topology, geometry flags and active primitive sets. Scratch storage covers both build and update requirements. Skinned and independently posed geometry opt in. Dynamic patches allocate a new structure for a changed count or opacity mode. Top-level structures still rebuild when instances change.
 
@@ -338,11 +346,19 @@ Unpatched scenes upload the existing triangle layout directly. Stepped initializ
 
 Set `GODOT_CLUSTER_STARTUP_TIMING=1` to log CPU time in microseconds for the lighting pipeline worker and each initialization step. Phase 0 allocates the scene, phases 1 through 5 submit geometry and set up passes, and phase 6 finishes the ray scene and lighting bindings. The measurements exclude GPU completion, frame scheduling delays and time spent waiting between steps.
 
+A failed pipeline setup releases its partial GPU allocations. Run `--path cluster_lab/demo --script res://initialization_failure_test.gd` to exercise both immediate and stepped initialization. Expect two shader compilation failures followed by `CLEANUP PASS` and no leaked rendering resources.
+
 ### Visibility, navigation and pacing checks
 
 On Vulkan 1.2 devices with 64-bit integer shaders and 64-bit buffer atomics, each micropolygon tests its covered samples once. One unsigned maximum picks inverse depth and the highest triangle ID at equal depth. The fallback runs two raster dispatches. Both use the same visibility resolve. Counter 135 reports the selected path. Run `stream_test.tscn` with `-- --test --hash-visibility` and repeat with `GODOT_CLUSTER_LEGACY_MICRO=1` to compare color and depth digests. Forward+ still supplies the primary materials and depth for the native layer. Geometry for the indirect layer is still drawn on visibility refreshes.
 
 Run the editor with `--headless --path cluster_lab/demo --script res://navigation_compare.gd` to compare 512 paths across two transforms. Compare the printed digest with the same script on the baseline build. Each region iteration stores world-space bounds for the path endpoint search. A block contains up to 16 consecutive polygons. Candidate faces retain their original order, layer filtering and distance comparisons.
+
+### Loading with a saturated worker pool
+
+A pool worker waiting for a task group can claim a queued task from that group and process its remaining indices. This allows a mesh loader holding a shader version lock to complete compilation even when other workers need the same lock. It does not run unrelated queued jobs from that wait.
+
+For the regression test, use an empty scratch project with `threading/worker_pool/max_threads` set to 2, then 12. Run the headless editor with `--path <scratch> --script <absolute-path-to-cluster_lab/demo/nested_group_test.gd>` and the default single-threaded rendering server. Use a separate process with a timeout because the test deliberately occupies every pool thread before requesting compilation work. Expect `NESTED GROUP PASS` after both high and low priority groups complete.
 
 ### Idle frame pacing
 
@@ -367,5 +383,9 @@ For GDScript use `Engine.idle_frame_pacing = Engine.IDLE_FRAME_PACING_BOUNDED`. 
 For A/B tests set `GODOT_PACE_IDLE` before launching the process. The strings `off`, `bounded` and `full` override the project value and runtime changes. The old numeric overrides `0` and `1` still mean Off and Full. Use `bounded` for the middle mode. Unset the variable to restore runtime control.
 
 Set `GODOT_PACING_TRACE=1` to log mean times in microseconds per 120 eligible no-step frames. The input-to-submit estimate covers the interval from the input flush boundary through callbacks and the normal render-thread sync. It excludes device polling, physical input arrival, GPU execution and scanout. Use one mode per process for trace comparisons.
+
+With tracing enabled, iterations of at least 25 ms through draw submission also log `Frame spike`. The pre-process interval includes physics, input flushing and other preparation. The longest physics step is reported separately and is already included in that interval. The remaining fields cover pacing, callbacks, render synchronization and draw submission. These are CPU times. The trace omits work after submission and any time between main loop iterations. A separate `Render spike` line covers render-thread draws of at least 25 ms, splitting scene setup, viewport and canvas rendering, frame finalization and post-draw work. The two threads overlap. Do not add their durations together. Device traces split frame recording, submission and presentation, and next-frame setup. Vulkan additionally reports queue submission or presentation calls over 25 ms including queue lock time. A long frame fence wait has its own marker.
+
+Pipeline creation marks the main device disk cache dirty. Every 60 submitted frames, a dirty device can schedule one worker to query the driver and save the cache when it has grown by the configured chunk size. Shutdown joins any pending worker and checks even sub-threshold growth. Local rendering devices do not write the main cache.
 
 Run `--headless --path cluster_lab/demo --script res://pacing_test.gd` with no override. When testing an override, append `-- --forced=2` for Full, `-- --forced=1` for Bounded or `-- --forced=0` for Off.
