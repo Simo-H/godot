@@ -1,17 +1,28 @@
 extends SceneTree
 
 # Compare production GPU selection and counter decay to a full CPU sort.
-func check(rd: RenderingDevice, shader: RID, pipeline: RID, count: int, slots: int, enabled: bool) -> bool:
+func check(rd: RenderingDevice, shader: RID, pipeline: RID, count: int, slots: int, enabled: bool, scenario: int) -> bool:
 	var scores := PackedInt32Array()
 	var decayed := PackedInt32Array()
 	var schedule := PackedInt32Array()
 	var expected := PackedInt32Array()
 	var bank := ceili(count / 256.0) * slots * 2
-	schedule.resize(slots + (2 * bank if count > 256 else 0))
+	var first_bank := 2 * slots + count
+	var capacity := 65536 if scenario == 0 else 64 * slots
+	schedule.resize(first_bank + (2 * bank if count > 256 else 0))
 	expected.resize(slots)
 	for i in slots:
-		if i % 3 != 0:
+		if i % 3 != 0 and scenario < 2:
 			schedule[i] = count - i
+			schedule[slots + i] = i * 64
+	if scenario >= 2:
+		# Two 64-face islands leave two holes. Scenarios 3 and 4 need compaction.
+		schedule[0] = 1
+		schedule[1] = 2
+		schedule[slots + 1] = 128
+	if scenario == 4:
+		schedule[2] = 3
+		schedule[slots + 2] = 320
 	var prior := schedule.slice(0, slots)
 	var hot: Array[int] = []
 	var weights := PackedInt64Array()
@@ -20,6 +31,18 @@ func check(rd: RenderingDevice, shader: RID, pipeline: RID, count: int, slots: i
 		if i == 1:
 			hits = 2147483647
 		var eligible := i % 5 != 2
+		var size := 1 + (i * 29) % 63
+		if scenario == 1 and i < count - slots:
+			size = 1 + (i * 37) % 192
+		if scenario >= 2:
+			eligible = true
+			if scenario == 4:
+				hits = maxi(0, 4 - i)
+				size = 192 if i == 3 else 64
+			else:
+				hits = 4 - i
+				size = [64, 64, 64 if scenario == 2 else 128, 1][i]
+		schedule[2 * slots + i] = size
 		scores.append(-2147483648 + hits if eligible else hits)
 		decayed.append(-2147483648 + (hits >> 1) if eligible else 0)
 		weights.append(hits + ((hits >> 2) if prior.has(i + 1) else 0))
@@ -27,7 +50,14 @@ func check(rd: RenderingDevice, shader: RID, pipeline: RID, count: int, slots: i
 			hot.append(i + 1)
 	hot.sort_custom(func(a, b):
 		return a < b if weights[a - 1] == weights[b - 1] else weights[a - 1] > weights[b - 1])
-	hot = hot.slice(0, slots)
+	var available := capacity
+	var shortlist := hot.slice(0, slots)
+	hot.clear()
+	for id in shortlist:
+		var size := schedule[2 * slots + id - 1]
+		if size <= available:
+			hot.append(id)
+			available -= size
 	for i in slots:
 		if hot.has(prior[i]):
 			expected[i] = prior[i]
@@ -48,7 +78,8 @@ func check(rd: RenderingDevice, shader: RID, pipeline: RID, count: int, slots: i
 	push[24] = slots
 	push[25] = count
 	push[27] = int(enabled)
-	var dest := slots
+	push[30] = capacity
+	var dest := first_bank
 	while true:
 		var groups := ceili(push[25] / 256.0)
 		push[29] = dest if enabled and groups > 1 else 0
@@ -62,13 +93,35 @@ func check(rd: RenderingDevice, shader: RID, pipeline: RID, count: int, slots: i
 			break
 		push[25] = groups * slots
 		push[28] = dest
-		dest = slots + bank if dest == slots else slots
+		dest = first_bank + bank if dest == first_bank else first_bank
 	rd.submit()
 	rd.sync()
-	var actual := rd.buffer_get_data(uniforms[1].get_ids()[0], 0, slots * 4).to_int32_array()
+	var plan := rd.buffer_get_data(uniforms[1].get_ids()[0], 0, slots * 8).to_int32_array()
+	var actual := plan.slice(0, slots)
+	var offsets := plan.slice(slots)
 	var ok := actual == expected and rd.buffer_get_data(uniforms[0].get_ids()[0]).to_int32_array() == decayed
+	var used := PackedByteArray()
+	used.resize(capacity)
+	for i in slots:
+		if not actual[i]:
+			ok = ok and offsets[i] == 0
+			continue
+		var end := offsets[i] + schedule[2 * slots + actual[i] - 1]
+		if offsets[i] < 0 or end > capacity:
+			ok = false
+			continue
+		for face in range(offsets[i], end):
+			ok = ok and used[face] == 0
+			used[face] = 1
+	if scenario == 2:
+		ok = ok and offsets[1] == 128
+	if scenario == 3:
+		ok = ok and offsets == PackedInt32Array([0, 64, 128, 0])
+	if scenario == 4:
+		# Only slot 1 must move. A full repack would also evict slot 2.
+		ok = ok and offsets == PackedInt32Array([0, 64, 320, 128, 0, 0])
 	if not ok:
-		printerr("count=", count, " slots=", slots, " enabled=", enabled, " expected=", expected, " got=", actual)
+		printerr("scenario=", scenario, " offsets=", offsets, " count=", count, " slots=", slots, " enabled=", enabled, " expected=", expected, " got=", actual)
 	rd.free_rid(bindings)
 	for uniform in uniforms:
 		rd.free_rid(uniform.get_ids()[0])
@@ -99,7 +152,11 @@ func run() -> void:
 		for slots in [1, 13, 16, 64]:
 			if slots <= count:
 				for enabled in [true, false]:
-					ok = check(rd, shader, pipeline, count, slots, enabled) and ok
+					for scenario in [0, 1]:
+						ok = check(rd, shader, pipeline, count, slots, enabled, scenario) and ok
+	for scenario in [2, 3]:
+		ok = check(rd, shader, pipeline, 4, 4, true, scenario) and ok
+	ok = check(rd, shader, pipeline, 6, 6, true, 4) and ok
 	rd.free_rid(pipeline)
 	rd.free_rid(shader)
 	rd.free()

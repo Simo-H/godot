@@ -837,13 +837,18 @@ void main() {
 )glsl";
 
 // Reduce 256 requests per group. Only winners can survive the next round.
-// schedule starts with stable slot owners followed by two banks of (rank, ID).
+// Layout: owners, triangle offsets, per-source sizes, two banks of (rank, ID).
 static const char *rank_rays = R"glsl(
 layout(local_size_x=64) in;
 layout(std430,binding=0) buffer Demand { uint score[]; };
 layout(std430,binding=1) buffer Schedule { uint schedule[]; };
 shared uvec2 ranks[256];
-shared uint prior[64], retained[64], incoming[64];
+shared uint prior[64], retained[64], incoming[64], bases[64], lengths[64];
+shared uvec2 gaps[65];
+shared uint following[65];
+uint faces(uint owner) {
+	return owner==0u ? 0u : schedule[2u*v.clusters+owner-1u];
+}
 bool better(uvec2 a,uvec2 b) {
 	return a.x>b.x || (a.x==b.x && a.y<b.y);
 }
@@ -876,7 +881,10 @@ void main() {
 		ranks[j]=item;
 	}
 	if(v.mode==0u) {
-		if(group==0u && lane<slots) schedule[lane]=0u;
+		if(group==0u && lane<slots) {
+			schedule[lane]=0u;
+			schedule[slots+lane]=0u;
+		}
 		return;
 	}
 	barrier();
@@ -901,6 +909,17 @@ void main() {
 		}
 		return;
 	}
+	// Admit the hottest cuts that fit. A large rejected cut must not
+	// prevent a smaller one later in the shortlist from using the tail.
+	if(lane==0u) {
+		uint space=v.sun;
+		for(uint k=0u;k<slots;k++) {
+			uint size=faces(ranks[k].y);
+			if(size<=space) space-=size;
+			else ranks[k].y=0u;
+		}
+	}
+	barrier();
 	// Only the final group writes leases. Keep existing winners in place.
 	if(lane<slots) {
 		uint owner=prior[lane], pick=ranks[lane].y;
@@ -912,18 +931,90 @@ void main() {
 		}
 	}
 	barrier();
-	if(lane>=slots) return;
-	uint winner=retained[lane];
-	if(winner==0u) {
-		uint vacancy=0u;
-		for(uint k=0u;k<lane;k++) if(retained[k]==0u) vacancy++;
+	if(lane<slots) {
+		bases[lane]=retained[lane]!=0u ? schedule[slots+lane] : 0u;
+		lengths[lane]=faces(retained[lane]);
+	}
+	barrier();
+	// Each retained interval contributes one following gap, plus the head.
+	for(uint j=lane;j<=slots;j+=64u) {
+		uint start=0u, end=v.sun, successor=slots+1u;
+		if(j>0u) {
+			start=bases[j-1u]+lengths[j-1u];
+			if(lengths[j-1u]==0u) end=0u;
+		}
 		for(uint k=0u;k<slots;k++) {
-			if(incoming[k]==0u) continue;
-			if(vacancy==0u) { winner=incoming[k]; break; }
-			vacancy--;
+			if(lengths[k]!=0u && bases[k]>=start && bases[k]<end) {
+				end=bases[k];
+				successor=k+1u;
+			}
+		}
+		gaps[j]=uvec2(start,end-start);
+		following[j]=successor;
+	}
+	barrier();
+	// Best-fit over at most 65 gaps. Compact only when fragmentation
+	// prevents an admitted cut from fitting, as moves require BLAS builds.
+	if(lane!=0u) return;
+	uint pending=0u;
+	uint vacancy=0u;
+	for(uint k=0u;k<slots;k++) {
+		if(incoming[k]==0u) continue;
+		while(vacancy<slots && retained[vacancy]!=0u) vacancy++;
+		uint size=faces(incoming[k]);
+		retained[vacancy]=incoming[k];
+		lengths[vacancy]=size;
+		uint best=slots+1u, smallest=v.sun+1u;
+		for(uint j=0u;j<=slots;j++) {
+			if(gaps[j].y>=size && gaps[j].y<smallest) {
+				best=j; smallest=gaps[j].y;
+			}
+		}
+		if(best<=slots) {
+			bases[vacancy]=gaps[best].x;
+			// Split the gap and splice the new range into physical order.
+			gaps[vacancy+1u]=uvec2(gaps[best].x+size,gaps[best].y-size);
+			following[vacancy+1u]=following[best];
+			following[best]=vacancy+1u;
+			gaps[best].y=0u;
+		} else {
+			bases[vacancy]=v.sun;
+			pending+=size;
+		}
+		vacancy++;
+	}
+	if(pending!=0u) {
+		// Find the shortest run of adjacent gaps that can hold the
+		// deferred cuts. Sliding just these ranges leaves other BLAS intact.
+		uint left=0u, right=0u, space=0u, span=0u;
+		uint first=0u, count=slots+2u;
+		while(right<=slots) {
+			space+=gaps[right].y;
+			span++;
+			while(space>=pending) {
+				if(span<count) { first=left; count=span; }
+				space-=gaps[left].y;
+				left=following[left];
+				span--;
+			}
+			right=following[right];
+		}
+		uint cursor=gaps[first].x;
+		for(uint i=1u;i<count;i++) {
+			first=following[first];
+			bases[first-1u]=cursor;
+			cursor+=lengths[first-1u];
+		}
+		for(uint k=0u;k<slots;k++) {
+			if(bases[k]!=v.sun) continue;
+			bases[k]=cursor;
+			cursor+=lengths[k];
 		}
 	}
-	schedule[lane]=winner;
+	for(uint k=0u;k<slots;k++) {
+		schedule[k]=retained[k];
+		schedule[slots+k]=bases[k];
+	}
 }
 )glsl";
 
