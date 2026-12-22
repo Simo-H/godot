@@ -299,6 +299,7 @@ class ClusterRendererRD : public RefCounted {
 	void update_pressure();
 	// Additional complete cuts for frequently hit rigid archive surfaces.
 	struct RaySlot {
+		uint32_t base = 0, faces = 0;
 		int owner = -1;
 		RID blas;
 	};
@@ -307,7 +308,8 @@ class ClusterRendererRD : public RefCounted {
 	Vector<RID> fallback_blas;
 	Vector<uint32_t> requested_cuts;
 	RID ray_detail, ray_scores, ray_schedule, ray_indices;
-	uint32_t ray_stride = 0, ray_builds = 0, ray_drops = 0, ray_plans = 0, ray_stamp = 0;
+	uint32_t ray_resident = 0, ray_faces = 0, ray_peak = 0, ray_peak_faces = 0;
+	uint32_t ray_capacity = 0, ray_largest = 0, ray_builds = 0, ray_drops = 0, ray_plans = 0, ray_stamp = 0;
 	void ray_feedback(PackedByteArray p_bytes, int64_t p_generation, int64_t p_frame);
 	void stream_rays(Vector<uint8_t> &r_keep);
 	void switch_ray_cut(int p_source, RID p_blas, uint32_t p_offset);

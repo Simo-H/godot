@@ -62,6 +62,8 @@ func step(i: int):
 	var data := RenderingServer.get_rendering_device().texture_get_data(output,0)
 	var pixel := Image.create_from_data(320,180,false,Image.FORMAT_RGBA8,data).get_pixel(160,90)
 	print("RAY STREAM frame=",i," schedule=",c.slice(122,127)," hits=",c[7]," reads=",c[24]," color=",pixel)
+	good = good and c[136] == c[125] * c[126] and c[138] == c[137] * c[126]
+	good = good and c[137] == (1 if i in [40,108,294] else 0)
 	if i==258:
 		good=good and c[124]==2 and c[7]==0
 		return
