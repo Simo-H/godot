@@ -53,6 +53,14 @@ func run() -> void:
 	var first := rd.blas_create([geometry], 0)
 	var second := rd.blas_create([geometry], 0)
 	var ok := rd.blas_build(first) == OK and rd.blas_build(second) == OK
+	if "--timing" in OS.get_cmdline_user_args():
+		ok = ok and measure(rd, first)
+		for resource in [second, first, ib, vb, pipeline, shader]:
+			rd.free_rid(resource)
+		rd.free()
+		print("TLAS TIMING PASS" if ok else "TLAS TIMING FAIL")
+		quit(0 if ok else 1)
+		return
 	var expected := PackedInt32Array([11, 0, 0, 13, 23, 23, 0, 23, 11])
 	for mode in [0, RenderingDevice.ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT]:
 		var results := rd.storage_buffer_create(expected.size() * 4)
@@ -116,3 +124,41 @@ func run() -> void:
 	rd.free()
 	print("TLAS REFIT PASS" if ok else "TLAS REFIT FAIL")
 	quit(0 if ok else 1)
+
+func measure(rd: RenderingDevice, first: RID) -> bool:
+	rd.submit()
+	rd.sync()
+	var ok := true
+	var instances: Array[RDAccelerationStructureInstance] = []
+	for i in 4096:
+		var instance := RDAccelerationStructureInstance.new()
+		instance.blas = first
+		instance.id = i
+		instances.append(instance)
+	for mode in [0, 1, 1, 0]:
+		var world := rd.tlas_create(instances.size(), RenderingDevice.ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT if mode else 0)
+		var samples := PackedFloat64Array()
+		for step in 55:
+			for i in instances.size():
+				var position := Vector3((i % 64) * 3.0, floori(i / 64.0) * 3.0, sin(0.2 * step + i))
+				instances[i].transform = Transform3D(Basis.IDENTITY, position)
+			rd.capture_timestamp("start")
+			if rd.tlas_build(world, instances) != OK:
+				ok = false
+				break
+			rd.capture_timestamp("end")
+			rd.submit()
+			rd.sync()
+			if step >= 7:
+				for k in range(1, rd.get_captured_timestamps_count()):
+					if rd.get_captured_timestamp_name(k) == "end" and rd.get_captured_timestamp_name(k-1) == "start":
+						samples.append((rd.get_captured_timestamp_gpu_time(k)-rd.get_captured_timestamp_gpu_time(k-1))/1000.0)
+		samples.sort()
+		if samples.size() != 48:
+			print("Timing samples unavailable ", samples.size())
+			ok = false
+		else:
+			print("GPU time mode=", mode, " count=", samples.size(), " median_us=", (samples[23]+samples[24])*0.5, " p95_us=", samples[45], " min_us=", samples[0])
+			ok = ok and samples[0] > 0
+		rd.free_rid(world)
+	return ok
