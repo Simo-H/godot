@@ -6,6 +6,7 @@ var ready_gpu := false
 var good := true
 var first := 0
 var sphere_id := -1
+var wide := "--wide" in OS.get_cmdline_user_args()
 
 func _ready():
 	gpu.set_out_of_core(true)
@@ -18,6 +19,13 @@ func _ready():
 	sphere.height=2.4
 	sphere.radial_segments=96
 	sphere.rings=48
+	if wide:
+		# Force a second ranking stage and keep the only hot ID in the last group.
+		for i in 256:
+			gpu.add_mesh(mirror, Transform3D(Basis.IDENTITY, Vector3(20000, i, 0)), Color.WHITE, Color.BLACK, 0.5)
+		for i in 20:
+			var cold := gpu.add_mesh(sphere, Transform3D(Basis.IDENTITY, Vector3(30000, i, 0)), Color.RED, Color.BLACK, 0.7)
+			gpu.set_ray_only(cold, true)
 	# A ray-only sphere behind the camera cannot get a primary raster request.
 	sphere_id=gpu.add_mesh(sphere,Transform3D(Basis.IDENTITY,Vector3(0,0,5)),Color.RED,Color(4,0,0),0.7)
 	gpu.set_ray_only(sphere_id,true)
@@ -57,7 +65,7 @@ func step(i: int):
 	if i==258:
 		good=good and c[124]==2 and c[7]==0
 		return
-	good=good and c[125]==1 and c[7]>0 and pixel.r>pixel.g+0.15
+	good=good and c[125]==(21 if wide else 1) and c[7]>0 and pixel.r>pixel.g+0.15
 	if i==1:
 		first=c[24]
 	if i==40:

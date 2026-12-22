@@ -836,6 +836,97 @@ void main() {
 }
 )glsl";
 
+// Reduce 256 requests per group. Only winners can survive the next round.
+// schedule starts with stable slot owners followed by two banks of (rank, ID).
+static const char *rank_rays = R"glsl(
+layout(local_size_x=64) in;
+layout(std430,binding=0) buffer Demand { uint score[]; };
+layout(std430,binding=1) buffer Schedule { uint schedule[]; };
+shared uvec2 ranks[256];
+shared uint prior[64], retained[64], incoming[64];
+bool better(uvec2 a,uvec2 b) {
+	return a.x>b.x || (a.x==b.x && a.y<b.y);
+}
+void main() {
+	uint lane=gl_LocalInvocationIndex;
+	uint group=gl_WorkGroupID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x;
+	uint slots=v.clusters;
+	if(group*256u>=v.surfaces) return;
+	if(v.mode!=0u && lane<slots) prior[lane]=schedule[lane];
+	barrier();
+	for(uint j=lane;j<256u;j+=64u) {
+		uint id=group*256u+j;
+		uvec2 item=uvec2(0);
+		if(id<v.surfaces) {
+			if(v.pool_size==0u) {
+				uint raw=score[id], hits=raw&0x7fffffffu;
+				bool eligible=(raw&0x80000000u)!=0u;
+				score[id]=eligible ? 0x80000000u|(hits>>1u) : 0u;
+				if(v.mode!=0u && eligible && hits!=0u) {
+					for(uint k=0u;k<slots;k++) {
+						if(prior[k]==id+1u) hits+=hits/4u;
+					}
+					item=uvec2(hits,id+1u);
+				}
+			} else {
+				uint offset=v.pool_size+2u*id;
+				item=uvec2(schedule[offset],schedule[offset+1u]);
+			}
+		}
+		ranks[j]=item;
+	}
+	if(v.mode==0u) {
+		if(group==0u && lane<slots) schedule[lane]=0u;
+		return;
+	}
+	barrier();
+	// Bitonic sorting network, descending hits then ascending source ID.
+	for(uint width=2u;width<=256u;width<<=1u) {
+		for(uint gap=width>>1u;gap!=0u;gap>>=1u) {
+			for(uint pair=lane;pair<128u;pair+=64u) {
+				uint a=2u*pair-(pair&(gap-1u)), b=a+gap;
+				uvec2 x=ranks[a], y=ranks[b];
+				if((a&width)==0u ? better(y,x) : better(x,y)) {
+					ranks[a]=y; ranks[b]=x;
+				}
+			}
+			barrier();
+		}
+	}
+	if(v.base_pages!=0u) {
+		if(lane<slots) {
+			uint offset=v.base_pages+2u*(group*slots+lane);
+			schedule[offset]=ranks[lane].x;
+			schedule[offset+1u]=ranks[lane].y;
+		}
+		return;
+	}
+	// Only the final group writes leases. Keep existing winners in place.
+	if(lane<slots) {
+		uint owner=prior[lane], pick=ranks[lane].y;
+		retained[lane]=0u;
+		incoming[lane]=pick;
+		for(uint k=0u;k<slots;k++) {
+			if(ranks[k].y==owner) retained[lane]=owner;
+			if(prior[k]==pick) incoming[lane]=0u;
+		}
+	}
+	barrier();
+	if(lane>=slots) return;
+	uint winner=retained[lane];
+	if(winner==0u) {
+		uint vacancy=0u;
+		for(uint k=0u;k<lane;k++) if(retained[k]==0u) vacancy++;
+		for(uint k=0u;k<slots;k++) {
+			if(incoming[k]==0u) continue;
+			if(vacancy==0u) { winner=incoming[k]; break; }
+			vacancy--;
+		}
+	}
+	schedule[lane]=winner;
+}
+)glsl";
+
 // Only runs when a rigid ray cut is promoted. The fixed cut owns the
 // radiance charts. Independent simplification can reorder or flip edges.
 static const char *match_cards = R"glsl(
@@ -927,7 +1018,7 @@ layout(std430,binding=22) buffer RadianceVolume { WorldProbe volume[]; };
 layout(std430,binding=24) readonly buffer LiveGeometry { Triangle live_faces[]; };
 layout(std430,binding=25) buffer LiveCards { vec4 cards[]; };
 layout(std430,binding=26) readonly buffer RayDetail { Triangle fine_faces[]; };
-layout(std430,binding=27) buffer RayDemand { uint owners[16]; uint score[]; };
+layout(std430,binding=27) buffer RayDemand { uint score[]; };
 layout(std430,binding=28) readonly buffer Blocks { uint blocks[]; };
 layout(std430,binding=29) writeonly buffer NextDepth { vec2 next_depth[]; };
 layout(std430,binding=30) readonly buffer Filtered { uvec2 filtered[]; };
@@ -1632,44 +1723,6 @@ void main() {
 	uint i=gl_GlobalInvocationID.x;
 	uint slot=(v.frame&1u)*uint(v.power.w);
 	uint prev=uint(v.power.w)-slot;
-	if(v.mode==14u) {
-		// Rank hot surfaces, keeping existing leases on ties. Only the
-		// final slot IDs cross back to the render thread.
-		if(i!=0u) return;
-		uint best[16], rank[16];
-		for(uint k=0u;k<16u;k++) { best[k]=0u; rank[k]=0u; }
-		for(uint id=0u;id<v.surfaces;id++) {
-			uint raw=score[id];
-			uint hits=raw&0x7fffffffu;
-			bool eligible=(raw&0x80000000u)!=0u;
-			score[id]=eligible ? 0x80000000u|(hits>>1u) : 0u;
-			if(!eligible || hits==0u) continue;
-			uint name=id+1u;
-			for(uint k=0u;k<v.base_pages;k++) {
-				if(owners[k]==name) hits+=hits/4u;
-			}
-			for(uint k=0u;k<v.base_pages;k++) {
-				if(hits>rank[k]) {
-					uint h=rank[k], b=best[k];
-					rank[k]=hits; best[k]=name; hits=h; name=b;
-				}
-			}
-		}
-		for(uint k=0u;k<16u;k++) {
-			bool keep=false;
-			for(uint j=0u;j<v.base_pages;j++) {
-				if(owners[k]!=0u && owners[k]==best[j]) { keep=true; best[j]=0u; }
-			}
-			if(!keep) owners[k]=0u;
-		}
-		for(uint k=0u;k<v.base_pages;k++) {
-			if(owners[k]!=0u) continue;
-			for(uint j=0u;j<v.base_pages;j++) {
-				if(best[j]!=0u) { owners[k]=best[j]; best[j]=0u; break; }
-			}
-		}
-		return;
-	}
 	if(v.mode==9u || v.mode==10u) { update_world(i,slot); return; }
 	if(v.mode==11u) {
 		uint light=i/tiles_per_frame, rank=i%tiles_per_frame;

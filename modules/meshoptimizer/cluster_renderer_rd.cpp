@@ -961,6 +961,7 @@ bool ClusterRendererRD::prepare_static_shaders() {
 			compile_pass(raster, ClusterShaders::vertex, ClusterShaders::fragment) &&
 			compile_pass(reduce, ClusterShaders::reduce) &&
 			compile_pass(tiny, ClusterShaders::micro) &&
+			compile_pass(rank_rays, ClusterShaders::rank_rays) &&
 			compile_pass(match_cards, ClusterShaders::match_cards) &&
 			compile_pass(lighting, ClusterShaders::trace) &&
 			compile_pass(overlay, ClusterShaders::fullscreen, ClusterShaders::add_indirect) && finish_archive();
@@ -1473,7 +1474,7 @@ bool ClusterRendererRD::allocate_scene(Vector2i p_resolution) {
 	// Level two stays resident. Level three is requested by sampled
 	// secondary hits, independent of visibility in the primary camera.
 	Vector<uint32_t> scores;
-	scores.resize(16 + starts.size());
+	scores.resize(MAX(1, int(starts.size())));
 	scores.fill(0);
 	ray_cuts.resize(starts.size());
 	fallback_blas.resize(starts.size());
@@ -1503,12 +1504,21 @@ bool ClusterRendererRD::allocate_scene(Vector2i p_resolution) {
 				continue;
 			}
 			fallback_blas.write[id] = instances[id].blas;
-			scores.write[16 + id] = 0x80000000u;
+			scores.write[id] = 0x80000000u;
 			ray_stride = MAX(ray_stride, faces);
 			candidates++;
 		}
 	}
-	ray_slots.resize(MIN(candidates, 16u));
+	// Spend the existing 16 x 4096 face budget on more leases for small cuts.
+	const uint32_t slots = candidates ? MIN(candidates, MIN(64u, 65536u / ray_stride)) : 0;
+	ray_slots.resize(slots);
+	if (slots) {
+		const uint32_t groups = (starts.size() + 255) / 256;
+		Vector<uint32_t> plan_data;
+		plan_data.resize(slots + (groups > 1 ? 4 * groups * slots : 0));
+		plan_data.fill(0);
+		ray_schedule = keep(rd->storage_buffer_create(plan_data.size() * 4, plan_data.span().reinterpret<uint8_t>()));
+	}
 	requested_cuts.resize(ray_slots.size());
 	requested_cuts.fill(0);
 	ray_scores = keep(rd->storage_buffer_create(scores.size() * 4, scores.span().reinterpret<uint8_t>()));
@@ -1646,6 +1656,9 @@ bool ClusterRendererRD::initialize_pass(int p_phase) {
 		case 4:
 			return setup_pass(reduce, ClusterShaders::reduce, { gbuffer, pyramid });
 		case 5:
+			if (!ray_slots.is_empty() && !setup_pass(rank_rays, ClusterShaders::rank_rays, { ray_scores, ray_schedule })) {
+				return false;
+			}
 			if (!ray_slots.is_empty() && !setup_pass(match_cards, ClusterShaders::match_cards, { triangles, ray_detail })) {
 				return false;
 			}
@@ -2709,11 +2722,24 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 	stamp("Cluster/shade");
 	if (!ray_slots.is_empty() && frame % 8 == 0) {
 		Push plan = view;
-		plan.mode = 14;
-		plan.surfaces = starts.size();
-		plan.base_pages = pressure || !(feature_mask & 2048) ? 0 : ray_slots.size();
-		compute(lighting, plan, 1);
-		rd->buffer_get_data_async(ray_scores, callable_mp(this, &ClusterRendererRD::ray_feedback).bind(int64_t(generation), int64_t(frame)), 0, ray_slots.size() * 4);
+		plan.mode = pressure || !(feature_mask & 2048) ? 0 : 1;
+		plan.clusters = ray_slots.size();
+		plan.surfaces = ray_cuts.size();
+		plan.pool_size = 0; // First round reads raw hit counters.
+		const uint32_t bank_words = ((plan.surfaces + 255) / 256) * plan.clusters * 2;
+		uint32_t next_bank = plan.clusters;
+		while (true) {
+			const uint32_t groups = (plan.surfaces + 255) / 256;
+			plan.base_pages = groups > 1 && plan.mode ? next_bank : 0;
+			compute(rank_rays, plan, groups * 64);
+			if (!plan.base_pages) {
+				break;
+			}
+			plan.surfaces = groups * plan.clusters;
+			plan.pool_size = next_bank;
+			next_bank = next_bank == plan.clusters ? plan.clusters + bank_words : plan.clusters;
+		}
+		rd->buffer_get_data_async(ray_schedule, callable_mp(this, &ClusterRendererRD::ray_feedback).bind(int64_t(generation), int64_t(frame)), 0, ray_slots.size() * 4);
 	}
 	if (!tiles.is_empty()) {
 		rd->buffer_get_data_async(tile_requests, callable_mp(this, &ClusterRendererRD::texture_feedback).bind(int64_t(tile_epoch)), 0, tiles.size() * 4);
