@@ -31,7 +31,9 @@
 #include "main.h"
 
 #include "core/config/engine.h"
+#include "core/config/idle_frame_pacer.h"
 #include "core/config/project_settings.h"
+#include "core/core_bind.h"
 #include "core/core_globals.h"
 #include "core/crypto/crypto.h"
 #include "core/debugger/engine_debugger.h"
@@ -2244,6 +2246,7 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 	Engine::get_singleton()->set_max_physics_steps_per_frame(GLOBAL_DEF_BASIC(PropertyInfo(Variant::INT, "physics/common/max_physics_steps_per_frame", PROPERTY_HINT_RANGE, "1,100,1"), 8));
 	Engine::get_singleton()->set_physics_jitter_fix(GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "physics/common/physics_jitter_fix", PROPERTY_HINT_RANGE, "0,2,0.001,or_greater"), 0.5));
 	Engine::get_singleton()->set_max_fps(GLOBAL_DEF(PropertyInfo(Variant::INT, "application/run/max_fps", PROPERTY_HINT_RANGE, "0,1000,1"), 0));
+	CoreBind::Engine::get_singleton()->configure_idle_frame_pacing(GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/driver/threads/idle_frame_pacing", PROPERTY_HINT_ENUM, "Off,Bounded,Full"), 0));
 	if (max_fps >= 0) {
 		Engine::get_singleton()->set_max_fps(max_fps);
 	}
@@ -4961,6 +4964,31 @@ static uint64_t physics_process_max = 0;
 static uint64_t process_max = 0;
 static uint64_t navigation_process_max = 0;
 
+static void _trace_idle_frame_pacing(int p_mode, uint64_t p_input, uint64_t p_process, uint64_t p_sync, uint64_t p_submit) {
+	static int mode = -1;
+	static uint64_t count = 0;
+	static uint64_t wait = 0;
+	static uint64_t process = 0;
+	static uint64_t sync = 0;
+	static uint64_t overlap = 0;
+	if (mode != p_mode) {
+		mode = p_mode;
+		count = wait = process = sync = overlap = 0;
+	}
+	wait += p_process - p_input;
+	process += p_sync - p_process;
+	sync += p_submit - p_sync;
+	const uint64_t end = IdleFramePacer::get_last_draw_end();
+	if (end > p_process && end <= p_submit) {
+		overlap += end - p_process;
+	}
+	if (++count == 120) {
+		print_line(vformat("Idle pacing mode=%d samples=%d wait_us=%d process_us=%d sync_us=%d input_to_submit_us=%d draw_remaining_us=%d",
+				mode, count, wait / count, process / count, sync / count, (wait + process + sync) / count, overlap / count));
+		count = wait = process = sync = overlap = 0;
+	}
+}
+
 // Return false means iterating further, returning true means `OS::run`
 // will terminate the program. In case of failure, the OS exit code needs
 // to be set explicitly here (defaults to EXIT_SUCCESS).
@@ -5102,12 +5130,24 @@ bool Main::iteration() {
 		Input::get_singleton()->flush_buffered_events();
 	}
 
-	// A frame without a physics tick can otherwise sample the camera far
-	// ahead of the previous draw and then block at the normal submit fence.
-	// Keep the post-process sync as callbacks can queue new render commands.
-	static const bool pace_idle = OS::get_singleton()->get_environment("GODOT_PACE_IDLE") != "0";
-	if (pace_idle && advance.physics_steps == 0 && OS::get_singleton()->is_separate_thread_rendering_enabled() && fixed_fps == -1 && RenderingServer::get_singleton()->is_render_loop_enabled()) {
-		RenderingServer::get_singleton()->sync();
+	static IdleFramePacer idle_pacer;
+	const auto pacing = CoreBind::Engine::get_singleton()->get_idle_frame_pacing();
+	const bool eligible = OS::get_singleton()->is_separate_thread_rendering_enabled() && fixed_fps == -1 && RenderingServer::get_singleton()->is_render_loop_enabled();
+	const bool bounded = eligible && pacing == CoreBind::Engine::IDLE_FRAME_PACING_BOUNDED;
+	static const bool trace_pacing = OS::get_singleton()->get_environment("GODOT_PACING_TRACE") == "1";
+	const uint64_t input_ready = trace_pacing ? OS::get_singleton()->get_ticks_usec() : 0;
+	if (!bounded) {
+		idle_pacer.reset();
+	}
+	if (eligible && advance.physics_steps == 0) {
+		if (pacing == CoreBind::Engine::IDLE_FRAME_PACING_FULL) {
+			RenderingServer::get_singleton()->sync();
+		} else if (bounded) {
+			const uint32_t delay = idle_pacer.delay(OS::get_singleton()->get_ticks_usec());
+			if (delay) {
+				OS::get_singleton()->delay_usec(delay);
+			}
+		}
 	}
 
 	uint64_t process_begin = OS::get_singleton()->get_ticks_usec();
@@ -5128,8 +5168,17 @@ bool Main::iteration() {
 #endif // NAVIGATION_3D_DISABLED
 
 	GodotProfileZoneGrouped(_profile_zone, "RenderingServer::sync");
-	RenderingServer::get_singleton()->sync(); //sync if still drawing from previous frames.
+	const uint64_t before_sync = (bounded || trace_pacing) ? OS::get_singleton()->get_ticks_usec() : 0;
+	RenderingServer::get_singleton()->sync(); // Always flush commands queued by callbacks.
+	const uint64_t submit = (bounded || trace_pacing) ? OS::get_singleton()->get_ticks_usec() : 0;
+	if (trace_pacing && eligible && advance.physics_steps == 0) {
+		_trace_idle_frame_pacing(int(pacing), input_ready, process_begin, before_sync, submit);
+	}
 
+	if (bounded) {
+		idle_pacer.observe(before_sync - process_begin, submit);
+	}
+	const uint64_t frames_before_draw = bounded ? Engine::get_singleton()->get_frames_drawn() : 0;
 	GodotProfileZoneGrouped(_profile_zone, "RenderingServer::draw");
 #ifdef RD_ENABLED
 	const bool has_pending_resources_for_processing = RD::get_singleton() && RD::get_singleton()->has_pending_resources_for_processing();
@@ -5152,6 +5201,11 @@ bool Main::iteration() {
 			Engine::get_singleton()->increment_frames_drawn();
 			force_redraw_requested = false;
 		}
+	}
+
+	// A skipped draw must not produce a wait for work never submitted.
+	if (bounded && Engine::get_singleton()->get_frames_drawn() == frames_before_draw) {
+		idle_pacer.reset();
 	}
 
 	process_ticks = OS::get_singleton()->get_ticks_usec() - process_begin;

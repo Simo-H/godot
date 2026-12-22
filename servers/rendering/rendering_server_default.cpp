@@ -30,6 +30,7 @@
 
 #include "rendering_server_default.h"
 
+#include "core/config/idle_frame_pacer.h"
 #include "core/object/callable_mp.h"
 #include "core/os/os.h"
 #include "core/profiling/profiling.h"
@@ -210,6 +211,9 @@ void RenderingServerDefault::_draw(bool p_swap_buffers, double frame_step) {
 
 	GodotProfileZoneGrouped(_profile_zone, "memory_info");
 	RSG::utilities->update_memory_info();
+	if (create_thread) {
+		IdleFramePacer::draw_finished(OS::get_singleton()->get_ticks_usec());
+	}
 }
 
 void RenderingServerDefault::_run_post_draw_steps() {
