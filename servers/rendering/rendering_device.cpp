@@ -484,6 +484,7 @@ RID RenderingDevice::tlas_create(uint32_t p_max_instance_count, BitField<Acceler
 	acceleration_structure.draw_tracker->usage = RDG::RESOURCE_USAGE_ACCELERATION_STRUCTURE_READ_WRITE;
 
 	acceleration_structure.max_instance_count = p_max_instance_count;
+	acceleration_structure.allow_tlas_update = p_flags.has_flag(ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT);
 
 	RID id = acceleration_structure_owner.make_rid(acceleration_structure);
 #ifdef DEV_ENABLED
@@ -565,7 +566,9 @@ Error RenderingDevice::tlas_build(RID p_tlas, Span<AccelerationStructureInstance
 		AccelerationStructure::InstanceBuffer instance_buffer;
 		instance_buffer.driver_id = instance_buffer_driver_id;
 		instance_buffer.frame_used = frames_drawn;
-		instance_buffer.used_size = 0;
+		// Reserve the first upload too. Another TLAS build in this frame
+		// may otherwise overwrite it before the graph is submitted.
+		instance_buffer.used_size = instance_buffer_used_size;
 		instance_buffer.data_ptr = data_ptr;
 
 		instance_buffer_index = tlas->instance_buffers.size();
@@ -613,7 +616,25 @@ Error RenderingDevice::tlas_build(RID p_tlas, Span<AccelerationStructureInstance
 		driver->acceleration_structure_instance_write(instance_buffer.data_ptr + instance_buffer_offset + (instance_size * i), rdd_instance);
 	}
 
-	draw_graph.add_tlas_build(tlas->driver_id, tlas->scratch_buffer, instance_buffer.driver_id, instance_buffer_offset, p_instances.size(), tlas->draw_tracker, draw_trackers);
+	// A zero BLAS reference means inactive. Masks, transforms and the choice
+	// of non-null BLAS can change on an update. Commit the activity pattern
+	// only after every instance has passed validation.
+	bool update = false;
+	if (tlas->allow_tlas_update && !p_instances.is_empty()) {
+		update = tlas->active_instances.size() == p_instances.size();
+		tlas->active_instances.resize(p_instances.size());
+		for (uint32_t i = 0; i < p_instances.size(); i++) {
+			const uint8_t active = p_instances[i].blas.is_valid();
+			if (update && tlas->active_instances[i] != active) {
+				update = false;
+			}
+			tlas->active_instances[i] = active;
+		}
+	} else {
+		tlas->active_instances.clear();
+	}
+
+	draw_graph.add_tlas_build(tlas->driver_id, tlas->scratch_buffer, instance_buffer.driver_id, instance_buffer_offset, p_instances.size(), update, tlas->draw_tracker, draw_trackers);
 
 	tlas->invalidated = false;
 
