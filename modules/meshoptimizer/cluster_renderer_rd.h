@@ -218,6 +218,8 @@ class ClusterRendererRD : public RefCounted {
 	Vector<F4> posed_bounds;
 	uint32_t previous_suns = 0;
 	bool world_valid = false;
+	bool relight = false, edited_material = false;
+	uint32_t dynamic_refresh = 0;
 	bool shadow_valid = false;
 	F4 shadow_updates[65];
 	uint32_t dirty_count = 0;
@@ -315,7 +317,9 @@ class ClusterRendererRD : public RefCounted {
 		RID vertices, indices;
 	};
 	Vector<RayBuffers> retired_vertices;
-	Vector<uint32_t> cut_sizes;
+	Vector<uint32_t> cut_sizes, eligible_cuts;
+	uint32_t trim_age = 0, ray_migrations = 0;
+	RID build_ray_blas(uint32_t p_base, uint32_t p_faces);
 	uint32_t ray_allocated = 0, ray_resizes = 0, ray_batch_peak = 0;
 	bool resize_ray_pool(uint32_t p_target);
 	Vector<RaySlot> ray_slots;
