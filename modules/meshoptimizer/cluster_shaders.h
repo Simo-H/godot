@@ -1078,22 +1078,28 @@ void main() {
 		}
 	}
 	if(v.base_pages!=0u) {
-		if(lane<slots) {
-			uint offset=v.base_pages+2u*(group*slots+lane);
-			schedule[offset]=ranks[lane].x;
-			schedule[offset+1u]=ranks[lane].y;
+		// Carry runners-up into the next round as budget fallbacks.
+		// Two candidates per lease still halve a full 256-entry group.
+		for(uint j=lane;j<2u*slots;j+=64u) {
+			uint offset=v.base_pages+2u*(group*2u*slots+j);
+			schedule[offset]=ranks[j].x;
+			schedule[offset+1u]=ranks[j].y;
 		}
 		return;
 	}
 	// Admit the hottest cuts that fit. A large rejected cut must not
 	// prevent a smaller one later in the shortlist from using the tail.
 	if(lane==0u) {
-		uint space=v.sun;
-		for(uint k=0u;k<slots;k++) {
-			uint size=faces(ranks[k].y);
-			if(size<=space) space-=size;
-			else ranks[k].y=0u;
+		uint space=v.sun, admitted=0u;
+		for(uint k=0u;k<256u && admitted<slots && space>0u;k++) {
+			uint owner=ranks[k].y;
+			if(owner==0u) break;
+			uint size=faces(owner);
+			if(size>space) continue;
+			space-=size;
+			ranks[admitted++].y=owner;
 		}
+		for(uint k=admitted;k<slots;k++) ranks[k].y=0u;
 	}
 	barrier();
 	// Only the final group writes leases. Keep existing winners in place.
@@ -2076,7 +2082,10 @@ R"glsl(
 		}
 		Material source=mat[uint(s.p[0].w)];
 		bool streamed=(v.base_pages&1u)!=0u && (source.tex.w!=0u || source.maps[0].y!=0u || source.maps[1].y!=0u);
-		bool valid=extra || (v.frame>0u && (i<v.clusters || (!streamed && read_card(i,start,prev).a>0.)));
+		// Edited materials cannot inherit a previous chart, even on a
+		// non-selected phase. The optional second bounce reads the new bank.
+		bool edited=source.emission.w==float(1u+(v.frame&0xffffffu));
+		bool valid=extra || (!edited && v.frame>0u && (i<v.clusters || (!streamed && read_card(i,start,prev).a>0.)));
 		if (valid && !selected) {
 			for(uint j=lane;j<side*side;j+=step_size) write_card(i,start+j,slot,read_card(i,start+j,prev));
 			return;
@@ -2121,15 +2130,19 @@ R"glsl(
 		field[i].point=vec4(0);
 		if(g.w==0.) return;
 		Triangle t=surface_at(uint(g.w)-1u);
-		t=transform_triangle(mat[uint(t.p[0].w)],t);
-		vec3 n=normal_at(t,g.xyz);
+		Material receiver=mat[uint(t.p[0].w)];
+		t=transform_triangle(receiver,t);
+		vec3 plane=normal_at(t,g.xyz);
+		if(receiver.maps[0].w!=0u) receiver=textured(receiver,t,coordinates(t,g.xyz));
+		vec3 n=mapped_normal(receiver,t,g.xyz,plane);
+		if(dot(plane,v.eye.xyz-g.xyz)<0.) plane=-plane;
 		if(dot(n,v.eye.xyz-g.xyz)<0.) n=-n;
 		float tol=max(0.01,length(g.xyz-v.eye.xyz)*2./v.eye.w);
 		bool edge=false;
 		for(int j=0;j<4;j++) {
 			ivec2 off=ivec2((j&1)*7-4,(j>>1)*7-4);
 			vec4 other=imageLoad(visibility,clamp(center+off,ivec2(0),size-1));
-			if(other.w==0. || abs(dot(n,other.xyz-g.xyz))>tol) edge=true;
+			if(other.w==0. || abs(dot(plane,other.xyz-g.xyz))>tol) edge=true;
 		}
 		vec3 energy=vec3(0);
 		float mean=0.,square=0.;
@@ -2139,7 +2152,7 @@ R"glsl(
 			if(j>=rays) break;
 			// Complete each eight-ray stratum before the variance decision.
 			vec3 dir=diffuse_sample(n,4u*i+uint(j/8),uint(j%8),8.);
-			int hit=trace_ray(g.xyz+n*0.012,dir,1000.);
+			int hit=trace_ray(g.xyz+plane*0.012,dir,1000.);
 			vec3 sample_light=lookup(hit,slot);
 			float l=dot(sample_light,vec3(.2126,.7152,.0722));
 			mean+=l; square+=l*l;
@@ -2147,10 +2160,12 @@ R"glsl(
 			if(hit>=0) record_stat(6,1u);
 		}
 		field[i].point=vec4(g.xyz,tol);
-		field[i].normal=vec4(n,edge?1.:0.);
+		field[i].normal=vec4(plane,edge?1.:0.);
 		vec3 irradiance=energy/float(rays);
 		if((uint(v.light.w)&32u)!=0u) irradiance=world_gather(g.xyz,n,irradiance);
-		field[i].radiance=vec4(irradiance,1.);
+		// Keep the surface plane for leak rejection. The spare float
+		// carries the orientation used to integrate the irradiance.
+		field[i].radiance=vec4(irradiance,gi_tag(n,false));
 		record_stat(36,1u);
 		record_stat(37,uint(rays));
 		if(rays>8) record_stat(38,1u);
@@ -2186,7 +2201,9 @@ R"glsl(
 	// can modify it, but plain albedo and ORM samples cannot.
 	primary_sample=v.mode!=4u;
 	if(v.mode!=4u || m.maps[0].w!=0u) m=textured(m,s,coordinates(s,p));
-	vec3 n=mapped_normal(m,s,p,normal_at(s,p));
+	vec3 plane=normal_at(s,p);
+	vec3 n=mapped_normal(m,s,p,plane);
+	if(dot(plane,view)<0.) plane=-plane;
 	primary_sample=false;
 	if(dot(n,view)<0.0) n=-n;
 	vec3 o=p+n*0.012;
@@ -2199,18 +2216,20 @@ R"glsl(
 				ivec2 at=ivec2(floor(grid))+ivec2(k&1,k>>1);
 				if(any(lessThan(at,ivec2(0))) || any(greaterThanEqual(at,(size+7)/8))) continue;
 				Probe probe=field[uint(at.y)*v.probe_width+uint(at.x)];
-				if(probe.point.w==0. || dot(n,probe.normal.xyz)<0.92 ||
-						abs(dot(n,probe.point.xyz-p))>probe.point.w) continue;
+				if(probe.point.w==0. || dot(plane,probe.normal.xyz)<0.92 ||
+						abs(dot(plane,probe.point.xyz-p))>probe.point.w) continue;
+				float alignment=dot(n,gi_normal(gi_code(probe.radiance.w)));
+				if(alignment<0.92) continue;
 				vec2 amount=1.-abs(grid-vec2(at));
 				float weight=amount.x*amount.y;
 				// Edge probes may be coplanar across a thin wall. Test the
 				// actual segment between offset surface points before sharing GI.
 				if(probe.normal.w>0. && weight>0.) {
-					vec3 delta=probe.point.xyz+probe.normal.xyz*0.012-o;
+					vec3 delta=probe.point.xyz+probe.normal.xyz*0.012-(p+plane*0.012);
 					float span=length(delta);
-					if(span>0.018 && visibility_blocked(o,delta/span,span-0.006)) continue;
+					if(span>0.018 && visibility_blocked(p+plane*0.012,delta/span,span-0.006)) continue;
 				}
-				weight*=smoothstep(0.92,1.,dot(n,probe.normal.xyz));
+				weight*=smoothstep(0.92,0.99,alignment);
 				gi+=weight*probe.radiance.rgb;
 				sum+=weight;
 			}
@@ -2361,7 +2380,10 @@ R"glsl(
 				if(link!=0u && reflected>=0) {
 					uvec2 packed_history=reflected_light[link-1u];
 					vec3 old=decode_reflection(packed_history.x);
-					if((packed_history.y&0xffffffu)==tag) {
+					// The same reflected triangle can change emission or be
+					// viewed through moving glass. Reject abrupt radiance changes.
+					vec3 change=abs(old-spec)/(0.1+max(old,spec));
+					if((packed_history.y&0xffffffu)==tag && max(change.r,max(change.g,change.b))<0.65) {
 						vec3 bound=0.06+0.35*spec;
 						spec=mix(spec,clamp(old.rgb,spec-bound,spec+bound),0.75);
 						record_stat(30,1u);
