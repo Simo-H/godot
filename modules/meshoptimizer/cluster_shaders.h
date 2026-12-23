@@ -266,7 +266,9 @@ layout(std430,binding=7) buffer Dispatch { uint groups_x, groups_y, groups_z, pr
 layout(std430,binding=8) buffer Blocks { uint blocks[]; };
 layout(binding=9,rgba8) uniform writeonly image2D background;
 layout(std430,binding=10) writeonly buffer ProbeValidity { vec4 probe_data[]; };
+layout(std430,binding=11) buffer TileCoverage { uint activity[]; };
 shared uint covered;
+shared uint touched;
 float edge(vec2 a,vec2 b) { return a.x*b.y-a.y*b.x; }
 void main() {
 	uint group=gl_WorkGroupID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x;
@@ -277,9 +279,25 @@ void main() {
 		if(group>=block_count) return;
 		bool compact=(uint(v.light.w)&512u)!=0u;
 		if(compact) {
-			if(gl_LocalInvocationIndex==0u) covered=0u;
+			bool sparse=(uint(v.light.w)&65536u)!=0u;
+			if(gl_LocalInvocationIndex==0u) {
+				covered=0u;
+				// Bit 0 comes from either rasterizer. Bit 1 retires last
+				// view's depth and probe once when a tile leaves the view.
+				if(sparse) {
+					touched=activity[group];
+					activity[group]=(touched&1u)<<1u;
+				}
+			}
 			barrier();
 			i=block_pixel(group,gl_LocalInvocationIndex,size);
+			if(sparse && (touched&1u)==0u) {
+				if(touched!=0u || (uint(v.light.w)&131072u)!=0u) {
+					imageStore(linear_depth,ivec2(i%uint(size.x),i/uint(size.x)),vec4(0));
+					if(gl_LocalInvocationIndex==36u) probe_data[3u*group]=vec4(0);
+				}
+				return;
+			}
 		}
 		bool inside=i<uint(size.x*size.y);
 		ivec2 px=ivec2(int(i)%size.x,int(i)/size.x);
@@ -356,6 +374,9 @@ void main() {
 		if(any(lessThan(weights,vec3(0)))) continue;
 		uint depth=floatBitsToUint(dot(weights,1.0/vec3(a.z,b.z,c.z)));
 		uint idx=uint(y*size.x+x);
+		if(v.mode==0u && (uint(v.light.w)&65536u)!=0u) {
+			atomicOr(activity[uint(y/8)*v.probe_width+uint(x/8)],1u);
+		}
 #ifdef PACKED_VISIBILITY
 		// Inverse depths are positive. High bits select nearest, low bits
 		// preserve the original highest-triangle-ID tie break at equal depth.
@@ -398,7 +419,15 @@ static const char *fragment = R"glsl(
 layout(location=0) in vec3 position;
 layout(location=1) flat in uint triangle;
 layout(location=0) out vec4 surface;
-void main() { surface = vec4(position,float(triangle+1u)); }
+layout(early_fragment_tests) in;
+layout(std430,binding=6) buffer TileCoverage { uint activity[]; };
+void main() {
+	if((uint(v.light.w)&65536u)!=0u) {
+		uvec2 tile=uvec2(gl_FragCoord.xy)/8u;
+		atomicOr(activity[tile.y*v.probe_width+tile.x],1u);
+	}
+	surface=vec4(position,float(triangle+1u));
+}
 )glsl";
 
 // Append only blocks containing changed actors. Keep indirect
