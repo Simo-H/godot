@@ -37,6 +37,20 @@ Set `GODOT_CLUSTER_STARTUP_TIMING=1` to see each pipeline build and the staged i
 
 Use `GODOT_PACING_TRACE=1` on both builds for attribution. The report counts engine iterations of at least 25 ms by longest stage between the native marker and the result. A pre-process event may include multiple physics steps. Physics callback counts are per step and overlap those iterations. CSV intervals are measured between game callbacks and can span parts of two iterations. Counts are diagnostic only, and zero counts without trace output are inconclusive. Run per-node tracing separately.
 
+## Production trial on TacticalAI 8201516da9
+
+The candidate 8028796a51 and control b8d60b7157 both ran enhanced lighting at High, native 1440p, on the RTX 3080. The release build used speed optimization. Each moving-camera trial covered 1,800 frames, 47 units at peak, 112 selected meshes and 377,949 source faces. The table includes only warm trials that passed individual validation. Other headless jobs were active. There was no complete uncontaminated four-run comparison.
+
+| Run | Build | Activation (s) | FPS | Frame p95 (ms) | GPU p95 (ms) | Within budget |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 3 | Control | 4.77 | 73.65 | 18.52 | 13.50 | 87.61% |
+| 5 | Candidate | 4.53 | 74.97 | 18.41 | 13.38 | 89.67% |
+| 6 | Control | 4.68 | 76.59 | 17.55 | 13.21 | 92.28% |
+
+The candidate missed the steady 60 FPS target. Of 12 traced slow iterations, 11 spent the most time before process callbacks, one in sync. There were 15 physics callback intervals longer than 16 ms and no traced Vulkan submission, presentation or device fence spikes in the measured interval. Actor, UI and recording callbacks crossed 10 ms in a separate diagnostic run. No gameplay logic was changed.
+
+Runs 1, 2 and 4 each had a possible overlap flag. Run 1 included a 1,081 ms hitch. The three candidate driver builds on that first profile launch took 3.13, 3.13 and 5.03 seconds concurrently, with activation after 7.80 seconds. The first control build took only 34 ms despite its fresh profile. Cache conditions preclude a matched cold comparison. Startup still needs work before rollout.
+
 ## Before enabling by default
 
 Repeat on the current game release candidate with other jobs idle. Require frame p95 at or below 16.67 ms, review the worst spikes, and measure first and repeat activation separately. Use controlled replays with moving lights, reflective surfaces and camera cuts to demonstrate a visible benefit without new leaks, ghosting or missing geometry. Verify fallback and scene reloads under memory pressure on supported GPUs.
