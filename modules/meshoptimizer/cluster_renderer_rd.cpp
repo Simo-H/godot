@@ -900,8 +900,8 @@ RID ClusterRendererRD::keep(RID p_id) {
 	return p_id;
 }
 
-void ClusterRendererRD::LightingBuild::run(void *p_data) {
-	LightingBuild &job = *static_cast<LightingBuild *>(p_data);
+void ClusterRendererRD::ComputeBuild::run(void *p_data) {
+	ComputeBuild &job = *static_cast<ComputeBuild *>(p_data);
 	const uint64_t start = OS::get_singleton()->get_ticks_usec();
 	RD *rd = RD::get_singleton();
 	job.shader = rd->shader_create_from_bytecode(job.bytecode);
@@ -909,38 +909,39 @@ void ClusterRendererRD::LightingBuild::run(void *p_data) {
 		job.pipeline = rd->compute_pipeline_create(job.shader);
 	}
 	if (OS::get_singleton()->get_environment("GODOT_CLUSTER_STARTUP_TIMING") == "1") {
-		print_line(vformat("Cluster lighting pipeline: %d us", OS::get_singleton()->get_ticks_usec() - start));
+		print_line(vformat("Cluster %s pipeline: %d us", job.target ? "static" : "lighting", OS::get_singleton()->get_ticks_usec() - start));
 	}
 	job.complete.set();
 }
 
-void ClusterRendererRD::LightingBuild::start(const Pass &p_pass) {
+void ClusterRendererRD::ComputeBuild::start(const Pass &p_pass) {
 	complete.clear();
 	variant = p_pass.variant;
 	bytecode = p_pass.bytecode;
 	thread.start(run, this);
 }
 
-static void free_cluster_lighting(RID p_pipeline, RID p_shader) {
+static void free_cluster_pipeline(RID p_pipeline, RID p_shader) {
 	if (p_pipeline.is_valid()) {
 		RD::get_singleton()->free_rid(p_pipeline);
 	}
 	RD::get_singleton()->free_rid(p_shader);
 }
 
-void ClusterRendererRD::LightingBuild::discard() {
+void ClusterRendererRD::ComputeBuild::discard() {
 	if (thread.is_started()) {
 		thread.wait_to_finish();
 	}
 	if (shader.is_valid() && RenderingServer::get_singleton()) {
-		RenderingServer::get_singleton()->call_on_render_thread(callable_mp_static(&free_cluster_lighting).bind(pipeline, shader));
+		RenderingServer::get_singleton()->call_on_render_thread(callable_mp_static(&free_cluster_pipeline).bind(pipeline, shader));
 	}
 	shader = pipeline = RID();
+	target = nullptr;
 	bytecode.clear();
 	variant = String();
 }
 
-ClusterRendererRD::LightingBuild::~LightingBuild() {
+ClusterRendererRD::ComputeBuild::~ComputeBuild() {
 	discard();
 }
 
@@ -956,7 +957,7 @@ bool ClusterRendererRD::prepare_rigid_lighting(bool p_orm, bool p_normal) {
 // The snapshot worker finishes CPU compilation while Forward+ remains visible.
 bool ClusterRendererRD::prepare_static_shaders() {
 	ERR_FAIL_COND_V(!resources.is_empty() || !RD::get_singleton(), false);
-	return compile_pass(temporal, ClusterShaders::temporal) &&
+	const bool compiled = compile_pass(temporal, ClusterShaders::temporal) &&
 			compile_pass(select, ClusterShaders::cull) &&
 			compile_pass(raster, ClusterShaders::vertex, ClusterShaders::fragment) &&
 			compile_pass(reduce, ClusterShaders::reduce) &&
@@ -965,6 +966,25 @@ bool ClusterRendererRD::prepare_static_shaders() {
 			compile_pass(match_cards, ClusterShaders::match_cards) &&
 			compile_pass(lighting, ClusterShaders::trace) &&
 			compile_pass(overlay, ClusterShaders::fullscreen, ClusterShaders::add_indirect) && finish_archive();
+	if (!compiled) {
+		return false;
+	}
+	// The rigid snapshot already owns a dedicated thread. Build sequentially
+	// there, without scheduling more jobs or creating scene bindings off-thread.
+	const Pass *passes[] = { &temporal, &select, &reduce, &tiny };
+	static_assert(std::size(passes) == std::extent_v<decltype(static_builds)>);
+	for (size_t i = 0; i < std::size(passes); i++) {
+		ComputeBuild &job = static_builds[i];
+		if (job.target == passes[i] && job.variant == passes[i]->variant && job.pipeline.is_valid()) {
+			continue;
+		}
+		job.discard();
+		job.target = passes[i];
+		job.variant = passes[i]->variant;
+		job.bytecode = passes[i]->bytecode;
+		ComputeBuild::run(&job);
+	}
+	return true;
 }
 
 bool ClusterRendererRD::compile_pass(Pass &p_pass, const char *p_code, const char *p_fragment, bool p_orm, bool p_normal) {
@@ -1026,22 +1046,33 @@ bool ClusterRendererRD::compile_pass(Pass &p_pass, const char *p_code, const cha
 bool ClusterRendererRD::setup_pass(Pass &p_pass, const char *p_code, const Vector<RID> &p_inputs, const char *p_fragment) {
 	RD *rd = RD::get_singleton();
 	ERR_FAIL_COND_V(!compile_pass(p_pass, p_code, p_fragment), false);
+	ComputeBuild *prepared = nullptr;
 	if (&p_pass == &lighting && lighting_build.thread.is_started()) {
 		lighting_build.thread.wait_to_finish();
+		prepared = &lighting_build;
+	} else {
+		for (ComputeBuild &job : static_builds) {
+			if (job.target == &p_pass) {
+				prepared = &job;
+				break;
+			}
+		}
+	}
+	if (prepared) {
 		// A failed texture import or changed scene may invalidate the prediction.
 		// Never install a pipeline with a different material contract.
-		if (lighting_build.variant == p_pass.variant && lighting_build.pipeline.is_valid()) {
-			p_pass.shader = keep(lighting_build.shader);
-			p_pass.pipeline = keep(lighting_build.pipeline);
-			lighting_build.shader = lighting_build.pipeline = RID();
-			lighting_build.discard();
+		if (prepared->variant == p_pass.variant && prepared->pipeline.is_valid()) {
+			p_pass.shader = keep(prepared->shader);
+			p_pass.pipeline = keep(prepared->pipeline);
+			prepared->shader = prepared->pipeline = RID();
+			prepared->discard();
 			p_pass.bytecode.clear();
 			p_pass.variant = String();
 			p_pass.inputs = p_inputs;
 			p_pass.bindings = keep(make_bindings(p_pass.shader, p_inputs));
 			return p_pass.bindings.is_valid();
 		}
-		lighting_build.discard();
+		prepared->discard();
 	}
 	p_pass.shader = keep(rd->shader_create_from_bytecode(p_pass.bytecode));
 	p_pass.bytecode.clear();
@@ -1229,7 +1260,7 @@ bool ClusterRendererRD::allocate_scene(Vector2i p_resolution) {
 	RD *rd = RD::get_singleton();
 	ERR_FAIL_COND_V(!rd || !rd->has_feature(RD::SUPPORTS_RAY_QUERY), false);
 	ERR_FAIL_COND_V(pages.size() + patches.size() + clone_pages.size() > 0xffffff || !resources.is_empty() || (disk && archive.size() != pages.size()) || (leaves.is_empty() && !virtual_faces) || leaves.size() + proxies.size() > 1000000, false);
-	ERR_FAIL_COND_V(p_resolution.x < 1 || p_resolution.y < 1 || p_resolution.x > 4096 || p_resolution.y > 4096 || p_resolution.x * p_resolution.y > 65535 * 64, false);
+	ERR_FAIL_COND_V(p_resolution.x < 1 || p_resolution.y < 1 || p_resolution.x > 4096 || p_resolution.y > 4096 || p_resolution.x * p_resolution.y > 8388608, false);
 	width = p_resolution.x;
 	height = p_resolution.y;
 	static_assert(sizeof(Cluster) == 48 && sizeof(Triangle) == 128 && sizeof(MaterialData) == 160);
@@ -1318,6 +1349,9 @@ bool ClusterRendererRD::allocate_scene(Vector2i p_resolution) {
 	}
 	const auto build_input = RD::BUFFER_CREATION_DEVICE_ADDRESS_BIT | RD::BUFFER_CREATION_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT;
 	triangles = keep(rd->vertex_buffer_create(fixed.size() * sizeof(Triangle), fixed.span().reinterpret<uint8_t>(), RD::BUFFER_CREATION_AS_STORAGE_BIT | build_input));
+	candidates_buffer = keep(rd->storage_buffer_create((1 + table.size() + clone_pages.size() + patches.size()) * sizeof(uint32_t)));
+	occlusion_queue = keep(rd->storage_buffer_create(12, {}, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT));
+	ERR_FAIL_COND_V(candidates_buffer.is_null() || occlusion_queue.is_null(), false);
 	metadata = keep(rd->storage_buffer_create((table.size() + clone_pages.size() + patches.size()) * sizeof(Cluster)));
 	material_buffer = keep(rd->storage_buffer_create(materials.size() * sizeof(MaterialData), materials.span().reinterpret<uint8_t>()));
 	commands = keep(rd->storage_buffer_create(224, {}, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT));
@@ -1332,7 +1366,7 @@ bool ClusterRendererRD::allocate_scene(Vector2i p_resolution) {
 	// Two indirect commands, for covered pixels and occupied probe centers.
 	lighting_queue = keep(rd->storage_buffer_create(24, {}, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT));
 	const uint32_t blocks = (width * height + 63) / 64;
-	lit_blocks = keep(rd->storage_buffer_create((2 * blocks + 1) * sizeof(uint32_t)));
+	lit_blocks = keep(rd->storage_buffer_create((2 * blocks + 2) * sizeof(uint32_t)));
 	if (pixels.is_empty()) {
 		pixels.push_back(0xffffffffu);
 	}
@@ -1665,11 +1699,11 @@ bool ClusterRendererRD::initialize_pass(int p_phase) {
 		case 1:
 			return setup_pass(temporal, ClusterShaders::temporal, { gbuffer, indirect, startup_depth, startup_diffuse, raster_pages, commands, material_buffer, old_points, motion, startup_aliases, triangles, live_faces, lit_blocks });
 		case 2:
-			return setup_pass(select, ClusterShaders::cull, { metadata, commands, visible, material_buffer, raster_pages, requests, pyramid, micro_ids, tess_counts, micro_queue });
+			return setup_pass(select, ClusterShaders::cull, { metadata, commands, visible, material_buffer, raster_pages, requests, pyramid, micro_ids, tess_counts, micro_queue, candidates_buffer });
 		case 3:
 			return setup_pass(raster, ClusterShaders::vertex, { raster_pages, visible, material_buffer, startup_aliases, triangles, live_faces }, ClusterShaders::fragment);
 		case 4:
-			return setup_pass(reduce, ClusterShaders::reduce, { gbuffer, pyramid });
+			return setup_pass(reduce, ClusterShaders::reduce, { gbuffer, pyramid, candidates_buffer, occlusion_queue });
 		case 5:
 			if (!ray_slots.is_empty() && !setup_pass(rank_rays, ClusterShaders::rank_rays, { ray_scores, ray_schedule })) {
 				return false;
@@ -2090,7 +2124,9 @@ void ClusterRendererRD::compute(const Pass &p_pass, const Push &p_push, uint32_t
 	rd->compute_list_bind_compute_pipeline(list, p_pass.pipeline);
 	rd->compute_list_bind_uniform_set(list, p_pass.bindings, 0);
 	rd->compute_list_set_push_constant(list, &p_push, sizeof(Push));
-	if (p_compact) {
+	if (&p_pass == &select && p_push.mode == 11) {
+		rd->compute_list_dispatch_indirect(list, occlusion_queue, 0);
+	} else if (p_compact) {
 		rd->compute_list_dispatch_indirect(list, &p_pass == &tiny ? micro_queue : lighting_queue, &p_pass == &lighting && p_push.mode == 7 ? 12 : 0);
 	} else {
 		uint32_t groups = (p_count + 63) / 64;
@@ -2261,7 +2297,11 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 		const uint32_t dispatch[3] = { 0, 1, 1 };
 		rd->buffer_update(micro_queue, 0, sizeof(dispatch), dispatch);
 		if (feature_mask & 512) {
-			const uint32_t queues[6] = { 0, 1, 1, 0, 1, 1 };
+			const uint32_t blocks = (width * height + 63) / 64;
+			const uint32_t queues[6] = { 0, blocks > 65535 ? 4u : 1u, 1, 0, 1, 1 };
+			if (blocks > 65535) {
+				rd->buffer_clear(lit_blocks, (2 * blocks + 1) * sizeof(uint32_t), sizeof(uint32_t));
+			}
 			rd->buffer_update(lighting_queue, 0, sizeof(queues), queues);
 			if (compact_probes) {
 				rd->buffer_clear(lit_blocks, (width * height / 64) * sizeof(uint32_t), sizeof(uint32_t));
@@ -2531,27 +2571,27 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 	view.frame = frame++;
 	view.light.w = ray_slots.is_empty() ? (feature_mask & ~2048u) : feature_mask;
 	if (!same_visibility) {
-		// Preserve the two-phase occlusion path for dense scenes and
-		// geometry requiring the phase-10 tessellation scheduler.
+		// Without occlusion, a second selection and draw would only repeat work.
 		constexpr uint32_t native_overlay = 16384 | 4096 | 512;
 		// Count the draw aliases of rigid instances as well as resident pages.
 		const uint64_t draw_faces = uint64_t(resident) + (live_draw_base() - capacity);
-		const bool single_pass = (feature_mask & native_overlay) == native_overlay && p_mode == 1 &&
-				patches.is_empty() && bones.is_empty() && draw_faces * 2 <= uint64_t(width) * height;
+		const bool single_pass = !(feature_mask & 1) || ((feature_mask & native_overlay) == native_overlay && p_mode == 1 &&
+				patches.is_empty() && bones.is_empty() && draw_faces * 2 <= uint64_t(width) * height);
+		if (!single_pass) {
+			rd->buffer_clear(candidates_buffer, 0, sizeof(uint32_t));
+		}
 		single_pass_frames += single_pass;
 		visibility_draws += single_pass ? 1 : 2;
 		view.mode = single_pass ? 12 : 10;
 		view.surfaces = split_limit;
 		compute(select, view, view.clusters * 64);
 		draw(view, true);
-		if (!single_pass && (feature_mask & 1)) {
+		if (!single_pass) {
 			for (int level = 0; level < 5; level++) {
 				uint32_t side = 4u << level;
 				view.mode = level;
 				compute(reduce, view, ((width + side - 1) / side) * ((height + side - 1) / side));
 			}
-		}
-		if (!single_pass) {
 			view.mode = 11;
 			compute(select, view, view.clusters * 64);
 			draw(view, false);
@@ -2798,7 +2838,15 @@ PackedInt32Array ClusterRendererRD::counters() {
 	if ((feature_mask & 16896) == 16896) {
 		PackedByteArray queue = RD::get_singleton()->buffer_get_data(lighting_queue);
 		if (queue.size() >= 4) {
-			memcpy(&stats.write[131], queue.ptr(), 4);
+			const uint32_t blocks = (width * height + 63) / 64;
+			if (blocks > 65535) {
+				PackedByteArray count = RD::get_singleton()->buffer_get_data(lit_blocks, (2 * blocks + 1) * sizeof(uint32_t), sizeof(uint32_t));
+				if (count.size() == 4) {
+					memcpy(&stats.write[131], count.ptr(), 4);
+				}
+			} else {
+				memcpy(&stats.write[131], queue.ptr(), 4);
+			}
 			if (queue.size() >= 16 && (feature_mask & 16) && ((width | height) & 7) == 0) {
 				memcpy(&stats.write[134], queue.ptr() + 12, 4);
 			}
@@ -2919,6 +2967,9 @@ void ClusterRendererRD::release() {
 	finish_archive();
 	startup_blas.clear();
 	lighting_build.discard();
+	for (ComputeBuild &job : static_builds) {
+		job.discard();
+	}
 	finish_reads();
 	for (const RaySlot &slot : ray_slots) {
 		if (slot.blas.is_valid()) {

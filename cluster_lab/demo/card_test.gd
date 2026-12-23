@@ -3,6 +3,7 @@ extends Node
 # the two textured reflectors behind the camera through an indirect ray.
 const SIZE := Vector2i(480,270)
 var gpu := ClusterRendererRD.new()
+var coverage := "--probe-view" in OS.get_cmdline_user_args()
 var divided := OS.get_cmdline_user_args().has("--divided")
 var streamed := OS.get_cmdline_user_args().has("--streamed-cards")
 var dynamic := streamed or OS.get_cmdline_user_args().has("--dynamic-cards")
@@ -89,11 +90,20 @@ func draw_frame(i: int):
 	elif i == 13:
 		gpu.set_offset(red,Vector3(4.8,0,0))
 		gpu.set_offset(blue,Vector3(-4.8,0,0))
+	if coverage:
+		gpu.set_features(7|32768|(16 if i>12 else 0))
 	var out := gpu.render(Transform3D(Basis.IDENTITY,Vector3(0,0,1)),64,0.5,Vector3(0,0,0),Color.BLACK if divided else Color(12,12,12),3)
 	if i in [12,28] or (dynamic and not streamed and i==13):
 		var c := gpu.counters()
 		var pixels := RenderingServer.get_rendering_device().texture_get_data(out,0)
 		var image := Image.create_from_data(SIZE.x,SIZE.y,false,Image.FORMAT_RGBA8,pixels)
+		if coverage:
+			var center := image.get_pixel(SIZE.x/2,SIZE.y/2)
+			print("Probe view ",i," center=",center)
+			good=good and (center.r-center.g if i==12 else center.g-center.r)>0.5
+			if i==28:
+				finish.call_deferred(good)
+			return
 		image.save_png("res://cards-%d.png" % i)
 		var left := 0.0
 		var right := 0.0

@@ -135,6 +135,9 @@ func visit(id: int) -> int:
 				reg=emit({"op":choices[node.function],"a":input})
 		"FloatOp","VectorOp","Mix","Clamp","SmoothStep","DotProduct","VectorCompose","VectorDistance","VectorRefract","MultiplyAdd","Switch":
 			var op: String={"Mix":"mix","Clamp":"clamp","SmoothStep":"smoothstep","DotProduct":"dot","VectorCompose":"combine","VectorDistance":"distance","VectorRefract":"refract","MultiplyAdd":"fma","Switch":"select"}.get(kind,"")
+			# Mix has distinct vector and scalar weight variants for each dimension.
+			if kind=="Mix" and node.op_type in [1,3,5]:
+				op="mix_vector"
 			if op.is_empty():
 				var choices := OPS.duplicate()
 				choices.append_array(["cross","atan2","reflect","step"] if kind=="VectorOp" else ["atan2","step"])
@@ -142,7 +145,7 @@ func visit(id: int) -> int:
 					return -1
 				op=choices[node.operator]
 			var instruction := {"op":op}
-			for port in (3 if op in ["mix","clamp","smoothstep","combine","refract","fma","select"] else 2):
+			for port in (3 if op in ["mix","mix_vector","clamp","smoothstep","combine","refract","fma","select"] else 2):
 				var key := Vector2i(id,port)
 				var input := resolve(edges[key]) if edges.has(key) else literal(node.get_input_port_default_value(port))
 				if input<0:

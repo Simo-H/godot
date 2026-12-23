@@ -275,6 +275,7 @@ class ClusterRendererRD : public RefCounted {
 	Vector<RID> resources;
 	RID triangles, metadata, material_buffer, commands, visible, cache, world, gbuffer, framebuffer, output;
 	Pass select, raster, lighting, reduce, tiny, match_cards, rank_rays;
+	RID candidates_buffer, occlusion_queue;
 	RID raster_pages, requests, pyramid, micro_ids, micro_queue, lighting_queue, lit_blocks, winners, albedo, depth_out;
 	Vector<Cluster> table;
 	Vector<uint32_t> wanted;
@@ -323,17 +324,18 @@ class ClusterRendererRD : public RefCounted {
 	bool ready = false;
 	// The render pump can pick up pool jobs while yielding. Driver compilation
 	// must not run there, even when the rest of the worker pool is busy.
-	struct LightingBuild {
+	struct ComputeBuild {
 		Thread thread;
 		SafeFlag complete;
 		Vector<uint8_t> bytecode;
 		String variant;
 		RID shader, pipeline;
+		const Pass *target = nullptr;
 		static void run(void *p_data);
 		void start(const Pass &p_pass);
 		void discard();
-		~LightingBuild();
-	} lighting_build;
+		~ComputeBuild();
+	} lighting_build, static_builds[4];
 	bool packed_visibility = false;
 	int startup_phase = 0;
 	Vector<RID> startup_blas;
@@ -395,7 +397,7 @@ public:
 	void set_texture(int p_id, const Ref<Image> &p_image);
 	void set_budget(int p_triangles);
 	void set_live_budget(int p_triangles, int p_split, int p_retention);
-	void set_features(int p_mask) { feature_mask = p_mask & 32767; }
+	void set_features(int p_mask) { feature_mask = p_mask & 65535; }
 	RID get_depth() const { return ready ? depth_out : RID(); }
 	void set_material(int p_id, Color p_color, Color p_emission, float p_roughness);
 	void set_offset(int p_id, Vector3 p_offset);
