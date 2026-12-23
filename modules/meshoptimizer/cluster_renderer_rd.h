@@ -396,7 +396,7 @@ public:
 	void set_texture(int p_id, const Ref<Image> &p_image);
 	void set_budget(int p_triangles);
 	void set_live_budget(int p_triangles, int p_split, int p_retention);
-	void set_features(int p_mask) { feature_mask = p_mask & 32767; }
+	void set_features(int p_mask) { feature_mask = p_mask & 65535; }
 	RID get_depth() const { return ready ? depth_out : RID(); }
 	void set_material(int p_id, Color p_color, Color p_emission, float p_roughness);
 	void set_offset(int p_id, Vector3 p_offset);

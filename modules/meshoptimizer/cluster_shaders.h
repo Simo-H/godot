@@ -1395,13 +1395,6 @@ R"glsl(
 // Equal-area square-to-triangle parameterization. The inverse selects a
 // chart texel directly from a Vulkan ray hit's barycentric coordinates.
 vec2 hit_bary=vec2(0.0);
-uint card_index(Triangle s,vec2 bary) {
-	uint side=uint(s.uv[1].w);
-	float sum=bary.x+bary.y;
-	vec2 uv=vec2(sum*sum,bary.y/max(sum,1e-8));
-	uvec2 xy=uvec2(clamp(uv*float(side),vec2(0),vec2(float(side-1u))));
-	return uint(s.uv[1].z)+xy.y*side+xy.x;
-}
 layout(std430,binding=23) readonly buffer Coverage { float mask_data[]; };
 uint hit_instance=0u;
 bool glass_path=false;
@@ -1818,7 +1811,19 @@ vec3 lookup(int hit,uint slot) {
 		bary=max(coordinates(t,point),vec2(0));
 		bary/=max(1.,bary.x+bary.y);
 	}
-	return read_card(uint(hit),card_index(t,bary),slot).rgb;
+	uint face=uint(hit), start=uint(t.uv[1].z), side=uint(t.uv[1].w);
+	if(side<=1u) return read_card(face,start,slot).rgb;
+	// Invert the equal-area card parameterization. Clamp to texel centers
+	// on this face before filtering so adjacent allocations cannot bleed.
+	float sum=bary.x+bary.y;
+	vec2 uv=vec2(sum*sum,bary.y/max(sum,1e-8));
+	vec2 xy=clamp(uv*float(side)-0.5,vec2(0),vec2(float(side-1u)));
+	uvec2 lo=uvec2(xy), hi=min(lo+1u,uvec2(side-1u));
+	vec2 f=fract(xy);
+	uint row0=start+lo.y*side, row1=start+hi.y*side;
+	vec3 a=mix(read_card(face,row0+lo.x,slot).rgb,read_card(face,row0+hi.x,slot).rgb,f.x);
+	vec3 b=mix(read_card(face,row1+lo.x,slot).rgb,read_card(face,row1+hi.x,slot).rgb,f.x);
+	return mix(a,b,f.y);
 }
 )glsl"
 R"glsl(
@@ -2270,6 +2275,9 @@ R"glsl(
 		float reflection=pow(1.0-m.color.w,2.0)*mix(0.42+0.58*fresnel,1.0,m.pbr.x);
 		color=mix(color,spec*mix(vec3(1.0),m.color.rgb,m.pbr.x),clamp(reflection+m.pbr.z*fresnel,0.0,1.0));
 		if(v.mode==3u) color=gi;
+		if((uint(v.light.w)&32768u)!=0u) {
+			color=imageLoad(diffuse,pixel).a>0. ? vec3(0,1,0) : vec3(1,0,0);
+		}
 	}
 	imageStore(hdr,pixel,vec4(color,1));
 	if((uint(v.light.w)&16384u)==0u) imageStore(result,pixel,vec4(pow(color/(1.0+color),vec3(1.0/2.2)),1));
