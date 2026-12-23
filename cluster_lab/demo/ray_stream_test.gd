@@ -126,7 +126,7 @@ func check_growth(i: int):
 	if i == 120:
 		var data := RenderingServer.get_rendering_device().texture_get_data(output, 0)
 		var pixel := Image.create_from_data(320, 180, false, Image.FORMAT_RGBA8, data).get_pixel(160, 90)
-		good = good and c[145] > initial_alloc and c[137] == 5 and c[123] == 5 and c[148] == 1
+		good = good and c[145] > initial_alloc and c[137] == 5 and c[123] == 5 and c[148] == 0 and c[149] == 1
 		good = good and pixel.r > pixel.g + 0.15 and c[147] >= 2 and c[147] <= 4
 	if i == 140:
 		finish.call_deferred(good and c[145] == 0 and c[148] == 0 and c[137] == 0)
