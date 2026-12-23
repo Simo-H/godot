@@ -176,6 +176,8 @@ The VisualShader adapter in demo/addons/cluster_renderer/visual_graph.gd handles
 
 ## Phase 2 and 3 freeze
 
+See the [TacticalAI release baseline](TACTICALAI_RELEASE.md) for the comparison protocol, results and release criteria.
+
 The geometry and lighting milestones are frozen for TacticalAI validation. Keep the gameplay renderer selectable and use Forward+ as the comparison baseline. Scope further changes to measured production issues, regressions and compatibility fixes. The freeze does not certify feature parity or a frame-time target.
 
 Run `ray_scale_test.tscn` for the 96-source reflection, eviction and live contraction check. Run `large_pool_test.tscn` separately on hardware with sufficient VRAM for the 1.2 million triangle raster pool. The regular suite includes `glossy_test.tscn` for spatial noise, light changes and mirror preservation, and the divided card test for GI crossing a partition.
