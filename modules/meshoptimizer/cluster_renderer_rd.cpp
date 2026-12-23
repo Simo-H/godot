@@ -1682,7 +1682,7 @@ bool ClusterRendererRD::allocate_scene(Vector2i p_resolution) {
 	requested_cuts.resize(2 * slots);
 	requested_cuts.fill(0);
 	ray_scores = keep(rd->storage_buffer_create(scores.size() * 4, scores.span().reinterpret<uint8_t>()));
-	uint32_t detail_faces = MAX(1u, ray_capacity);
+	const uint32_t detail_faces = 1;
 	ray_detail = keep(rd->vertex_buffer_create(sizeof(Triangle), {}, RD::BUFFER_CREATION_AS_STORAGE_BIT | build_input));
 	if (candidates) {
 		indices.resize(detail_faces * 3);
@@ -2029,13 +2029,26 @@ bool ClusterRendererRD::resize_ray_pool(uint32_t p_target) {
 		rd->free_rid(next);
 		return false;
 	}
-	if (!replace_buffers({ ray_detail }, { next }, retain)) {
+	// RD checks the maximum index of the entire buffer, including when
+	// the BLAS uses a subrange. Grow both inputs as one generation.
+	Vector<uint32_t> indices;
+	indices.resize(MAX(1u, p_target) * 3);
+	uint32_t *data = indices.ptrw();
+	for (uint32_t i = 0; i < MAX(1u, p_target); i++) {
+		for (uint32_t j = 0; j < 3; j++) {
+			*data++ = 8 * i + j;
+		}
+	}
+	RID next_indices = rd->index_buffer_create(indices.size(), RD::INDEX_BUFFER_FORMAT_UINT32, indices.span().reinterpret<uint8_t>(), false,
+			RD::BUFFER_CREATION_DEVICE_ADDRESS_BIT | RD::BUFFER_CREATION_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT);
+	if (!replace_buffers({ ray_detail, ray_indices }, { next, next_indices }, retain)) {
 		return false;
 	}
 	if (retain) {
-		retired_vertices.push_back(ray_detail);
+		retired_vertices.push_back({ ray_detail, ray_indices });
 	}
 	ray_detail = next;
+	ray_indices = next_indices;
 	ray_allocated = p_target;
 	ray_resizes++;
 	return true;
@@ -2059,10 +2072,11 @@ void ClusterRendererRD::stream_rays(Vector<uint8_t> &r_keep) {
 	for (int i = retired_vertices.size() - 1; i >= 0; i--) {
 		bool used = false;
 		for (const RaySlot &slot : ray_slots) {
-			used |= slot.vertices == retired_vertices[i];
+			used |= slot.vertices == retired_vertices[i].vertices;
 		}
 		if (!used) {
-			rd->free_rid(retired_vertices[i]);
+			rd->free_rid(retired_vertices[i].vertices);
+			rd->free_rid(retired_vertices[i].indices);
 			retired_vertices.remove_at(i);
 		}
 	}
@@ -3252,8 +3266,9 @@ void ClusterRendererRD::release() {
 		}
 	}
 	ray_slots.clear();
-	for (RID vertices : retired_vertices) {
-		RD::get_singleton()->free_rid(vertices);
+	for (const RayBuffers &buffers : retired_vertices) {
+		RD::get_singleton()->free_rid(buffers.vertices);
+		RD::get_singleton()->free_rid(buffers.indices);
 	}
 	retired_vertices.clear();
 	cut_sizes.clear();

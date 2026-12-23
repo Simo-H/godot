@@ -311,7 +311,10 @@ class ClusterRendererRD : public RefCounted {
 		RID blas;
 		RID vertices;
 	};
-	Vector<RID> retired_vertices;
+	struct RayBuffers {
+		RID vertices, indices;
+	};
+	Vector<RayBuffers> retired_vertices;
 	Vector<uint32_t> cut_sizes;
 	uint32_t ray_allocated = 0, ray_resizes = 0, ray_batch_peak = 0;
 	bool resize_ray_pool(uint32_t p_target);
