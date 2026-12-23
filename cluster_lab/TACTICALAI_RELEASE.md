@@ -29,6 +29,14 @@ Run `python cluster_lab/check_line_release.py PATH_PREFIX --target-fps 60` with 
 
 A successful check validates the recorded inputs and reports timing statistics. Inspect warnings and captures separately. All four runs unloaded without runtime errors and each logged the experimental separate-thread warning and 14 asset UID fallbacks.
 
+## Comparing renderer builds
+
+Use `--compare-builds` with the checker for an enhanced-only comparison in candidate, control, control, candidate order. Add `--control-first` for the opposite order and `--first N` to select four consecutive runs starting at N. Use the same exported game data, camera path, render settings and frame count. Give each build its own fresh profile, then reuse it on that build's second run. Report first use and repeats separately. A fresh profile can still hit a previously compiled driver shader. Check the actual worker timings before comparing cold runs.
+
+Set `GODOT_CLUSTER_STARTUP_TIMING=1` to see each pipeline build and the staged initialization times. Rigid lighting builds three independent pipelines for shadow pages and cards, probes and diffuse, and final lighting and reflections. The builds overlap, so their sum overstates latency. Set `GODOT_CLUSTER_SPLIT_LIGHTING=0` to use the combined pipeline for diagnosis. Other initialization paths keep the combined pipeline. Run `filter_test.tscn -- --test --staged` for a material graph added after prediction. Staged activation must poll through the replacement builds and match the existing filter, shadow, mip and motion checks.
+
+Use `GODOT_PACING_TRACE=1` on both builds for attribution. The report counts engine iterations of at least 25 ms by longest stage between the native marker and the result. A pre-process event may include multiple physics steps. Physics callback counts are per step and overlap those iterations. CSV intervals are measured between game callbacks and can span parts of two iterations. Counts are diagnostic only, and zero counts without trace output are inconclusive. Run per-node tracing separately.
+
 ## Before enabling by default
 
 Repeat on the current game release candidate with other jobs idle. Require frame p95 at or below 16.67 ms, review the worst spikes, and measure first and repeat activation separately. Use controlled replays with moving lights, reflective surfaces and camera cuts to demonstrate a visible benefit without new leaks, ghosting or missing geometry. Verify fallback and scene reloads under memory pressure on supported GPUs.

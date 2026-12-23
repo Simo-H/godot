@@ -31,6 +31,37 @@ def summarize(rows, fps):
     }
 
 
+def trace_summary(text):
+    """Keep initial loading and teardown out of in-battle stall attribution."""
+    startup, marker, measured = text.partition("LINE NATIVE ")
+    require(marker and "LINE RESULT " in measured, "missing measurement interval")
+    measured = measured.partition("LINE RESULT ")[0]
+    activation = re.search(r"LINE ACTIVE after_frames=\d+ ms=([0-9.]+)", startup)
+    pipelines = [int(x) for x in re.findall(r"Cluster lighting pipeline: (\d+) us", startup)]
+    # Each entry reports the longest stage in one traced >=25 ms engine
+    # iteration. The game's CSV samples different boundaries (_process).
+    parts = ("pre_process_us", "wait_us", "process_us", "sync_us", "draw_us")
+    dominant = dict.fromkeys(parts, 0)
+    for event in re.findall(r"^Frame spike .*", measured, re.MULTILINE):
+        fields = {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", event)}
+        require(all(k in fields for k in parts), "incomplete frame trace")
+        dominant[max(parts, key=fields.get)] += 1
+    return {
+        "pacing_trace_observed": any(
+            tag in text for tag in ("Frame spike drawn=", "Idle pacing mode=", "Vulkan queue family=")
+        ),
+        "activation_ms": float(activation[1]) if activation else None,
+        "lighting_pipeline_ms": sorted(t / 1000 for t in pipelines),
+        "dominant_stage_counts": dominant,
+        "fence_spikes": measured.count("Device fence spike "),
+        "submit_spikes": measured.count("Vulkan submit spike "),
+        "present_spikes": measured.count("Vulkan present spike "),
+        "physics_callbacks_over_16ms": sum(
+            int(x) > 16000 for x in re.findall(r"^Physics spike .* callbacks_us=(\d+)", measured, re.MULTILINE)
+        ),
+    }
+
+
 def inspect_run(base, enhanced, fps):
     def read(suffix):
         return Path(str(base) + suffix).read_text(encoding="utf-8-sig", errors="replace")
@@ -67,35 +98,49 @@ def inspect_run(base, enhanced, fps):
         "gpu": native.partition("GPU=")[2].partition(" screen=")[0],
         "mode": "enhanced" if enhanced else "forward_plus",
         "shots": fired,
+        "trace": trace_summary(text),
         "warnings": errors.count("WARNING:"),
         "max_other_jobs": max(int(jobs) for _, jobs in loads),
         **summarize(rows, fps),
     }, rows
 
 
-def check(prefix, fps):
+def check(prefix, fps, compare_builds=False, first=1, control_first=False):
+    require(first > 0, "expected a positive first run number")
+    require(compare_builds or not control_first, "--control-first requires --compare-builds")
     report = []
-    groups = {"enhanced": [], "forward_plus": []}
-    for i, enhanced in enumerate((True, False, False, True), 1):
+    groups = {"candidate": [], "control": []} if compare_builds else {"enhanced": [], "forward_plus": []}
+    for i, outer in enumerate((True, False, False, True), first):
+        candidate = outer != control_first
         base = f"{prefix}-{i}"
         try:
-            info, rows = inspect_run(base, enhanced, fps)
+            info, rows = inspect_run(base, compare_builds or candidate, fps)
         except (ValueError, OSError, KeyError) as exc:
             raise ValueError(f"{base}: {exc}") from exc
+        if compare_builds:
+            info["mode"] = "candidate" if candidate else "control"
         report.append(info)
         groups[info["mode"]].extend(rows)
-    require(len({(r["revision"], r["gpu"], r["frames"]) for r in report}) == 1, "mismatched builds, GPUs or frame counts")
+    require(len({(r["gpu"], r["frames"]) for r in report}) == 1, "mismatched GPUs or frame counts")
+    revisions = [r["revision"] for r in report]
+    if compare_builds:
+        require(revisions[0] != revisions[1] and revisions == revisions[::-1], "expected two builds in ABBA order")
+    else:
+        require(len(set(revisions)) == 1, "mismatched builds")
     return {"target_fps": fps, "runs": report, "pooled": {k: summarize(v, fps) for k, v in groups.items()}}
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("prefix", help="Path prefix before -1 through -4")
+    parser.add_argument("prefix", help="Path prefix before the numbered runs")
     parser.add_argument("--target-fps", type=float, default=60)
+    parser.add_argument("--first", type=int, default=1, help="First of four consecutive runs")
+    parser.add_argument("--compare-builds", action="store_true", help="Enhanced on candidate, control, control, candidate")
+    parser.add_argument("--control-first", action="store_true", help="Run control, candidate, candidate, control instead")
     args = parser.parse_args()
     if not math.isfinite(args.target_fps) or args.target_fps <= 0:
         parser.error("Expected a positive frame rate")
     try:
-        print(json.dumps(check(args.prefix, args.target_fps), indent=2))
+        print(json.dumps(check(args.prefix, args.target_fps, args.compare_builds, args.first, args.control_first), indent=2))
     except ValueError as error:
         parser.error(str(error))
