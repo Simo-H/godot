@@ -1947,11 +1947,15 @@ void update_world(uint i,uint slot) {
 	vec3 anchor=(vec3(cell)+0.5)*spacing;
 	bool keep=false;
 	if(v.mode==9u) keep=all(equal(volume[id].anchor.xyz,anchor));
-	if(keep && ((id^(id>>4u)^(id>>7u))&7u)!=(v.frame&7u)) {
+	// Schedule fast-changing cells four times as often as settled cells.
+	// Absolute anchors always win over history when the clipmap moves.
+	float prior=keep?volume[id].anchor.w:0.;
+	uint mask=prior>0.22?3u:(prior<0.045?15u:7u);
+	if(keep && ((id^(id>>4u)^(id>>7u))&mask)!=(v.frame&mask)) {
 		record_stat(43,1u);
 		return;
 	}
-	volume[id].anchor=vec4(anchor,1.);
+	float volatility=keep?prior*0.5:0.08;
 	for(int k=0;k<6;k++) {
 		vec3 axis=vec3(0);
 		axis[k/2]=(k&1)==0?1.:-1.;
@@ -1961,9 +1965,15 @@ void update_world(uint i,uint slot) {
 			energy+=lookup(trace_ray(anchor,dir,1000.),slot);
 		}
 		energy=min(energy/6.,vec3(16.));
-		if(keep) energy=mix(volume[id].lobe[k].rgb,energy,0.45);
+		if(keep) {
+			vec3 old=volume[id].lobe[k].rgb;
+			float residual=length(energy-old)/(0.25+length(energy)+length(old));
+			volatility=max(volatility,residual);
+			energy=mix(old,energy,mix(0.3,0.85,smoothstep(0.04,0.5,residual)));
+		}
 		volume[id].lobe[k]=vec4(energy,1.);
 	}
+	volume[id].anchor=vec4(anchor,volatility);
 	record_stat(42,1u);
 }
 vec3 gather_level(vec3 p,vec3 n,vec3 local,uint level) {
@@ -2105,10 +2115,24 @@ R"glsl(
 			// Alternate complementary strata on successive visits to this
 			// chart. The first pass still integrates the complete disk.
 			uint rays=extra?4u:8u;
-			for(uint j=0u;j<rays;j++) {
-				uint sample_id=extra ? 2u*j+((v.frame/max(cohort,4u))&1u) : j;
+			float sum=0., square=0.;
+			for(uint j=0u;j<8u;j++) {
+				// Finish the complementary half of a high-variance stratum
+				// now rather than waiting another chart refresh interval.
+				if(j==4u && extra) {
+					if(square*4.-sum*sum<=0.12*sum*sum+0.002) break;
+					rays=8u;
+				}
+				uint parity=((v.frame/max(cohort,4u))^(j>>2u))&1u;
+				uint sample_id=extra ? 2u*(j&3u)+parity : j;
 				vec3 d=diffuse_sample(n,(start+cell)^(extra?0x9e3779b9u:0u),sample_id,8.);
-				bounce+=lookup(trace_ray(p+n*0.008,d,1000.0),prev);
+				vec3 sample_light=lookup(trace_ray(p+n*0.008,d,1000.0),prev);
+				bounce+=sample_light;
+				if(extra && j<4u) {
+					float l=dot(sample_light,vec3(0.2126,0.7152,0.0722));
+					sum+=l;
+					square+=l*l;
+				}
 			}
 			radiance+=0.38*m.emission.w*(1.0-m.pbr.x)*m.color.rgb*bounce/float(rays);
 			radiance=mix(read_card(i,start+cell,prev).rgb,radiance,extra?0.5:0.65);
@@ -2306,6 +2330,25 @@ R"glsl(
 			vec3 direction=reflect(-view,n);
 			vec3 ray_start=o;
 			vec3 throughput=vec3(1.);
+			// Stratify a truncated GGX half-vector distribution. Trace one
+			// direction with full hit shading. Keep mirrors and coat sharp.
+			vec3 other_dir=direction;
+			float rough=m.color.w;
+			bool glossy=rough>0.12 && rough<0.98 && m.pbr.z<0.05 && !/*GLASS*/;
+			if(glossy) {
+				uint h=i*747796405u+(temporal?v.frame:0u)*2891336453u;
+				h=((h>>((h>>28u)+4u))^h)*277803737u;
+				float u=(float(h&65535u)+0.5)*(0.92/65536.);
+				float phi=float(h>>16u)*(6.2831853/65536.);
+				vec3 x=normalize(cross(n,abs(n.z)<0.95?vec3(0,0,1):vec3(0,1,0)));
+				vec3 slope=(x*cos(phi)+cross(n,x)*sin(phi))*rough*rough*sqrt(u/(1.-u));
+				vec3 a=reflect(-view,normalize(n+slope));
+				vec3 b=reflect(-view,normalize(n-slope));
+				if(dot(a,n)>0. && dot(b,n)>0.) {
+					direction=a;
+					other_dir=b;
+				} else glossy=false;
+			}
 			glass_path=/*GLASS*/;
 			int reflected=query_hit(ray_start,direction,1000.0,hit_t);
 			// Parallel dielectric slab. The second interface restores the
@@ -2375,6 +2418,12 @@ R"glsl(
 				spec=mix(hit_light,spec,0.06);
 			}
 			spec*=throughput;
+			if(glossy) {
+				// The symmetric sample uses the surface cache, without a
+				// second direct lighting or shadow evaluation.
+				vec3 other=lookup(trace_ray(o,other_dir,1000.),slot);
+				spec=mix(spec,other,0.5*smoothstep(0.12,0.45,rough));
+			}
 			if((uint(v.light.w)&4u)!=0u) {
 				uint tag=reflected>=0 ? 1u+((uint(reflected)^mirror_instance*2654435761u)&0x7fffffu) : 0u;
 				if(link!=0u && reflected>=0) {
