@@ -210,7 +210,7 @@ class ClusterRendererRD : public RefCounted {
 	uint32_t last_maps[8] = {};
 	Vector<uint8_t> ray_only, full_detail;
 	uint32_t extra_triangles = 0, sun_index = 0;
-	RID shadow_table, shadow_pool, probes, shadow_changes, world_probes;
+	RID shadow_dispatch, shadow_table, shadow_pool, probes, shadow_changes, world_probes;
 	Vector<AABB> caster_bounds;
 	Vector3 shadow_eye, shadow_direction[8];
 	F4 shadow_positions[8] = {};
@@ -274,7 +274,7 @@ class ClusterRendererRD : public RefCounted {
 	RID indirect;
 	Vector<RID> resources;
 	RID triangles, metadata, material_buffer, commands, visible, cache, world, gbuffer, framebuffer, output;
-	Pass select, raster, lighting, reduce, tiny, match_cards, rank_rays;
+	Pass shadow_plan, select, raster, lighting, reduce, tiny, match_cards, rank_rays;
 	RID candidates_buffer, occlusion_queue, tile_coverage;
 	bool coverage_valid = false;
 	RID raster_pages, requests, pyramid, micro_ids, micro_queue, lighting_queue, lit_blocks, winners, albedo, depth_out;
@@ -311,6 +311,8 @@ class ClusterRendererRD : public RefCounted {
 	};
 	Vector<RaySlot> ray_slots;
 	Vector<Vector<int>> ray_cuts;
+	uint32_t ray_budget = 65536, cut_limit = 4096, cut_depth = 3;
+	uint32_t upload_batches = 0, skipped_stream_scans = 0;
 	Vector<RID> fallback_blas;
 	Vector<uint32_t> requested_cuts;
 	RID ray_detail, ray_scores, ray_schedule, ray_indices;
@@ -405,6 +407,7 @@ public:
 	void set_map(int p_id, int p_channel, const Ref<Image> &p_image);
 	void set_texture(int p_id, const Ref<Image> &p_image);
 	void set_budget(int p_triangles);
+	bool set_ray_stream_budget(int p_total, int p_per_mesh, int p_depth);
 	void set_live_budget(int p_triangles, int p_split, int p_retention);
 	void set_features(int p_mask) { feature_mask = p_mask & 65535; }
 	RID get_depth() const { return ready ? depth_out : RID(); }

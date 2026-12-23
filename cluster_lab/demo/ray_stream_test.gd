@@ -6,10 +6,17 @@ var ready_gpu := false
 var good := true
 var first := 0
 var sphere_id := -1
+var deep := "--deep" in OS.get_cmdline_user_args()
+var limited := "--limited" in OS.get_cmdline_user_args()
 var wide := "--wide" in OS.get_cmdline_user_args()
 
 func _ready():
 	gpu.set_out_of_core(true)
+	good = not gpu.set_ray_stream_budget(1024, 4096, 3) and not gpu.set_ray_stream_budget(4096, 4096, 17)
+	if deep:
+		good = good and gpu.set_ray_stream_budget(262144, 16384, 12)
+	if limited:
+		good = good and gpu.set_ray_stream_budget(65536, 2200, 12)
 	gpu.set_features(2048 | 7)
 	var mirror := QuadMesh.new()
 	mirror.size=Vector2(6,4)
@@ -64,6 +71,10 @@ func step(i: int):
 	print("RAY STREAM frame=",i," schedule=",c.slice(122,127)," hits=",c[7]," reads=",c[24]," color=",pixel)
 	good = good and c[136] == c[125] * c[126] and c[138] == c[137] * c[126]
 	good = good and c[137] == (1 if i in [40,108,294] else 0)
+	if deep:
+		good = good and c[126] > 4096 and (not wide or c[136] > 65536)
+	if limited:
+		good = good and c[126] > 0 and c[126] <= 2200
 	if i==258:
 		good=good and c[124]==2 and c[7]==0
 		return
