@@ -978,10 +978,23 @@ ClusterRendererRD::PipelineBuild::~PipelineBuild() {
 
 bool ClusterRendererRD::prepare_rigid_lighting(bool p_orm, bool p_normal) {
 	ERR_FAIL_COND_V(!resources.is_empty() || !RD::get_singleton() || lighting_build.thread.is_started(), false);
+	// A single ray-query kernel makes the driver optimize unrelated control
+	// flow together. Build independent kernels while the scene is ingested.
+	split_lighting = OS::get_singleton()->get_environment("GODOT_CLUSTER_SPLIT_LIGHTING") != "0";
+	if (split_lighting) {
+		if (!compile_pass(card_lighting, ClusterShaders::trace, nullptr, p_orm, p_normal) ||
+				!compile_pass(probe_lighting, ClusterShaders::trace, nullptr, p_orm, p_normal)) {
+			return false;
+		}
+	}
 	if (!compile_pass(lighting, ClusterShaders::trace, nullptr, p_orm, p_normal)) {
 		return false;
 	}
 	lighting_build.start(lighting);
+	if (split_lighting) {
+		card_build.start(card_lighting);
+		probe_build.start(probe_lighting);
+	}
 	// These passes have no scene inputs until binding. Overlap their CPU
 	// and driver compilation with mesh ingestion and texture baking.
 	visibility_prepared.clear();
@@ -1055,8 +1068,12 @@ bool ClusterRendererRD::prepare_visibility() {
 
 bool ClusterRendererRD::compile_pass(Pass &p_pass, const char *p_code, const char *p_fragment, bool p_orm, bool p_normal) {
 	String variant;
-	if (&p_pass == &lighting) {
-		variant = String(ClusterShaders::common) + p_code;
+	if (&p_pass == &lighting || &p_pass == &card_lighting || &p_pass == &probe_lighting) {
+		variant = String(ClusterShaders::common);
+		if (split_lighting) {
+			variant += &p_pass == &card_lighting ? "\n#define CARD_PASS\n" : (&p_pass == &probe_lighting ? "\n#define PROBE_PASS\n" : "\n#define RESOLVE_PASS\n");
+		}
+		variant += p_code;
 		String snippets;
 		for (int id = 0; id < materials.size(); id++) {
 			if (ray_shaders.has(id)) {
@@ -1113,9 +1130,12 @@ bool ClusterRendererRD::setup_pass(Pass &p_pass, const char *p_code, const Vecto
 	RD *rd = RD::get_singleton();
 	ERR_FAIL_COND_V(!compile_pass(p_pass, p_code, p_fragment), false);
 	PipelineBuild *prepared = nullptr;
-	if (&p_pass == &lighting && lighting_build.thread.is_started()) {
-		lighting_build.thread.wait_to_finish();
-		prepared = &lighting_build;
+	if (&p_pass == &lighting || &p_pass == &card_lighting || &p_pass == &probe_lighting) {
+		PipelineBuild &job = &p_pass == &lighting ? lighting_build : (&p_pass == &card_lighting ? card_build : probe_build);
+		if (job.thread.is_started()) {
+			job.thread.wait_to_finish();
+			prepared = &job;
+		}
 	} else {
 		for (PipelineBuild &job : static_builds) {
 			if (job.target == &p_pass) {
@@ -1198,7 +1218,7 @@ bool ClusterRendererRD::replace_buffers(const Vector<RID> &p_old, const Vector<R
 	for (RID rid : p_new) {
 		valid = valid && rid.is_valid();
 	}
-	Pass *passes[] = { &raster, &temporal, &lighting, &select, &match_cards };
+	Pass *passes[] = { &raster, &temporal, &lighting, &card_lighting, &probe_lighting, &select, &match_cards };
 	constexpr int count = std::size(passes);
 	RID sets[count];
 	Vector<RID> updated[count];
@@ -1310,7 +1330,9 @@ int ClusterRendererRD::initialize_step(Vector2i p_resolution) {
 	}
 	// The driver can spend seconds compiling the first ray-query pipeline
 	// after a shader change. Poll without holding up any Forward+ frames.
-	if (startup_phase == 6 && lighting_build.thread.is_started() && !lighting_build.complete.is_set()) {
+	if (startup_phase == 6 && ((lighting_build.thread.is_started() && !lighting_build.complete.is_set()) ||
+			(card_build.thread.is_started() && !card_build.complete.is_set()) ||
+			(probe_build.thread.is_started() && !probe_build.complete.is_set()))) {
 		return 0;
 	}
 	static const bool timing = OS::get_singleton()->get_environment("GODOT_CLUSTER_STARTUP_TIMING") == "1";
@@ -1841,7 +1863,11 @@ bool ClusterRendererRD::initialize_pass(int p_phase) {
 			}
 			return setup_pass(tiny, ClusterShaders::micro, { raster_pages, material_buffer, micro_ids, commands, winners, gbuffer, depth_out, lighting_queue, lit_blocks, output, probes, tile_coverage });
 		case 6:
-			return setup_pass(lighting, ClusterShaders::trace, { triangles, material_buffer, cache, world, gbuffer, output, commands, indirect, raster_pages, albedo, light_buffer, tile_table, tile_requests, code_buffer, motion, startup_specular, hdr, startup_aliases, shadow_table, shadow_pool, probes, shadow_changes, world_probes, mask_buffer, live_faces, live_cache, ray_detail, ray_scores, lit_blocks, startup_depth, startup_diffuse });
+			if (!setup_pass(lighting, ClusterShaders::trace, { triangles, material_buffer, cache, world, gbuffer, output, commands, indirect, raster_pages, albedo, light_buffer, tile_table, tile_requests, code_buffer, motion, startup_specular, hdr, startup_aliases, shadow_table, shadow_pool, probes, shadow_changes, world_probes, mask_buffer, live_faces, live_cache, ray_detail, ray_scores, lit_blocks, startup_depth, startup_diffuse })) {
+				return false;
+			}
+			return !split_lighting || (setup_pass(card_lighting, ClusterShaders::trace, lighting.inputs) &&
+					setup_pass(probe_lighting, ClusterShaders::trace, lighting.inputs));
 		default:
 			return false;
 	}
@@ -2455,8 +2481,25 @@ void ClusterRendererRD::compute(const Pass &p_pass, const Push &p_push, uint32_t
 	}
 	RD *rd = RD::get_singleton();
 	auto list = rd->compute_list_begin();
-	rd->compute_list_bind_compute_pipeline(list, p_pass.pipeline);
-	rd->compute_list_bind_uniform_set(list, p_pass.bindings, 0);
+	const Pass *kernel = &p_pass;
+	if (&p_pass == &lighting && split_lighting) {
+		switch (p_push.mode) {
+			case 1:
+			case 2:
+			case 3:
+				break; // Final color and reflections.
+			case 4:
+			case 7:
+			case 9:
+			case 10:
+				kernel = &probe_lighting;
+				break;
+			default:
+				kernel = &card_lighting;
+		}
+	}
+	rd->compute_list_bind_compute_pipeline(list, kernel->pipeline);
+	rd->compute_list_bind_uniform_set(list, kernel->bindings, 0);
 	rd->compute_list_set_push_constant(list, &p_push, sizeof(Push));
 	if (&p_pass == &select && p_push.mode == 11) {
 		rd->compute_list_dispatch_indirect(list, occlusion_queue, 0);
@@ -3385,6 +3428,9 @@ void ClusterRendererRD::release() {
 	finish_archive();
 	startup_blas.clear();
 	lighting_build.discard();
+	card_build.discard();
+	probe_build.discard();
+	split_lighting = false;
 	for (PipelineBuild &job : static_builds) {
 		job.discard();
 	}

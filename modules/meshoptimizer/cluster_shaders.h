@@ -2045,7 +2045,10 @@ void main() {
 	uint i=gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*gl_NumWorkGroups.x*64u;
 	uint slot=(v.frame&1u)*uint(v.power.w);
 	uint prev=uint(v.power.w)-slot;
+#if !defined(CARD_PASS) && !defined(RESOLVE_PASS)
 	if(v.mode==9u || v.mode==10u) { update_world(i,slot); return; }
+#endif
+#if !defined(PROBE_PASS) && !defined(RESOLVE_PASS)
 	if(v.mode==11u) {
 		uint light=gl_WorkGroupID.y, rank=gl_GlobalInvocationID.x;
 		if(rank>=directory[bank_counts+light]) return;
@@ -2171,7 +2174,10 @@ R"glsl(
 		if(lane==0u) record_stat(5,1u);
 		return;
 	}
+#endif
+#ifndef CARD_PASS
 	ivec2 size=imageSize(visibility);
+#ifndef RESOLVE_PASS
 	if(v.mode==7u) {
 		uint count=v.probe_width*((uint(size.y)+7u)/8u);
 		if((uint(v.light.w)&16912u)==16912u && ((size.x|size.y)&7)==0) {
@@ -2224,6 +2230,7 @@ R"glsl(
 		if(rays>8) record_stat(38,1u);
 		return;
 	}
+#endif
 	uint occupied=0u;
 	if((uint(v.light.w)&512u)!=0u) {
 		occupied=occupied_block(size);
@@ -2260,6 +2267,7 @@ R"glsl(
 	primary_sample=false;
 	if(dot(n,view)<0.0) n=-n;
 	vec3 o=p+n*0.012;
+#ifndef RESOLVE_PASS
 	if(v.mode==4u) {
 		vec3 gi=vec3(0);
 		if((uint(v.light.w)&16u)!=0u) {
@@ -2306,6 +2314,8 @@ R"glsl(
 		imageStore(diffuse,pixel,vec4(gi/float(strata),gi_tag(n,false)));
 		return;
 	}
+#endif
+#ifndef PROBE_PASS
 	vec3 color=(uint(v.light.w)&4096u)!=0u ? vec3(0) : direct_light(p,n,m,view);
 	if(v.mode!=2u) {
 		// Reject neighbors off the local plane to preserve silhouette edges.
@@ -2515,6 +2525,8 @@ R"glsl(
 	}
 	imageStore(hdr,pixel,vec4(color,1));
 	if((uint(v.light.w)&16384u)==0u) imageStore(result,pixel,vec4(pow(color/(1.0+color),vec3(1.0/2.2)),1));
+#endif
+#endif
 }
 )glsl";
 }
