@@ -1669,7 +1669,7 @@ bool ClusterRendererRD::allocate_scene(Vector2i p_resolution) {
 	if (slots) {
 		const uint32_t groups = (starts.size() + 255) / 256;
 		Vector<uint32_t> plan_data;
-		plan_data.resize(2 * slots + cut_sizes.size() + (groups > 1 ? 4 * groups * slots : 0));
+		plan_data.resize(2 * slots + cut_sizes.size() + (groups > 1 ? 8 * groups * slots : 0));
 		plan_data.fill(0);
 		memcpy(plan_data.ptrw() + 2 * slots, cut_sizes.ptr(), cut_sizes.size() * 4);
 		ray_schedule = keep(rd->storage_buffer_create(plan_data.size() * 4, plan_data.span().reinterpret<uint8_t>()));
@@ -2979,7 +2979,7 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 		plan.clusters = ray_slots.size();
 		plan.surfaces = ray_cuts.size();
 		plan.pool_size = 0; // First round reads raw hit counters.
-		const uint32_t bank_words = ((plan.surfaces + 255) / 256) * plan.clusters * 2;
+		const uint32_t bank_words = ((plan.surfaces + 255) / 256) * plan.clusters * 4;
 		plan.sun = ray_capacity;
 		const uint32_t first_bank = 2 * plan.clusters + plan.surfaces;
 		uint32_t next_bank = first_bank;
@@ -2990,7 +2990,7 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 			if (!plan.base_pages) {
 				break;
 			}
-			plan.surfaces = groups * plan.clusters;
+			plan.surfaces = groups * plan.clusters * 2;
 			plan.pool_size = next_bank;
 			next_bank = next_bank == first_bank ? first_bank + bank_words : first_bank;
 		}
