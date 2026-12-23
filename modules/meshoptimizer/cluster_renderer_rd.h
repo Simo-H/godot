@@ -114,7 +114,7 @@ class ClusterRendererRD : public RefCounted {
 	uint32_t virtual_faces = 0;
 	uint32_t control_capacity = 0, cached_faces = 0, cache_hits = 0;
 	RID tess_counts, live_faces, live_cache, old_points;
-	bool replace_buffers(const Vector<RID> &p_old, const Vector<RID> &p_new);
+	bool replace_buffers(const Vector<RID> &p_old, const Vector<RID> &p_new, bool p_retain = false);
 	uint32_t live_draw_base() const { return capacity + extra_triangles - control_capacity; }
 	uint32_t tile_epoch = 0, tile_capacity = 0, tile_slots = 0;
 	int static_tiles = 0;
@@ -309,7 +309,15 @@ class ClusterRendererRD : public RefCounted {
 		uint32_t base = 0, faces = 0;
 		int owner = -1;
 		RID blas;
+		RID vertices;
 	};
+	struct RayBuffers {
+		RID vertices, indices;
+	};
+	Vector<RayBuffers> retired_vertices;
+	Vector<uint32_t> cut_sizes;
+	uint32_t ray_allocated = 0, ray_resizes = 0, ray_batch_peak = 0;
+	bool resize_ray_pool(uint32_t p_target);
 	Vector<RaySlot> ray_slots;
 	Vector<Vector<int>> ray_cuts;
 	uint32_t ray_budget = 65536, cut_limit = 4096, cut_depth = 3;

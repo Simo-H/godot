@@ -1186,16 +1186,17 @@ RID ClusterRendererRD::make_bindings(RID p_shader, const Vector<RID> &p_inputs) 
 }
 
 // Build every affected uniform set before retiring any of the old buffers.
-bool ClusterRendererRD::replace_buffers(const Vector<RID> &p_old, const Vector<RID> &p_new) {
+bool ClusterRendererRD::replace_buffers(const Vector<RID> &p_old, const Vector<RID> &p_new, bool p_retain) {
 	RD *rd = RD::get_singleton();
 	bool valid = true;
 	for (RID rid : p_new) {
 		valid = valid && rid.is_valid();
 	}
-	Pass *passes[] = { &raster, &temporal, &lighting, &select };
-	RID sets[4];
-	Vector<RID> updated[4];
-	for (int i = 0; valid && i < 4; i++) {
+	Pass *passes[] = { &raster, &temporal, &lighting, &select, &match_cards };
+	constexpr int count = std::size(passes);
+	RID sets[count];
+	Vector<RID> updated[count];
+	for (int i = 0; valid && i < count; i++) {
 		updated[i] = passes[i]->inputs;
 		bool changed = false;
 		for (int j = 0; j < updated[i].size(); j++) {
@@ -1223,7 +1224,7 @@ bool ClusterRendererRD::replace_buffers(const Vector<RID> &p_old, const Vector<R
 		}
 		return false;
 	}
-	for (int i = 0; i < 4; i++) {
+	for (int i = 0; i < count; i++) {
 		if (sets[i].is_valid()) {
 			Pass &pass = *passes[i];
 			resources.write[resources.find(pass.bindings)] = sets[i];
@@ -1234,7 +1235,9 @@ bool ClusterRendererRD::replace_buffers(const Vector<RID> &p_old, const Vector<R
 	}
 	for (int i = 0; i < p_old.size(); i++) {
 		resources.write[resources.find(p_old[i])] = p_new[i];
-		rd->free_rid(p_old[i]);
+		if (!p_retain) {
+			rd->free_rid(p_old[i]);
+		}
 	}
 	return true;
 }
@@ -1607,7 +1610,6 @@ bool ClusterRendererRD::allocate_scene(Vector2i p_resolution) {
 	scores.fill(0);
 	ray_cuts.resize(starts.size());
 	fallback_blas.resize(starts.size());
-	Vector<uint32_t> cut_sizes;
 	uint32_t candidates = 0;
 	if (disk && (feature_mask & 2048)) {
 		cut_sizes.resize(starts.size());
@@ -1680,8 +1682,8 @@ bool ClusterRendererRD::allocate_scene(Vector2i p_resolution) {
 	requested_cuts.resize(2 * slots);
 	requested_cuts.fill(0);
 	ray_scores = keep(rd->storage_buffer_create(scores.size() * 4, scores.span().reinterpret<uint8_t>()));
-	uint32_t detail_faces = MAX(1u, ray_capacity);
-	ray_detail = keep(rd->vertex_buffer_create(detail_faces * sizeof(Triangle), {}, RD::BUFFER_CREATION_AS_STORAGE_BIT | build_input));
+	const uint32_t detail_faces = 1;
+	ray_detail = keep(rd->vertex_buffer_create(sizeof(Triangle), {}, RD::BUFFER_CREATION_AS_STORAGE_BIT | build_input));
 	if (candidates) {
 		indices.resize(detail_faces * 3);
 		for (uint32_t i = 0; i < detail_faces; i++) {
@@ -2007,6 +2009,51 @@ void ClusterRendererRD::switch_ray_cut(int p_source, RID p_blas, uint32_t p_offs
 	shadow_valid = history_valid = false;
 }
 
+bool ClusterRendererRD::resize_ray_pool(uint32_t p_target) {
+	if (p_target == ray_allocated) {
+		return true;
+	}
+	RD *rd = RD::get_singleton();
+	const auto flags = RD::BUFFER_CREATION_AS_STORAGE_BIT | RD::BUFFER_CREATION_DEVICE_ADDRESS_BIT | RD::BUFFER_CREATION_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT;
+	RID next = rd->vertex_buffer_create(MAX(1u, p_target) * sizeof(Triangle), {}, flags);
+	ERR_FAIL_COND_V(next.is_null(), false);
+	bool retain = false;
+	for (const RaySlot &slot : ray_slots) {
+		if (slot.vertices == ray_detail) {
+			retain = true;
+		}
+	}
+	// Existing BLAS retain their input buffer through RD dependencies. Only
+	// shading moves to the new allocation. Copy the card links with the faces.
+	if (ray_resident && rd->buffer_copy(ray_detail, next, 0, 0, ray_allocated * sizeof(Triangle)) != OK) {
+		rd->free_rid(next);
+		return false;
+	}
+	// RD checks the maximum index of the entire buffer, including when
+	// the BLAS uses a subrange. Grow both inputs as one generation.
+	Vector<uint32_t> indices;
+	indices.resize(MAX(1u, p_target) * 3);
+	uint32_t *data = indices.ptrw();
+	for (uint32_t i = 0; i < MAX(1u, p_target); i++) {
+		for (uint32_t j = 0; j < 3; j++) {
+			*data++ = 8 * i + j;
+		}
+	}
+	RID next_indices = rd->index_buffer_create(indices.size(), RD::INDEX_BUFFER_FORMAT_UINT32, indices.span().reinterpret<uint8_t>(), false,
+			RD::BUFFER_CREATION_DEVICE_ADDRESS_BIT | RD::BUFFER_CREATION_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT);
+	if (!replace_buffers({ ray_detail, ray_indices }, { next, next_indices }, retain)) {
+		return false;
+	}
+	if (retain) {
+		retired_vertices.push_back({ ray_detail, ray_indices });
+	}
+	ray_detail = next;
+	ray_indices = next_indices;
+	ray_allocated = p_target;
+	ray_resizes++;
+	return true;
+}
+
 void ClusterRendererRD::stream_rays(Vector<uint8_t> &r_keep) {
 	RD *rd = RD::get_singleton();
 	// Retire all displaced owners before reusing any slot. A delayed plan
@@ -2022,9 +2069,36 @@ void ClusterRendererRD::stream_rays(Vector<uint8_t> &r_keep) {
 			ray_drops++;
 		}
 	}
-	if (pressure || !(feature_mask & 2048)) {
+	for (int i = retired_vertices.size() - 1; i >= 0; i--) {
+		bool used = false;
+		for (const RaySlot &slot : ray_slots) {
+			used |= slot.vertices == retired_vertices[i].vertices;
+		}
+		if (!used) {
+			rd->free_rid(retired_vertices[i].vertices);
+			rd->free_rid(retired_vertices[i].indices);
+			retired_vertices.remove_at(i);
+		}
+	}
+	uint32_t required = 0;
+	if (!pressure && (feature_mask & 2048)) {
+		for (int i = 0; i < ray_slots.size(); i++) {
+			const uint32_t owner = requested_cuts[i];
+			if (owner && owner <= uint32_t(cut_sizes.size())) {
+				const uint32_t base = requested_cuts[ray_slots.size() + i];
+				ERR_FAIL_COND(base >= ray_capacity || cut_sizes[owner - 1] > ray_capacity - base);
+				required = MAX(required, base + cut_sizes[owner - 1]);
+			}
+		}
+	}
+	if (!required) {
+		resize_ray_pool(0);
 		return;
 	}
+	if (required > ray_allocated && !resize_ray_pool(MIN(ray_capacity, Math::next_power_of_2(required)))) {
+		return;
+	}
+	uint32_t promotions = 0, promoted_faces = 0;
 	for (int i = 0; i < ray_slots.size(); i++) {
 		RaySlot &slot = ray_slots.write[i];
 		int id = int(requested_cuts[i]) - 1;
@@ -2042,7 +2116,9 @@ void ClusterRendererRD::stream_rays(Vector<uint8_t> &r_keep) {
 			}
 			r_keep.write[page] = 1;
 		}
-		if (!complete) {
+		// Keep gathering missing pages after spending the BLAS budget.
+		// An oversized first cut must still make progress.
+		if (!complete || promotions >= 4 || (promotions && promoted_faces + cut_sizes[id] > 8192)) {
 			continue;
 		}
 		Vector<Triangle> detail;
@@ -2052,13 +2128,13 @@ void ClusterRendererRD::stream_rays(Vector<uint8_t> &r_keep) {
 			memcpy(detail.ptrw() + start, archive[page].raw.ptr(), table[page].count * sizeof(Triangle));
 		}
 		const uint32_t base = requested_cuts[ray_slots.size() + i];
-		ERR_FAIL_COND(base >= ray_capacity || detail.size() > ray_capacity - base);
+		ERR_FAIL_COND(base >= ray_allocated || detail.size() > ray_allocated - base);
 		RD::AccelerationStructureGeometry geom;
 		geom.flags = RD::ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT;
 		geom.vertex_buffer = ray_detail;
 		geom.vertex_format = RD::DATA_FORMAT_R32G32B32_SFLOAT;
 		geom.vertex_stride = sizeof(F4);
-		geom.vertex_count = ray_capacity * 8;
+		geom.vertex_count = ray_allocated * 8;
 		geom.index_buffer = ray_indices;
 		geom.index_count = detail.size() * 3;
 		geom.index_offset = base * 3 * sizeof(uint32_t);
@@ -2078,6 +2154,7 @@ void ClusterRendererRD::stream_rays(Vector<uint8_t> &r_keep) {
 			return;
 		}
 		slot.blas = blas;
+		slot.vertices = ray_detail;
 		slot.base = base;
 		slot.faces = detail.size();
 		ray_resident++;
@@ -2087,7 +2164,9 @@ void ClusterRendererRD::stream_rays(Vector<uint8_t> &r_keep) {
 		slot.owner = id;
 		switch_ray_cut(id, blas, 0x800000u + base);
 		ray_builds++;
-		return; // Bound new BLAS work to one archive surface per frame.
+		promoted_faces += slot.faces;
+		promotions++;
+		ray_batch_peak = MAX(ray_batch_peak, promotions);
 	}
 }
 
@@ -3010,7 +3089,11 @@ PackedInt32Array ClusterRendererRD::counters() {
 	PackedByteArray bytes = RD::get_singleton()->buffer_get_data(commands);
 	PackedInt32Array stats;
 	ERR_FAIL_COND_V(bytes.size() != 224, stats);
-	stats.resize(145);
+	stats.resize(149);
+	stats.write[145] = ray_allocated;
+	stats.write[146] = ray_resizes;
+	stats.write[147] = ray_batch_peak;
+	stats.write[148] = retired_vertices.size();
 	stats.write[144] = -1;
 	if (queued_resolve) {
 		PackedByteArray count = RD::get_singleton()->buffer_get_data(tile_coverage, width * height / 64 * sizeof(uint32_t), sizeof(uint32_t));
@@ -3183,6 +3266,13 @@ void ClusterRendererRD::release() {
 		}
 	}
 	ray_slots.clear();
+	for (const RayBuffers &buffers : retired_vertices) {
+		RD::get_singleton()->free_rid(buffers.vertices);
+		RD::get_singleton()->free_rid(buffers.indices);
+	}
+	retired_vertices.clear();
+	cut_sizes.clear();
+	ray_resizes = ray_allocated = ray_batch_peak = 0;
 	ray_cuts.clear();
 	fallback_blas.clear();
 	requested_cuts.clear();
