@@ -2168,7 +2168,10 @@ void ClusterRendererRD::stream() {
 	// Never pin GPU slots or charge the fallback roots against this cache.
 	Vector<uint64_t> cold_pages;
 	cached_faces = 0;
-	int first_change = table.size(), last_change = -1;
+	// The initial upload must also publish every nonresident child and
+	// its UINT32_MAX sentinel, even when only the roots are drawable.
+	int first_change = ready ? int(table.size()) : 0;
+	int last_change = ready ? -1 : int(table.size()) - 1;
 	resident = used;
 	for (int i = 0; i < table.size(); i++) {
 		Cluster &page = table.write[i];
@@ -2189,7 +2192,7 @@ void ClusterRendererRD::stream() {
 			continue;
 		}
 		first_change = MIN(first_change, i);
-		last_change = i;
+		last_change = MAX(last_change, i);
 		page.first = offsets[i];
 		if (page.first == UINT32_MAX) {
 			evictions++;
