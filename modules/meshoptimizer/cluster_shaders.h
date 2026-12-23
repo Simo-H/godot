@@ -1960,14 +1960,21 @@ void update_world(uint i,uint slot) {
 		vec3 axis=vec3(0);
 		axis[k/2]=(k&1)==0?1.:-1.;
 		vec3 energy=vec3(0);
+		float second=0.;
 		for(int j=0;j<6;j++) {
 			vec3 dir=diffuse_sample(axis,id*6u+uint(k),uint(j),6.);
-			energy+=lookup(trace_ray(anchor,dir,1000.),slot);
+			vec3 sample_light=lookup(trace_ray(anchor,dir,1000.),slot);
+			energy+=sample_light;
+			second+=dot(sample_light,sample_light);
 		}
-		energy=min(energy/6.,vec3(16.));
+		energy/=6.;
+		// Subtract one estimated standard error of the mean. Otherwise
+		// the noisiest of the six lobes can hold a static cell at full rate.
+		float noise=sqrt(max(0.,second/6.-dot(energy,energy))/5.);
+		energy=min(energy,vec3(16.));
 		if(keep) {
 			vec3 old=volume[id].lobe[k].rgb;
-			float residual=length(energy-old)/(0.25+length(energy)+length(old));
+			float residual=max(0.,length(energy-old)-noise)/(0.25+length(energy)+length(old));
 			volatility=max(volatility,residual);
 			energy=mix(old,energy,mix(0.3,0.85,smoothstep(0.04,0.5,residual)));
 		}
@@ -2334,7 +2341,7 @@ R"glsl(
 			// direction with full hit shading. Keep mirrors and coat sharp.
 			vec3 other_dir=direction;
 			float rough=m.color.w;
-			bool glossy=rough>0.12 && rough<0.98 && m.pbr.z<0.05 && !/*GLASS*/;
+			bool glossy=rough>0.12 && rough<0.98 && m.pbr.z<0.05;
 			if(glossy) {
 				uint h=i*747796405u+(temporal?v.frame:0u)*2891336453u;
 				h=((h>>((h>>28u)+4u))^h)*277803737u;
@@ -2362,6 +2369,7 @@ R"glsl(
 				}
 				uint addr=uint(mask_data[hit_instance]);
 				if(addr==0u || mask_data[addr+4u]==0.) break;
+				glossy=false; // Keep the fully refracted sample through glass.
 				float ior=mask_data[addr+4u];
 				Triangle sheet=transform_triangle(mat[hit_instance],ray_face(uint(reflected)));
 				vec3 front=ray_start+direction*hit_t;
@@ -2421,8 +2429,14 @@ R"glsl(
 			if(glossy) {
 				// The symmetric sample uses the surface cache, without a
 				// second direct lighting or shadow evaluation.
-				vec3 other=lookup(trace_ray(o,other_dir,1000.),slot);
-				spec=mix(spec,other,0.5*smoothstep(0.12,0.45,rough));
+				glass_path=/*GLASS*/;
+				float distance_to_hit;
+				int other_hit=query_hit(o,other_dir,1000.,distance_to_hit);
+				glass_path=false;
+				if(!/*GLASS*/ || other_hit<0 || uint(mask_data[hit_instance])==0u || mask_data[uint(mask_data[hit_instance])+4u]==0.) {
+					vec3 other=lookup(other_hit,slot);
+					spec=mix(spec,other,0.5*smoothstep(0.12,0.45,rough));
+				}
 			}
 			if((uint(v.light.w)&4u)!=0u) {
 				uint tag=reflected>=0 ? 1u+((uint(reflected)^mirror_instance*2654435761u)&0x7fffffu) : 0u;
