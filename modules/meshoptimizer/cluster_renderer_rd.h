@@ -275,12 +275,14 @@ class ClusterRendererRD : public RefCounted {
 	Vector<RID> resources;
 	RID triangles, metadata, material_buffer, commands, visible, cache, world, gbuffer, framebuffer, output;
 	Pass select, raster, lighting, reduce, tiny, match_cards, rank_rays;
-	RID candidates_buffer, occlusion_queue;
+	RID candidates_buffer, occlusion_queue, tile_coverage;
+	bool coverage_valid = false;
 	RID raster_pages, requests, pyramid, micro_ids, micro_queue, lighting_queue, lit_blocks, winners, albedo, depth_out;
 	Vector<Cluster> table;
 	Vector<uint32_t> wanted;
 	static constexpr int DEMAND_FRAMES = 8;
 	Vector<uint32_t> demand_window;
+	uint32_t identical_requests = 0;
 	int demand_cursor = 0;
 	bool stream_dirty = true, tile_demand_dirty = true;
 	uint32_t stream_policy = 0;
@@ -324,18 +326,25 @@ class ClusterRendererRD : public RefCounted {
 	bool ready = false;
 	// The render pump can pick up pool jobs while yielding. Driver compilation
 	// must not run there, even when the rest of the worker pool is busy.
-	struct ComputeBuild {
+	struct PipelineBuild {
 		Thread thread;
 		SafeFlag complete;
 		Vector<uint8_t> bytecode;
 		String variant;
 		RID shader, pipeline;
 		const Pass *target = nullptr;
+		RD::FramebufferFormatID format = RD::INVALID_ID;
 		static void run(void *p_data);
 		void start(const Pass &p_pass);
 		void discard();
-		~ComputeBuild();
-	} lighting_build, static_builds[4];
+		~PipelineBuild();
+	} lighting_build, static_builds[5];
+	Thread visibility_builder;
+	SafeFlag visibility_prepared;
+	bool visibility_ok = false;
+	static void build_visibility(void *p_data);
+	bool prepare_visibility();
+	bool join_visibility();
 	bool packed_visibility = false;
 	int startup_phase = 0;
 	Vector<RID> startup_blas;
@@ -386,7 +395,7 @@ public:
 	int add_mesh(const Ref<Mesh> &p_mesh, const Transform3D &p_transform, Color p_color, Color p_emission, float p_roughness);
 	int initialize_step(Vector2i p_resolution);
 	bool initialize(Vector2i p_resolution);
-	~ClusterRendererRD() { finish_archive(); finish_reads(); finish_texture_jobs(true); }
+	~ClusterRendererRD() { join_visibility(); finish_archive(); finish_reads(); finish_texture_jobs(true); }
 	void set_out_of_core(bool p_enabled);
 	void set_instance_enabled(int p_id, bool p_enabled);
 	void set_instance_transform(int p_id, Transform3D p_transform);

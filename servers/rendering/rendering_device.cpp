@@ -952,6 +952,37 @@ Error RenderingDevice::_buffer_initialize(Buffer *p_buffer, Span<uint8_t> p_data
 
 		driver->buffer_unmap(p_buffer->driver_id);
 	} else {
+		// A tiny first upload can otherwise put an entire transfer queue
+		// submission on the draw's critical path. Record it with this frame's
+		// ordinary uploads, using the same resource tracker as buffer_update.
+		// Only the render thread can touch the graph and frame staging pool.
+		static const bool stage_small = OS::get_singleton()->get_current_rendering_driver_name() == "vulkan" &&
+				OS::get_singleton()->get_environment("GODOT_VULKAN_STAGE_SMALL_BUFFERS") == "1";
+		if (stage_small && this == singleton && Thread::get_caller_id() == render_thread_id && frames_drawn > 0 &&
+				!draw_list.active && !compute_list.active && !raytracing_list.active &&
+				p_data.size() <= 4096 && p_data.size() % 4 == 0 && p_required_align == 32 &&
+				p_buffer->usage.has_flag(RDD::BUFFER_USAGE_TRANSFER_TO_BIT) &&
+				!p_buffer->usage.has_flag(RDD::BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT) &&
+				!p_buffer->usage.has_flag(RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT) &&
+				!p_buffer->usage.has_flag(RDD::BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT) &&
+				!p_buffer->usage.has_flag(RDD::BUFFER_USAGE_SHADER_BINDING_TABLE_BIT) &&
+				!p_buffer->usage.has_flag(RDD::BUFFER_USAGE_TEXEL_BIT)) {
+			// This is a new allocation with no dependents yet. Creating its
+			// tracker here avoids a whole-graph synchronization on first use.
+			_buffer_make_mutable(p_buffer, RID());
+			const Error result = _buffer_update(p_buffer, RID(), 0, p_data.size(), p_data.ptr());
+			if (result == OK) {
+				static const bool trace_uploads = OS::get_singleton()->get_environment("GODOT_PACING_TRACE") == "1";
+				if (trace_uploads) {
+					static thread_local uint64_t staged = 0;
+					if ((++staged & 255) == 1) {
+						print_line(vformat("Frame uploads staged=%d frame=%d bytes=%d", staged, frames_drawn, p_data.size()));
+					}
+				}
+				return OK;
+			}
+		}
+
 		// Otherwise, use a transfer worker.
 		uint32_t transfer_worker_offset;
 		TransferWorker *transfer_worker = _acquire_transfer_worker(p_data.size(), p_required_align, transfer_worker_offset);
@@ -7440,7 +7471,16 @@ void RenderingDevice::_end_transfer_worker(TransferWorker *p_transfer_worker) {
 }
 
 void RenderingDevice::_submit_transfer_worker(TransferWorker *p_transfer_worker, VectorView<RDD::SemaphoreID> p_signal_semaphores) {
+	static const bool trace_transfers = OS::get_singleton()->get_environment("GODOT_PACING_TRACE") == "1";
+	const uint64_t start = trace_transfers ? OS::get_singleton()->get_ticks_usec() : 0;
 	driver->command_queue_execute_and_present(transfer_queue, {}, p_transfer_worker->command_buffer, p_signal_semaphores, p_transfer_worker->command_fence, {});
+	if (trace_transfers) {
+		const uint64_t end = OS::get_singleton()->get_ticks_usec();
+		if (end - start >= 25000) {
+			print_line(vformat("Transfer spike end_us=%d total_us=%d worker=%d bytes=%d draw_dependency=%d", end, end - start,
+					p_transfer_worker->index, p_transfer_worker->staging_buffer_size_in_use, p_signal_semaphores.size() != 0 ? 1 : 0));
+		}
+	}
 
 	for (uint32_t i = 0; i < p_signal_semaphores.size(); i++) {
 		// Indicate the frame should wait on these semaphores before executing the main command buffer.
@@ -8962,12 +9002,22 @@ void RenderingDevice::update_pipeline_cache(bool p_closing) {
 
 void RenderingDevice::_save_pipeline_cache(void *p_data) {
 	RenderingDevice *self = static_cast<RenderingDevice *>(p_data);
+	static const bool trace_cache = OS::get_singleton()->get_environment("GODOT_PACING_TRACE") == "1";
+	const uint64_t start = trace_cache ? OS::get_singleton()->get_ticks_usec() : 0;
 	const size_t size = self->driver->pipeline_cache_query_size();
+	const uint64_t queried = trace_cache ? OS::get_singleton()->get_ticks_usec() : 0;
+	if (trace_cache && queried - start >= 25000) {
+		print_line(vformat("Pipeline cache query spike end_us=%d total_us=%d bytes=%d", queried, queried - start, size));
+	}
 	ERR_FAIL_COND(!size);
 	if (size <= self->pipeline_cache_size || (size - self->pipeline_cache_size) / (1024.0f * 1024.0f) < self->pipeline_cache_save_mb) {
 		return;
 	}
 	Vector<uint8_t> cache_blob = self->driver->pipeline_cache_serialize();
+	if (trace_cache) {
+		const uint64_t end = OS::get_singleton()->get_ticks_usec();
+		print_line(vformat("Pipeline cache snapshot end_us=%d total_us=%d bytes=%d", end, end - queried, cache_blob.size()));
+	}
 	if (cache_blob.is_empty()) {
 		self->pipeline_cache_dirty.set();
 		return;
