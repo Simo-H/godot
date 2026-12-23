@@ -70,7 +70,8 @@ func check_frame(i: int):
 		first_reveal = c[0]
 		good = good and c[8]==0
 	if i==16:
-		print("Packed micro visibility=", c[135])
+		print("Packed micro visibility=", c[135], " page uploads=", c[21], " batches=", c[142])
+		good = good and c[142]>0 and c[142]<c[21]
 		if OS.get_environment("GODOT_CLUSTER_LEGACY_MICRO") == "1":
 			good = good and c[135] == 0
 		high = c[0]

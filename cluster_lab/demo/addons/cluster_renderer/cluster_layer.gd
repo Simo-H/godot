@@ -6,7 +6,7 @@ extends Node3D
 @export var automatic_scene := false
 @export var geometry_root: Node3D
 @export var static_bodies_only := false
-@export_enum("256:256","512:512","1024:1024","2048:2048","4096:4096","8192:8192") var shadow_pages := 4096
+@export_enum("256:256","512:512","1024:1024","2048:2048","4096:4096","8192:8192","16384:16384","32768:32768") var shadow_pages := 4096
 var discovered_meshes := 0
 var discovered_lights := 0
 ## These stay visible in Forward+ and join the cluster ray scene.
@@ -204,7 +204,12 @@ var last_stats := PackedInt32Array()
 ## GPU skeletons and morphs with acceleration structure rebuilds.
 @export var animate_vertices := false
 @export_range(0.01, 10.0) var pixel_error := 0.35
-@export_range(1024, 1000000) var raster_budget := 100000
+@export_range(1024, 4000000) var raster_budget := 100000
+## Shared detail triangles for ray queries. Actual allocation is limited to eligible geometry.
+@export_range(1, 262144) var ray_triangle_budget := 65536
+## Promote only complete levels that fit both budgets.
+@export_range(1, 32768) var ray_mesh_budget := 4096
+@export_range(1, 16) var ray_max_depth := 3
 @export var resolution_scale := 1.0
 @export var light_multiplier := 3.0
 
@@ -999,7 +1004,10 @@ func _prepare():
 	features |= (8192 if preserve_scene_materials and reproject_indirect else 0) | (4096 if preserve_scene_materials else 0) | (2048 if stream_ray_geometry and out_of_core else 0) | (256 if adaptive_residency else 0) | (512 if fast_lighting and not inspect_frame else 0) | (1024 if low_memory else 0)
 	_gpu.set_features(features)
 	if not _gpu.set_shadow_capacity(shadow_pages):
-		push_warning("Shadow capacity must be a power of two from 256 to 8192.")
+		push_warning("Shadow capacity must be a power of two from 256 to 32768.")
+		return
+	if not _gpu.set_ray_stream_budget(ray_triangle_budget, mini(ray_mesh_budget, ray_triangle_budget), ray_max_depth):
+		push_warning("Invalid ray streaming budget.")
 		return
 	_gpu.set_budget(raster_budget)
 	_control_budget=clampi(live_triangle_budget,1,3000000)

@@ -3,6 +3,7 @@ const SIZE := Vector2i(480,270)
 var gpu := ClusterRendererRD.new()
 var frame := 0
 var running := false
+var large_pool := "--large-pool" in OS.get_cmdline_user_args()
 var small_pool := OS.get_cmdline_user_args().has("--small-pool")
 var ok := true
 var blocker := -1
@@ -33,7 +34,9 @@ func _ready():
 			poses.append(Transform3D(Basis.IDENTITY,point))
 	first=gpu.add_instances(prototype,poses)
 	ok=first==3 and not gpu.set_shadow_capacity(3000)
-	if small_pool:
+	if large_pool:
+		ok=ok and gpu.set_shadow_capacity(32768) and not gpu.set_shadow_capacity(65536)
+	elif small_pool:
 		ok=ok and gpu.set_shadow_capacity(1024)
 	gpu.set_features(31)
 	RenderingServer.call_on_render_thread(start)
@@ -122,7 +125,10 @@ func draw_frame(i: int):
 		if small_pool:
 			ok=ok and stats[68]==1024 and stats[44]>1000
 		else:
-			ok=ok and stats[68]==4096 and stats[44]<1000
+			ok=ok and stats[68]==(32768 if large_pool else 4096) and stats[44]<1000
+		var paid := mini(stats[68],stats[42])
+		print("Shadow workgroups ",stats.slice(139,142)," pages=",paid)
+		ok=ok and stats[140]==(paid+63)/64 and stats[141]==paid*4
 		if i==43:
 			ok=ok and stats[51]>0
 		return
