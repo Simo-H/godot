@@ -112,6 +112,22 @@ int ClusterRendererRD::add_mesh_arrays(const Array &p_arrays, const Transform3D 
 	const PackedVector3Array normals = mesh->arrays[Mesh::ARRAY_NORMAL];
 	const Basis normal_transform = p_transform.basis.inverse().transposed();
 	const Vector3 scale = p_transform.basis.get_scale().abs();
+	// Vertices are shared by leaf triangles and several levels of proxies.
+	// Cache the transformed attributes for this source only. Keep sparse
+	// subsets on the per-corner path to avoid staging unused vertex pools.
+	struct Corner {
+		F4 position, normal;
+	};
+	Vector<Corner> corners;
+	const Vector<int> source_indices = mesh->arrays[Mesh::ARRAY_INDEX];
+	if (!normals.is_empty() && (source_indices.is_empty() || vertices.size() <= source_indices.size())) {
+		corners.resize(vertices.size());
+		Corner *out = corners.ptrw();
+		for (int i = 0; i < vertices.size(); i++) {
+			out[i].position = F4(p_transform.xform(vertices[i]), material);
+			out[i].normal = F4(normal_transform.xform(normals[i]).normalized(), i);
+		}
+	}
 	const int base = pages.size();
 	pages.resize(base + mesh->pages.size());
 	if (!disk) {
@@ -142,6 +158,9 @@ int ClusterRendererRD::add_mesh_arrays(const Array &p_arrays, const Transform3D 
 		page.error = leaf ? 0.0f : source.error * scale[scale.max_axis_index()];
 		AABB bounds = p_transform.xform(source.bounds);
 		page.sphere = F4(bounds.get_center(), bounds.size.length() * 0.5f);
+		const int offset = dst.size();
+		dst.resize(offset + source.triangles);
+		Triangle *output_triangles = dst.ptrw() + offset;
 		for (int j = 0; j < source.indices.size(); j += 3) {
 			Triangle triangle = {};
 			if (!texcoords.is_empty()) {
@@ -151,14 +170,22 @@ int ClusterRendererRD::add_mesh_arrays(const Array &p_arrays, const Transform3D 
 				triangle.uv[0] = F4(Vector3(a.x, a.y, b.x), b.y);
 				triangle.uv[1] = F4(Vector3(c.x, c.y, 0), 0);
 			}
-			Vector3 face = Plane(vertices[source.indices[j]], vertices[source.indices[j + 1]], vertices[source.indices[j + 2]]).normal;
+			Vector3 face;
+			if (normals.is_empty()) {
+				face = Plane(vertices[source.indices[j]], vertices[source.indices[j + 1]], vertices[source.indices[j + 2]]).normal;
+			}
 			for (int k = 0; k < 3; k++) {
 				int index = source.indices[j + k];
+				if (!corners.is_empty()) {
+					triangle.position[k] = corners[index].position;
+					triangle.normal[k] = corners[index].normal;
+					continue;
+				}
 				triangle.position[k] = F4(p_transform.xform(vertices[index]), material);
 				Vector3 n = normals.is_empty() ? face : normals[index];
 				triangle.normal[k] = F4(normal_transform.xform(n).normalized(), index);
 			}
-			dst.push_back(triangle);
+			output_triangles[j / 3] = triangle;
 		}
 		if (disk) {
 			if (!store_page(staging.ptr(), staging.size(), page.parent < 0)) {
@@ -4063,10 +4090,12 @@ void ClusterRendererRD::bake_map(void *p_data) {
 		image = image->duplicate();
 	}
 	int w = image->get_width(), h = image->get_height(), nx, ny;
+	// Only level zero is consumed. Discard imported levels on the private
+	// image before decoding, then generate the same RGBA8 chain as before.
+	image->clear_mipmaps();
 	if (image->is_compressed() && image->decompress() != OK) {
 		return;
 	}
-	image->clear_mipmaps();
 	image->convert(Image::FORMAT_RGBA8);
 	if ((w > 1 || h > 1) && image->generate_mipmaps() != OK) {
 		return;
