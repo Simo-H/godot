@@ -249,6 +249,36 @@ void main() {
 }
 )glsl";
 
+// Turn this frame's per-light demand into three indirect dispatches.
+// Keep the command buffer separate from the SSBOs used during shading.
+static const char *shadow_plan = R"glsl(
+layout(local_size_x=1) in;
+layout(std430,binding=0) readonly buffer Table { uint directory[]; };
+layout(std430,binding=1) writeonly buffer Dispatch { uint args[]; };
+void main() {
+	uint total=0u, peak=0u, lights=1u;
+	for(uint j=0u;j<8u;j++) {
+		uint n=directory[1048576u+j];
+		total+=n;
+		peak=max(peak,n);
+		if(n!=0u) lights=j+1u;
+	}
+	uint pages=min(total,v.surfaces);
+	args[0]=(min(peak,v.surfaces)+63u)/64u;
+	args[1]=lights;
+	args[2]=1u;
+	args[3]=(pages+63u)/64u;
+	args[4]=1u;
+	args[5]=1u;
+	// Four 64-lane groups per 16x16 page. Use 2 or 4 rows when
+	// needed so X fits Vulkan's minimum guaranteed dispatch limit.
+	uint rows=pages>32767u?4u:(pages>16383u?2u:1u);
+	args[6]=pages*4u/rows;
+	args[7]=rows;
+	args[8]=1u;
+}
+)glsl";
+
 static const char *micro = R"glsl(
 layout(local_size_x=64) in;
 layout(std430,binding=0) readonly buffer Geometry { Triangle tri[]; };
@@ -1931,12 +1961,12 @@ void main() {
 	uint prev=uint(v.power.w)-slot;
 	if(v.mode==9u || v.mode==10u) { update_world(i,slot); return; }
 	if(v.mode==11u) {
-		uint light=i/tiles_per_frame, rank=i%tiles_per_frame;
+		uint light=gl_WorkGroupID.y, rank=gl_GlobalInvocationID.x;
 		if(rank>=directory[bank_counts+light]) return;
 		uint idx=0u;
 		for(uint j=0u;j<8u;j++) idx+=min(directory[bank_counts+j],rank+uint(j<light));
 		if(idx<tiles_per_frame) {
-			uint key=directory[bank_keys+i];
+			uint key=directory[bank_keys+light*tiles_per_frame+rank];
 			physical[pool_base()+idx]=key;
 			directory[table_base()+key]=idx+1u;
 		}

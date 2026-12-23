@@ -20,6 +20,7 @@ void ClusterRendererRD::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("add_mesh_arrays", "arrays", "transform", "color", "emission", "roughness"), &ClusterRendererRD::add_mesh_arrays);
 	ClassDB::bind_method(D_METHOD("set_ray_geometry", "id", "alpha", "opacity", "cutoff", "height", "scale"), &ClusterRendererRD::set_ray_geometry);
 	ClassDB::bind_method(D_METHOD("set_ray_shader", "id", "body"), &ClusterRendererRD::set_ray_shader);
+	ClassDB::bind_method(D_METHOD("set_ray_stream_budget", "triangles", "per_mesh", "depth"), &ClusterRendererRD::set_ray_stream_budget);
 	ClassDB::bind_method(D_METHOD("set_shadow_capacity", "pages"), &ClusterRendererRD::set_shadow_capacity);
 	ClassDB::bind_method(D_METHOD("set_ray_only", "id", "enabled"), &ClusterRendererRD::set_ray_only);
 	ClassDB::bind_method(D_METHOD("add_instances", "source", "transforms"), &ClusterRendererRD::add_instances);
@@ -187,7 +188,18 @@ void ClusterRendererRD::set_live_budget(int p_triangles, int p_split, int p_rete
 
 void ClusterRendererRD::set_budget(int p_triangles) {
 	ERR_FAIL_COND(!resources.is_empty());
-	budget = CLAMP(p_triangles, 1, 1000000);
+	budget = CLAMP(p_triangles, 1, 4000000);
+}
+
+bool ClusterRendererRD::set_ray_stream_budget(int p_total, int p_per_mesh, int p_depth) {
+	if (!resources.is_empty() || p_total < 1 || p_total > 262144 || p_per_mesh < 1 || p_per_mesh > MIN(p_total, 32768) ||
+			p_depth < 1 || p_depth > 16) {
+		return false;
+	}
+	ray_budget = p_total;
+	cut_limit = p_per_mesh;
+	cut_depth = p_depth;
+	return true;
 }
 
 void ClusterRendererRD::set_texture(int p_id, const Ref<Image> &p_image) {
@@ -839,7 +851,7 @@ bool ClusterRendererRD::set_ray_shader(int p_id, const String &p_body) {
 }
 
 bool ClusterRendererRD::set_shadow_capacity(int p_pages) {
-	if (!resources.is_empty() || p_pages < 256 || p_pages > 8192 || (p_pages & (p_pages - 1))) {
+	if (!resources.is_empty() || p_pages < 256 || p_pages > 32768 || (p_pages & (p_pages - 1))) {
 		return false;
 	}
 	shadow_capacity = p_pages;
@@ -993,6 +1005,7 @@ bool ClusterRendererRD::prepare_visibility() {
 			compile_pass(select, ClusterShaders::cull) &&
 			compile_pass(raster, ClusterShaders::vertex, ClusterShaders::fragment) &&
 			compile_pass(reduce, ClusterShaders::reduce) &&
+			compile_pass(shadow_plan, ClusterShaders::shadow_plan) &&
 			compile_pass(tiny, ClusterShaders::micro) &&
 			compile_pass(rank_rays, ClusterShaders::rank_rays) &&
 			compile_pass(match_cards, ClusterShaders::match_cards) &&
@@ -1353,8 +1366,22 @@ bool ClusterRendererRD::allocate_scene(Vector2i p_resolution) {
 	demand_window.resize(wanted.size() * DEMAND_FRAMES);
 	demand_window.fill(0);
 	demand_cursor = 0;
-	ERR_FAIL_COND_V(roots > 1000000, false);
-	capacity = total ? MIN(MAX(roots, budget), uint32_t(MIN(total, uint64_t(1000000)))) : 1u;
+	// A single triangle SSBO must fit the device's descriptor range. Keep
+	// the legacy allocation ceiling on backends without this query.
+	uint32_t raster_limit = 1000000;
+#ifdef VULKAN_ENABLED
+	if (budget > raster_limit && OS::get_singleton()->get_current_rendering_driver_name() == "vulkan") {
+		VkPhysicalDevice device = reinterpret_cast<VkPhysicalDevice>(rd->get_driver_resource(RD::DRIVER_RESOURCE_PHYSICAL_DEVICE));
+		if (device) {
+			VkPhysicalDeviceProperties props = {};
+			vkGetPhysicalDeviceProperties(device, &props);
+			raster_limit = MIN(4000000u, uint32_t(props.limits.maxStorageBufferRange / sizeof(Triangle)));
+		}
+	}
+#endif
+	ERR_FAIL_COND_V(roots > raster_limit, false);
+	capacity = total ? MIN(MAX(roots, budget), uint32_t(MIN(total, uint64_t(raster_limit)))) : 1u;
+	upload_batches = skipped_stream_scans = 0;
 	// Allocate a square radiance chart per leaf triangle. Increase density on
 	// larger textured surfaces, reserving a 2x2 chart for every triangle.
 	card_texels = leaves.size() * 4;
@@ -1586,28 +1613,49 @@ bool ClusterRendererRD::allocate_scene(Vector2i p_resolution) {
 			if (bone_count[id] || full_detail[id] || patches.has(id) || coverage_info.has(id)) {
 				continue;
 			}
-			int depth = 0;
-			for (int parent = page.parent; parent >= 0 && depth <= 3; parent = table[parent].parent) {
-				depth++;
-			}
-			if (depth == 3 || (depth < 3 && !page.left)) {
+			if (page.parent < 0) {
 				ray_cuts.write[id].push_back(i);
 			}
 		}
+		// Advance a whole level at a time. Carry shallow leaves forward
+		// so uneven trees never lose coverage when refining other branches.
 		for (int id = 0; id < starts.size(); id++) {
+			Vector<int> &cut = ray_cuts.write[id];
 			uint32_t faces = 0;
-			for (int page : ray_cuts[id]) {
-				faces += table[page].count;
+			for (uint32_t depth = 0; depth < cut_depth && !cut.is_empty(); depth++) {
+				Vector<int> next;
+				uint32_t count = 0;
+				bool refined = false;
+				for (int index : cut) {
+					const Cluster &node = table[index];
+					if (node.left) {
+						refined = true;
+						next.push_back(node.left);
+						next.push_back(node.right);
+						count += table[node.left].count + table[node.right].count;
+					} else {
+						next.push_back(index);
+						count += node.count;
+					}
+					if (count > cut_limit) {
+						break;
+					}
+				}
+				if (!refined || count > cut_limit) {
+					break;
+				}
+				cut = next;
+				faces = count;
 			}
-			if (faces <= source_count(id) || faces > 4096) {
-				ray_cuts.write[id].clear();
+			if (faces <= source_count(id)) {
+				cut.clear();
 				continue;
 			}
 			fallback_blas.write[id] = instances[id].blas;
 			scores.write[id] = 0x80000000u;
 			cut_sizes.write[id] = faces;
 			ray_largest = MAX(ray_largest, faces);
-			ray_capacity = MIN(65536u, ray_capacity + faces);
+			ray_capacity = MIN(ray_budget, ray_capacity + faces);
 			candidates++;
 		}
 	}
@@ -1727,6 +1775,8 @@ bool ClusterRendererRD::allocate_scene(Vector2i p_resolution) {
 	posed_bounds.resize(materials.size());
 	world_probes = keep(rd->storage_buffer_create(3 * 2048 * 7 * sizeof(F4)));
 	shadow_changes = keep(rd->storage_buffer_create(sizeof(shadow_updates)));
+	shadow_dispatch = keep(rd->storage_buffer_create(9 * sizeof(uint32_t), {}, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT));
+	ERR_FAIL_COND_V(shadow_dispatch.is_null(), false);
 	shadow_table = keep(rd->storage_buffer_create((2 * 524288 + 8 + 8 * shadow_capacity) * 4));
 	shadow_pool = keep(rd->storage_buffer_create(2 * shadow_capacity * 258 * 4));
 	probes = keep(rd->storage_buffer_create(((width + 7) / 8) * ((height + 7) / 8) * 48));
@@ -1760,7 +1810,8 @@ bool ClusterRendererRD::initialize_pass(int p_phase) {
 		case 3:
 			return setup_pass(raster, ClusterShaders::vertex, { raster_pages, visible, material_buffer, startup_aliases, triangles, live_faces, tile_coverage }, ClusterShaders::fragment);
 		case 4:
-			return setup_pass(reduce, ClusterShaders::reduce, { gbuffer, pyramid, candidates_buffer, occlusion_queue });
+			return setup_pass(reduce, ClusterShaders::reduce, { gbuffer, pyramid, candidates_buffer, occlusion_queue }) &&
+					setup_pass(shadow_plan, ClusterShaders::shadow_plan, { shadow_table, shadow_dispatch });
 		case 5:
 			if (!ray_slots.is_empty() && !setup_pass(rank_rays, ClusterShaders::rank_rays, { ray_scores, ray_schedule })) {
 				return false;
@@ -1930,7 +1981,10 @@ void ClusterRendererRD::ray_feedback(PackedByteArray p_bytes, int64_t p_generati
 	if (!ready || generation != p_generation || p_frame <= ray_stamp || p_bytes.size() != requested_cuts.size() * 4) {
 		return;
 	}
-	memcpy(requested_cuts.ptrw(), p_bytes.ptr(), p_bytes.size());
+	if (memcmp(requested_cuts.ptr(), p_bytes.ptr(), p_bytes.size()) != 0) {
+		memcpy(requested_cuts.ptrw(), p_bytes.ptr(), p_bytes.size());
+		stream_dirty = true;
+	}
 	ray_stamp = p_frame;
 	ray_plans++;
 }
@@ -2035,6 +2089,10 @@ void ClusterRendererRD::stream() {
 	// While reprojecting, feedback may arrive without changing residency.
 	// Skip repacking the same page tree, but never strand a read or a BLAS.
 	uint32_t policy = (feature_mask & 2048) | uint32_t(pressure);
+	if (!stream_dirty && policy == stream_policy && task >= 0 && !WorkerThreadPool::get_singleton()->is_task_completed(task)) {
+		skipped_stream_scans++;
+		return;
+	}
 	if (!stream_dirty && policy == stream_policy && task < 0 && reads.is_empty()) {
 		bool settled = true;
 		for (int i = 0; i < ray_slots.size(); i++) {
@@ -2105,12 +2163,12 @@ void ClusterRendererRD::stream() {
 	uint32_t prior_builds = ray_builds;
 	stream_rays(keep_page);
 	// Revisit the CPU archive once a promoted cut no longer pins its pages.
-	stream_dirty = pending != 0 || prior_builds != ray_builds;
+	stream_dirty = prior_builds != ray_builds;
 	// Keep a second, CPU-only working set of recently evicted immutable pages.
 	// Never pin GPU slots or charge the fallback roots against this cache.
 	Vector<uint64_t> cold_pages;
 	cached_faces = 0;
-	bool changed = false;
+	int first_change = table.size(), last_change = -1;
 	resident = used;
 	for (int i = 0; i < table.size(); i++) {
 		Cluster &page = table.write[i];
@@ -2127,23 +2185,47 @@ void ClusterRendererRD::stream() {
 			}
 		}
 		if (page.first == offsets[i]) {
+			offsets.write[i] = UINT32_MAX;
 			continue;
 		}
-		changed = true;
+		first_change = MIN(first_change, i);
+		last_change = i;
 		page.first = offsets[i];
 		if (page.first == UINT32_MAX) {
 			evictions++;
 			continue;
 		}
-		const void *source = nullptr;
-		if (disk) {
-			source = archive[i].raw.ptr();
-		} else {
-			source = (page.source & 0x80000000u ? proxies.ptr() : leaves.ptr()) + (page.source & 0x7fffffffu);
-		}
-		rd->buffer_update(bind_pages.is_valid() ? bind_pages : raster_pages, page.first * sizeof(Triangle), page.count * sizeof(Triangle), source);
 		uploads++;
 	}
+	// Queue order is physical address order. Merge adjacent replacements
+	// without reuploading unchanged pages or staging the whole pool.
+	Vector<Triangle> batch;
+	uint32_t start = 0;
+	auto flush = [&]() {
+		if (!batch.is_empty()) {
+			rd->buffer_update(bind_pages.is_valid() ? bind_pages : raster_pages, start * sizeof(Triangle), batch.size() * sizeof(Triangle), batch.ptr());
+			upload_batches++;
+			batch.clear();
+		}
+	};
+	for (int i : queue) {
+		if (offsets[i] == UINT32_MAX) {
+			continue;
+		}
+		const Cluster &page = table[i];
+		if (page.first != start + batch.size() || batch.size() + page.count > 2048) {
+			flush();
+		}
+		if (batch.is_empty()) {
+			start = page.first;
+		}
+		const void *source = disk ? static_cast<const void *>(archive[i].raw.ptr()) :
+				static_cast<const void *>((page.source & 0x80000000u ? proxies.ptr() : leaves.ptr()) + (page.source & 0x7fffffffu));
+		const int offset = batch.size();
+		batch.resize(offset + page.count);
+		memcpy(batch.ptrw() + offset, source, page.count * sizeof(Triangle));
+	}
+	flush();
 	if (cached_faces > capacity) {
 		cold_pages.sort();
 		for (int i = cold_pages.size() - 1; cached_faces > capacity && i >= 0; --i) {
@@ -2156,8 +2238,8 @@ void ClusterRendererRD::stream() {
 	if (task < 0 && !reads.is_empty()) {
 		task = WorkerThreadPool::get_singleton()->add_task(callable_mp(this, &ClusterRendererRD::read_batch), false, "Cluster page reads");
 	}
-	if (changed) {
-		rd->buffer_update(metadata, 0, table.size() * sizeof(Cluster), table.ptr());
+	if (last_change >= first_change) {
+		rd->buffer_update(metadata, first_change * sizeof(Cluster), (last_change - first_change + 1) * sizeof(Cluster), table.ptr() + first_change);
 	}
 }
 
@@ -2183,6 +2265,9 @@ void ClusterRendererRD::compute(const Pass &p_pass, const Push &p_push, uint32_t
 	rd->compute_list_set_push_constant(list, &p_push, sizeof(Push));
 	if (&p_pass == &select && p_push.mode == 11) {
 		rd->compute_list_dispatch_indirect(list, occlusion_queue, 0);
+	} else if (&p_pass == &lighting && (p_push.mode == 11 || p_push.mode == 8 || p_push.mode == 6)) {
+		const uint32_t offset = p_push.mode == 11 ? 0 : (p_push.mode == 8 ? 12 : 24);
+		rd->compute_list_dispatch_indirect(list, shadow_dispatch, offset);
 	} else if (p_compact) {
 		rd->compute_list_dispatch_indirect(list, &p_pass == &tiny ? micro_queue : lighting_queue, &p_pass == &lighting && p_push.mode == 7 ? 12 : 0);
 	} else {
@@ -2765,6 +2850,9 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 		rd->buffer_clear(shadow_table, 2 * 524288 * 4, 8 * 4);
 		view.mode = 5;
 		compute(lighting, view, width * height, feature_mask & 512);
+		Push plan = view;
+		plan.surfaces = shadow_capacity;
+		compute(shadow_plan, plan, 1);
 		view.mode = 11;
 		compute(lighting, view, shadow_capacity * 8);
 		view.mode = 8;
@@ -2900,7 +2988,9 @@ PackedInt32Array ClusterRendererRD::counters() {
 	PackedByteArray bytes = RD::get_singleton()->buffer_get_data(commands);
 	PackedInt32Array stats;
 	ERR_FAIL_COND_V(bytes.size() != 224, stats);
-	stats.resize(139);
+	stats.resize(144);
+	stats.write[142] = upload_batches;
+	stats.write[143] = skipped_stream_scans;
 	stats.write[138] = ray_faces;
 	stats.write[137] = ray_resident;
 	stats.write[136] = ray_capacity;
@@ -3017,6 +3107,17 @@ PackedInt32Array ClusterRendererRD::counters() {
 	stats.write[72] = displaced + stats[110];
 	stats.write[67] = independent_count;
 	stats.write[68] = shadow_capacity;
+	stats.write[139] = stats.write[140] = stats.write[141] = 0;
+	if (shadow_valid) {
+		PackedByteArray dispatch = RD::get_singleton()->buffer_get_data(shadow_dispatch);
+		if (dispatch.size() == 36) {
+			uint32_t dims[9];
+			memcpy(dims, dispatch.ptr(), sizeof(dims));
+			for (int i = 0; i < 3; i++) {
+				stats.write[139 + i] = dims[i * 3] * dims[i * 3 + 1];
+			}
+		}
+	}
 	stats.write[69] = ray_shaders.size();
 	memcpy(stats.ptrw() + 51, bytes.ptr() + 160, 64);
 	memcpy(stats.ptrw() + 41, bytes.ptr() + 128, 32);
