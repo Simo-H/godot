@@ -1006,6 +1006,7 @@ bool ClusterRendererRD::prepare_visibility() {
 			compile_pass(raster, ClusterShaders::vertex, ClusterShaders::fragment) &&
 			compile_pass(reduce, ClusterShaders::reduce) &&
 			compile_pass(shadow_plan, ClusterShaders::shadow_plan) &&
+			compile_pass(resolve_plan, ClusterShaders::resolve_plan) &&
 			compile_pass(tiny, ClusterShaders::micro) &&
 			compile_pass(rank_rays, ClusterShaders::rank_rays) &&
 			compile_pass(match_cards, ClusterShaders::match_cards) &&
@@ -1014,7 +1015,7 @@ bool ClusterRendererRD::prepare_visibility() {
 		return false;
 	}
 	// Only shader and pipeline creation can run before scene binding.
-	const Pass *passes[] = { &temporal, &select, &reduce, &tiny, &raster };
+	const Pass *passes[] = { &temporal, &select, &reduce, &tiny, &raster, &resolve_plan, &shadow_plan, &rank_rays, &match_cards };
 	static_assert(std::size(passes) == std::extent_v<decltype(static_builds)>);
 	for (size_t i = 0; i < std::size(passes); i++) {
 		PipelineBuild &job = static_builds[i];
@@ -1449,7 +1450,8 @@ bool ClusterRendererRD::allocate_scene(Vector2i p_resolution) {
 	// Two indirect commands, for covered pixels and occupied probe centers.
 	lighting_queue = keep(rd->storage_buffer_create(24, {}, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT));
 	const uint32_t blocks = (width * height + 63) / 64;
-	tile_coverage = keep(rd->storage_buffer_create(blocks * sizeof(uint32_t)));
+	tile_coverage = keep(rd->storage_buffer_create((2 * blocks + 1) * sizeof(uint32_t)));
+	resolve_queue = keep(rd->storage_buffer_create(12, {}, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT));
 	lit_blocks = keep(rd->storage_buffer_create((2 * blocks + 2) * sizeof(uint32_t)));
 	if (pixels.is_empty()) {
 		pixels.push_back(0xffffffffu);
@@ -1464,7 +1466,7 @@ bool ClusterRendererRD::allocate_scene(Vector2i p_resolution) {
 	ERR_FAIL_COND_V(triangles.is_null() || metadata.is_null() || material_buffer.is_null() || commands.is_null() ||
 			visible.is_null() || cache.is_null() || raster_pages.is_null() || requests.is_null() || pyramid.is_null() ||
 			micro_ids.is_null() || micro_queue.is_null() || winners.is_null() || lighting_queue.is_null() ||
-			tile_coverage.is_null() || lit_blocks.is_null() || light_buffer.is_null(), false);
+			resolve_queue.is_null() || tile_coverage.is_null() || lit_blocks.is_null() || light_buffer.is_null(), false);
 	// The resolve invocation owns and resets its pixel after both raster phases.
 	rd->buffer_clear(winners, 0, width * height * 8);
 
@@ -1811,6 +1813,7 @@ bool ClusterRendererRD::initialize_pass(int p_phase) {
 			return setup_pass(raster, ClusterShaders::vertex, { raster_pages, visible, material_buffer, startup_aliases, triangles, live_faces, tile_coverage }, ClusterShaders::fragment);
 		case 4:
 			return setup_pass(reduce, ClusterShaders::reduce, { gbuffer, pyramid, candidates_buffer, occlusion_queue }) &&
+					setup_pass(resolve_plan, ClusterShaders::resolve_plan, { tile_coverage, resolve_queue }) &&
 					setup_pass(shadow_plan, ClusterShaders::shadow_plan, { shadow_table, shadow_dispatch });
 		case 5:
 			if (!ray_slots.is_empty() && !setup_pass(rank_rays, ClusterShaders::rank_rays, { ray_scores, ray_schedule })) {
@@ -2271,6 +2274,8 @@ void ClusterRendererRD::compute(const Pass &p_pass, const Push &p_push, uint32_t
 	} else if (&p_pass == &lighting && (p_push.mode == 11 || p_push.mode == 8 || p_push.mode == 6)) {
 		const uint32_t offset = p_push.mode == 11 ? 0 : (p_push.mode == 8 ? 12 : 24);
 		rd->compute_list_dispatch_indirect(list, shadow_dispatch, offset);
+	} else if (&p_pass == &tiny && p_push.mode == 3) {
+		rd->compute_list_dispatch_indirect(list, resolve_queue, 0);
 	} else if (p_compact) {
 		rd->compute_list_dispatch_indirect(list, &p_pass == &tiny ? micro_queue : lighting_queue, &p_pass == &lighting && p_push.mode == 7 ? 12 : 0);
 	} else {
@@ -2786,7 +2791,18 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 				compute(tiny, view, resident, true);
 			}
 		}
-		view.mode = 2;
+		const uint32_t blocks = width * height / 64;
+		// The first sparse frame must still initialize all depth and probe slots.
+		queued_resolve = coverage_valid && !(uint32_t(view.light.w) & 131072) && blocks <= 4 * 65535;
+		if (queued_resolve) {
+			const uint32_t args[3] = { 0, blocks > 65535 ? 4u : 1u, 1 };
+			rd->buffer_update(resolve_queue, 0, sizeof(args), args);
+			rd->buffer_clear(tile_coverage, blocks * sizeof(uint32_t), sizeof(uint32_t));
+			Push plan = {};
+			plan.surfaces = blocks;
+			compute(resolve_plan, plan, blocks);
+		}
+		view.mode = queued_resolve ? 3 : 2;
 		compute(tiny, view, width * height);
 	}
 	stamp("Cluster/visibility");
@@ -2991,7 +3007,14 @@ PackedInt32Array ClusterRendererRD::counters() {
 	PackedByteArray bytes = RD::get_singleton()->buffer_get_data(commands);
 	PackedInt32Array stats;
 	ERR_FAIL_COND_V(bytes.size() != 224, stats);
-	stats.resize(144);
+	stats.resize(145);
+	stats.write[144] = -1;
+	if (queued_resolve) {
+		PackedByteArray count = RD::get_singleton()->buffer_get_data(tile_coverage, width * height / 64 * sizeof(uint32_t), sizeof(uint32_t));
+		if (count.size() == sizeof(uint32_t)) {
+			memcpy(&stats.write[144], count.ptr(), sizeof(uint32_t));
+		}
+	}
 	stats.write[142] = upload_batches;
 	stats.write[143] = skipped_stream_scans;
 	stats.write[138] = ray_faces;
@@ -3220,6 +3243,7 @@ void ClusterRendererRD::release() {
 	ready = false;
 	frame = projected_frames = reused_visibility = steady_frames = stable_cards = reuse_age = reused_frames = render_calls = 0;
 	coverage_valid = false;
+	queued_resolve = false;
 	single_pass_frames = visibility_draws = 0;
 	static_dirty = true;
 }

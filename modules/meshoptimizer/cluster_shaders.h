@@ -74,10 +74,20 @@ layout(std430,binding=1) buffer Hierarchy { float farthest[]; };
 layout(std430,binding=2) readonly buffer Candidates { uint count; } pending;
 layout(std430,binding=3) writeonly buffer OcclusionDispatch { uint x,y,z; } dispatch_size;
 void main() {
+	// No second-pass candidates means no consumer of any pyramid level.
+	// Still retire last frame's indirect dispatch before returning.
+	if(pending.count==0u) {
+		if(v.mode==0u && gl_GlobalInvocationID.x==0u && gl_GlobalInvocationID.y==0u) {
+			dispatch_size.x=0u;
+			dispatch_size.y=1u;
+			dispatch_size.z=1u;
+		}
+		return;
+	}
 	int side=4<<int(v.mode);
 	ivec2 size=imageSize(visibility);
 	ivec2 grid=(size+side-1)/side;
-	int i=int(gl_GlobalInvocationID.x);
+	int i=int(gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*gl_NumWorkGroups.x*64u);
 	if (i>=grid.x*grid.y) return;
 	ivec2 tile=ivec2(i%grid.x,i/grid.x);
 	float depth=0.0;
@@ -279,6 +289,33 @@ void main() {
 }
 )glsl";
 
+// Compact both newly covered and retiring tiles. A tile absent for two
+// consecutive views needs neither a visibility read nor a depth clear.
+static const char *resolve_plan = R"glsl(
+layout(local_size_x=64) in;
+layout(std430,binding=0) buffer Coverage { uint activity[]; };
+layout(std430,binding=1) buffer Dispatch { uint columns, rows, depth; };
+shared uint count;
+shared uint base;
+void main() {
+	uint tile=gl_GlobalInvocationID.x;
+	if(gl_LocalInvocationIndex==0u) count=0u;
+	barrier();
+	bool emit=tile<v.surfaces && activity[tile]!=0u;
+	uint offset=0u;
+	if(emit) offset=atomicAdd(count,1u);
+	barrier();
+	if(count==0u) return;
+	if(gl_LocalInvocationIndex==0u) {
+		base=atomicAdd(activity[v.surfaces],count);
+		// Allocate only the additional columns required by this batch.
+		atomicAdd(columns,(base+count+rows-1u)/rows-(base+rows-1u)/rows);
+	}
+	barrier();
+	if(emit) activity[v.surfaces+1u+base+offset]=tile;
+}
+)glsl";
+
 static const char *micro = R"glsl(
 layout(local_size_x=64) in;
 layout(std430,binding=0) readonly buffer Geometry { Triangle tri[]; };
@@ -304,8 +341,12 @@ void main() {
 	uint group=gl_WorkGroupID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x;
 	uint i=group*64u+gl_LocalInvocationIndex;
 	ivec2 size=imageSize(visibility);
-	if(v.mode==2u) {
+	if(v.mode==2u || v.mode==3u) {
 		uint block_count=(uint(size.x*size.y)+63u)/64u;
+		if(v.mode==3u) {
+			if(group>=activity[block_count]) return;
+			group=activity[block_count+1u+group];
+		}
 		if(group>=block_count) return;
 		bool compact=(uint(v.light.w)&512u)!=0u;
 		if(compact) {

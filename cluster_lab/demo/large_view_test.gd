@@ -28,7 +28,7 @@ func check():
 			reference = pixels
 		else:
 			good = good and pixels == reference
-	gpu.set_features(1 | 4 | 16 | 512 | 16384)
+	gpu.set_features(1 | 4 | 16 | 512 | 4096 | 16384)
 	var bottom := -3.0 * tan(deg_to_rad(30.0)) * 0.95
 	gpu.set_instance_transform(0, Transform3D(Basis.IDENTITY.scaled(Vector3(0.015, 0.015, 1.0)), Vector3(0, bottom, 0)))
 	for i in 3:
@@ -39,6 +39,20 @@ func check():
 	var stats := gpu.counters()
 	print("Viewport ", size, " link=", link, " index=", index, " occupied=", stats[131])
 	good = good and stats[131] > 0 and stats[131] < 5000 and int(link - 1) % (size.x * size.y) == index
+	# Motion forces a fresh visibility pass. Resolve the final row through
+	# the multi-row indirect dispatch, then retire it and verify empty depth.
+	camera.origin.x = 0.01
+	gpu.render(camera, 60, 0.4, Vector3.ZERO, Color.BLACK, 1)
+	var queued := gpu.counters()[144]
+	print("Viewport queued tiles=", queued)
+	good = good and (queued > 0 and queued < 5000 if size.x == 3840 else queued == -1)
+	good = good and rd.texture_get_data(gpu.get_depth(), 0).decode_float(index * 4) > 0.0
+	for x in [30.0, 31.0]:
+		camera.origin.x = x
+		gpu.render(camera, 60, 0.4, Vector3.ZERO, Color.BLACK, 1)
+		good = good and rd.texture_get_data(gpu.get_depth(), 0).decode_float(index * 4) == 0.0
+	if size.x == 3840:
+		good = good and gpu.counters()[144] == 0
 	finish.call_deferred(good)
 
 func finish(ok: bool):
