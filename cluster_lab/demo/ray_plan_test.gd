@@ -6,7 +6,7 @@ func check(rd: RenderingDevice, shader: RID, pipeline: RID, count: int, slots: i
 	var decayed := PackedInt32Array()
 	var schedule := PackedInt32Array()
 	var expected := PackedInt32Array()
-	var bank := ceili(count / 256.0) * slots * 2
+	var bank := ceili(count / 256.0) * slots * 4
 	var first_bank := 2 * slots + count
 	var capacity := 65536 if scenario == 0 else 64 * slots
 	schedule.resize(first_bank + (2 * bank if count > 256 else 0))
@@ -15,7 +15,7 @@ func check(rd: RenderingDevice, shader: RID, pipeline: RID, count: int, slots: i
 		if i % 3 != 0 and scenario < 2:
 			schedule[i] = count - i
 			schedule[slots + i] = i * 64
-	if scenario >= 2:
+	if scenario in [2, 3, 4]:
 		# Two 64-face islands leave two holes. Scenarios 3 and 4 need compaction.
 		schedule[0] = 1
 		schedule[1] = 2
@@ -34,7 +34,13 @@ func check(rd: RenderingDevice, shader: RID, pipeline: RID, count: int, slots: i
 		var size := 1 + (i * 29) % 63
 		if scenario == 1 and i < count - slots:
 			size = 1 + (i * 37) % 192
-		if scenario >= 2:
+		if scenario == 5:
+			# The first winner leaves 10 triangles. Only the runner-up
+			# beyond the slot count fits, including in a multi-group merge.
+			eligible = true
+			hits = count - i
+			size = capacity - 10 if i == 0 else (10 if i == slots else 32)
+		elif scenario >= 2:
 			eligible = true
 			if scenario == 4:
 				hits = maxi(0, 4 - i)
@@ -48,12 +54,34 @@ func check(rd: RenderingDevice, shader: RID, pipeline: RID, count: int, slots: i
 		weights.append(hits + ((hits >> 2) if prior.has(i + 1) else 0))
 		if enabled and eligible and hits > 0:
 			hot.append(i + 1)
-	hot.sort_custom(func(a, b):
-		return a < b if weights[a - 1] == weights[b - 1] else weights[a - 1] > weights[b - 1])
+	var better := func(a, b):
+		return a < b if weights[a - 1] == weights[b - 1] else weights[a - 1] > weights[b - 1]
+	# Independently sort each bank and retain two candidates per lease.
+	var bank_ids := PackedInt32Array()
+	bank_ids.resize(count)
+	for id in hot:
+		bank_ids[id - 1] = id
+	while bank_ids.size() > 256:
+		var reduced := PackedInt32Array()
+		for start in range(0, bank_ids.size(), 256):
+			var group: Array[int] = []
+			for id in bank_ids.slice(start, start + 256):
+				if id:
+					group.append(id)
+			group.sort_custom(better)
+			group.resize(2 * slots)
+			reduced.append_array(PackedInt32Array(group))
+		bank_ids = reduced
+	var shortlist: Array[int] = []
+	for id in bank_ids:
+		if id:
+			shortlist.append(id)
+	shortlist.sort_custom(better)
 	var available := capacity
-	var shortlist := hot.slice(0, slots)
 	hot.clear()
 	for id in shortlist:
+		if hot.size() == slots:
+			break
 		var size := schedule[2 * slots + id - 1]
 		if size <= available:
 			hot.append(id)
@@ -91,7 +119,7 @@ func check(rd: RenderingDevice, shader: RID, pipeline: RID, count: int, slots: i
 		rd.compute_list_end()
 		if not push[29]:
 			break
-		push[25] = groups * slots
+		push[25] = groups * slots * 2
 		push[28] = dest
 		dest = first_bank + bank if dest == first_bank else first_bank
 	rd.submit()
@@ -113,6 +141,8 @@ func check(rd: RenderingDevice, shader: RID, pipeline: RID, count: int, slots: i
 		for face in range(offsets[i], end):
 			ok = ok and used[face] == 0
 			used[face] = 1
+	if scenario == 5:
+		ok = ok and actual[0] == 1 and actual[1] == slots + 1 and offsets[1] == capacity - 10
 	if scenario == 2:
 		ok = ok and offsets[1] == 128
 	if scenario == 3:
@@ -154,6 +184,8 @@ func run() -> void:
 				for enabled in [true, false]:
 					for scenario in [0, 1]:
 						ok = check(rd, shader, pipeline, count, slots, enabled, scenario) and ok
+	for count in [65, 257, 8193]:
+		ok = check(rd, shader, pipeline, count, 64, true, 5) and ok
 	for scenario in [2, 3]:
 		ok = check(rd, shader, pipeline, 4, 4, true, scenario) and ok
 	ok = check(rd, shader, pipeline, 6, 6, true, 4) and ok

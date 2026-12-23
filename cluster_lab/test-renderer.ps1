@@ -12,7 +12,7 @@ try {
     }
     Invoke-ClusterCheck $runtime 'rt-test' 'RT PASS' @('--','--rt','--test')
     Invoke-ClusterCheck $editor 'rt-editor' 'RT PASS' @('--path','demo','--','--rt','--test')
-    foreach ($name in @('upload','stream','scene','card','bounce','animation','rig','filter','graph','world','caster','mirror','coverage','crowd','playback','glass','insert','primary','allocator','detail','plans','seam','dispatch','maps','volume','automatic','slots','steady')) {
+    foreach ($name in @('upload','stream','scene','card','bounce','radiance','animation','rig','filter','graph','world','caster','mirror','coverage','crowd','playback','glass','insert','primary','allocator','detail','plans','seam','dispatch','maps','volume','automatic','slots','steady')) {
         Invoke-ClusterCheck $editor "${name}_test" "$($name.ToUpperInvariant()) PASS" @('--path','demo',"res://${name}_test.tscn",'--','--test')
     }
     $stageBefore = $env:GODOT_VULKAN_STAGE_SMALL_BUFFERS
@@ -34,6 +34,7 @@ try {
     Invoke-ClusterCheck $editor 'odd_view' 'LARGE VIEW PASS' @('--path','demo','res://large_view_test.tscn','--','--odd')
     Invoke-ClusterCheck $editor 'probe_view' 'CARD PASS' @('--path','demo','res://card_test.tscn','--','--probe-view')
     Invoke-ClusterCheck $editor 'vector_mix' 'GRAPH PASS' @('--path','demo','res://graph_test.tscn','--','--vector')
+    Invoke-ClusterCheck $editor 'ray_plan' 'RAY PLAN PASS' @('--path','demo','--script','res://ray_plan_test.gd')
     Invoke-ClusterCheck $editor 'shadow_plan' 'SHADOW PLAN PASS' @('--path','demo','--script','res://shadow_plan_test.gd')
     Invoke-ClusterCheck $editor 'ray_deep' 'RAY STREAM PASS' @('--path','demo','res://ray_stream_test.tscn','--','--wide','--deep')
     Invoke-ClusterCheck $editor 'ray_limited' 'RAY STREAM PASS' @('--path','demo','res://ray_stream_test.tscn','--','--limited')
