@@ -23,7 +23,7 @@ vec3 gi_normal(uint code) {
 uint gi_code(float tag) { return uint(abs(tag))-1u; }
 uint block_pixel(uint block_id, uint lane_id, ivec2 extent) {
 	// Each complete workgroup shades one 8x8 tile. Odd sizes retain
-	// linear groups so the indirect X count stays within 65535.
+	// linear groups so partial tiles need no extra storage.
 	if(((extent.x|extent.y)&7)!=0) return block_id*64u+lane_id;
 	uint stride=uint(extent.x)/8u;
 	return (block_id/stride*8u+lane_id/8u)*uint(extent.x)+(block_id%stride)*8u+lane_id%8u;
@@ -71,6 +71,8 @@ static const char *reduce = R"glsl(
 layout(local_size_x=64) in;
 layout(binding=0,rgba32f) uniform readonly image2D visibility;
 layout(std430,binding=1) buffer Hierarchy { float farthest[]; };
+layout(std430,binding=2) readonly buffer Candidates { uint count; } pending;
+layout(std430,binding=3) writeonly buffer OcclusionDispatch { uint x,y,z; } dispatch_size;
 void main() {
 	int side=4<<int(v.mode);
 	ivec2 size=imageSize(visibility);
@@ -80,6 +82,13 @@ void main() {
 	ivec2 tile=ivec2(i%grid.x,i/grid.x);
 	float depth=0.0;
 	if(v.mode==0u) {
+		// Publish the compact second pass alongside depth reduction.
+		if(i==0) {
+			uint rows=max(1u,(pending.count+65534u)/65535u);
+			dispatch_size.x=(pending.count+rows-1u)/rows;
+			dispatch_size.y=rows;
+			dispatch_size.z=1u;
+		}
 		for(int y=0;y<4;y++) for(int x=0;x<4;x++) {
 			ivec2 p=tile*4+ivec2(x,y);
 			if(any(greaterThanEqual(p,size))) continue;
@@ -115,6 +124,7 @@ layout(std430,binding=6) readonly buffer Hierarchy { float farthest[]; };
 layout(std430,binding=7) writeonly buffer Micro { uint tiny[]; };
 layout(std430,binding=8) buffer Tessellation { uint generated[]; };
 layout(std430,binding=9) buffer MicroDispatch { uint micro_groups; };
+layout(std430,binding=10) buffer Candidates { uint count; uint ids[]; } pending;
 bool refine(Page p) {
 	float scale=obj[p.material].axis[0].w;
 	float near_z=max(0.01,camera(world_pos(obj[p.material],p.sphere.xyz)).z-p.sphere.w*scale);
@@ -150,6 +160,10 @@ bool small(uint id,Material instance_data) {
 shared uint draw_page;
 void main() {
 	uint id=gl_WorkGroupID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x;
+	if(v.mode==11u) {
+		if(id>=pending.count) return;
+		id=pending.ids[id];
+	}
 	if(id>=v.clusters) return;
 	uint lane=gl_LocalInvocationID.x;
 	Page page=pages[id];
@@ -158,8 +172,8 @@ void main() {
 	if(id>=v.base_pages && page.error<0.) {
 		uint address=page.first*8u;
 		uint count=generated[address];
-		if(lane==0u && v.mode==10u) generated[address+3u]=0u;
-		if(lane==0u && v.mode==10u && page.count>0u && instance_data.axis[1].w<=-2. && instance_data.axis[1].w!=-3.) {
+		if(lane==0u && v.mode!=11u) generated[address+3u]=0u;
+		if(lane==0u && v.mode!=11u && page.count>0u && instance_data.axis[1].w<=-2. && instance_data.axis[1].w!=-3.) {
 			float scale=instance_data.axis[0].w;
 			float distance_to_eye=length(world_pos(instance_data,page.sphere.xyz)-v.eye.xyz);
 			float demand=-page.error*scale*v.eye.w/max(0.01,distance_to_eye-page.sphere.w*scale);
@@ -179,21 +193,26 @@ void main() {
 		draw_page=0u;
 		vec3 local=camera(world_pos(instance_data,page.sphere.xyz));
 		float r=page.sphere.w*instance_data.axis[0].w;
-		vec2 slope=screen_size()*(0.5/v.eye.w);
-		bool inside=local.z+r>=0.05 && all(lessThanEqual(abs(local.xy),local.z*slope+r*sqrt(1.0+slope*slope)));
-		// Sparse overlays submit a single list. Depth testing resolves
-		// occlusion without a separate occluder pass or hierarchy.
-		bool big=v.mode==12u || r>0.36*local.z;
-		if(inside && ((v.mode!=11u)==big)) {
-			bool needed=true;
-			for(int a=page.parent;a>=0;a=pages[a].parent) {
-				if(!refine(pages[a])) { needed=false; break; }
-			}
-			if(needed && !big && hidden(local,r)) {
+		bool needed=true;
+		if(v.mode==11u) {
+			// The first pass has already checked frustum and ancestor LOD.
+			if(hidden(local,r)) {
 				atomicAdd(args[8],1u);
 				needed=false;
 			}
-			if(needed && refine(page)) {
+		} else {
+			vec2 slope=screen_size()*(0.5/v.eye.w);
+			needed=local.z+r>=0.05 && all(lessThanEqual(abs(local.xy),local.z*slope+r*sqrt(1.0+slope*slope)));
+			for(int a=page.parent;needed && a>=0;a=pages[a].parent) {
+				if(!refine(pages[a])) needed=false;
+			}
+			if(needed && v.mode==10u && r<=0.36*local.z) {
+				pending.ids[atomicAdd(pending.count,1u)]=id;
+				needed=false;
+			}
+		}
+		if(needed) {
+			if(refine(page)) {
 				// Siblings are always resident together. Other groups may
 				// concurrently request different pairs in the same word.
 				atomicOr(wants[page.left>>5u],1u<<(page.left&31u));
@@ -250,14 +269,17 @@ layout(std430,binding=10) writeonly buffer ProbeValidity { vec4 probe_data[]; };
 shared uint covered;
 float edge(vec2 a,vec2 b) { return a.x*b.y-a.y*b.x; }
 void main() {
-	uint i=gl_GlobalInvocationID.x;
+	uint group=gl_WorkGroupID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x;
+	uint i=group*64u+gl_LocalInvocationIndex;
 	ivec2 size=imageSize(visibility);
 	if(v.mode==2u) {
+		uint block_count=(uint(size.x*size.y)+63u)/64u;
+		if(group>=block_count) return;
 		bool compact=(uint(v.light.w)&512u)!=0u;
 		if(compact) {
 			if(gl_LocalInvocationIndex==0u) covered=0u;
 			barrier();
-			i=block_pixel(gl_WorkGroupID.x,gl_LocalInvocationIndex,size);
+			i=block_pixel(group,gl_LocalInvocationIndex,size);
 		}
 		bool inside=i<uint(size.x*size.y);
 		ivec2 px=ivec2(int(i)%size.x,int(i)/size.x);
@@ -290,7 +312,7 @@ void main() {
 			// One lane per complete 8x8 tile owns the center. Invalidate
 			// empty probes so neighboring samples cannot reuse stale light.
 			if(gl_LocalInvocationIndex==36u && (uint(v.light.w)&16400u)==16400u && ((size.x|size.y)&7)==0) {
-				uint tile=gl_WorkGroupID.x;
+				uint tile=group;
 				if(z==0.) probe_data[3u*tile]=vec4(0);
 				else {
 					uint count=uint(size.x*size.y)/64u;
@@ -302,7 +324,16 @@ void main() {
 			if(z!=0.) atomicOr(covered,1u);
 			else if(inside && (uint(v.light.w)&16384u)==0u) imageStore(background,px,vec4(0.055,0.07,0.105,1));
 			barrier();
-			if(gl_LocalInvocationIndex==0u && covered!=0u) blocks[atomicAdd(groups_x,1u)]=gl_WorkGroupID.x;
+			if(gl_LocalInvocationIndex==0u && covered!=0u) {
+				if(groups_y==1u) blocks[atomicAdd(groups_x,1u)]=group;
+				else {
+					// One indirect column per four occupied blocks. Keep the
+					// exact count after the probe list to reject padded lanes.
+					uint idx=atomicAdd(blocks[2u*block_count+1u],1u);
+					blocks[idx]=group;
+					if((idx&3u)==0u) atomicAdd(groups_x,1u);
+				}
+			}
 		}
 		return;
 	}
@@ -754,6 +785,14 @@ layout(std430,binding=9) readonly buffer Aliases { uvec2 refs[]; };
 layout(std430,binding=10) readonly buffer Posed { Triangle posed[]; };
 layout(std430,binding=11) readonly buffer LiveGeometry { Triangle live_faces[]; };
 layout(std430,binding=12) readonly buffer Blocks { uint blocks[]; };
+uint occupied_block(ivec2 size) {
+	uint group=gl_WorkGroupID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x;
+	if(gl_NumWorkGroups.y>1u) {
+		uint count=(uint(size.x*size.y)+63u)/64u;
+		if(group>=blocks[2u*count+1u]) return 0xffffffffu;
+	}
+	return blocks[group];
+}
 Triangle resolve(uint idx) {
 	if(idx<v.pool_size) return pages[idx];
 	uint live_base=refs[0].x;
@@ -779,7 +818,11 @@ void main() {
 	ivec2 size=imageSize(visibility);
 	uint total=uint(size.x*size.y);
 	bool sparse_history=(uint(v.light.w)&16896u)==16896u;
-	if(v.mode<=1u && v.base_pages!=0u) id=block_pixel(blocks[gl_WorkGroupID.x],gl_LocalInvocationIndex,size);
+	if(v.mode<=1u && v.base_pages!=0u) {
+		uint tile=occupied_block(size);
+		if(tile==0xffffffffu) return;
+		id=block_pixel(tile,gl_LocalInvocationIndex,size);
+	}
 	if(id>=total) return;
 	ivec2 p=ivec2(id%uint(size.x),id/uint(size.x));
 	uint dst=id+(v.frame&1u)*total;
@@ -1144,6 +1187,14 @@ layout(std430,binding=25) buffer LiveCards { vec4 cards[]; };
 layout(std430,binding=26) readonly buffer RayDetail { Triangle fine_faces[]; };
 layout(std430,binding=27) buffer RayDemand { uint score[]; };
 layout(std430,binding=28) readonly buffer Blocks { uint blocks[]; };
+uint occupied_block(ivec2 size) {
+	uint group=gl_WorkGroupID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x;
+	if(gl_NumWorkGroups.y>1u) {
+		uint count=(uint(size.x*size.y)+63u)/64u;
+		if(group>=blocks[2u*count+1u]) return 0xffffffffu;
+	}
+	return blocks[group];
+}
 layout(std430,binding=29) writeonly buffer NextDepth { vec2 next_depth[]; };
 layout(std430,binding=30) readonly buffer Filtered { uvec2 filtered[]; };
 Triangle ray_face(uint idx) {
@@ -1841,7 +1892,7 @@ vec3 world_gather(vec3 p,vec3 n,vec3 local) {
 	return mix(fine,gather_level(p,n,local,level+1u),blend);
 }
 void main() {
-	uint i=gl_GlobalInvocationID.x;
+	uint i=gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*gl_NumWorkGroups.x*64u;
 	uint slot=(v.frame&1u)*uint(v.power.w);
 	uint prev=uint(v.power.w)-slot;
 	if(v.mode==9u || v.mode==10u) { update_world(i,slot); return; }
@@ -1868,7 +1919,11 @@ void main() {
 	if(v.mode==6u) { fill_shadow(i); return; }
 	if(v.mode==5u) {
 		ivec2 dims=imageSize(visibility);
-		if((uint(v.light.w)&512u)!=0u) i=block_pixel(blocks[gl_WorkGroupID.x],gl_LocalInvocationIndex,dims);
+		if((uint(v.light.w)&512u)!=0u) {
+			uint tile=occupied_block(dims);
+			if(tile==0xffffffffu) return;
+			i=block_pixel(tile,gl_LocalInvocationIndex,dims);
+		}
 		if(i<uint(dims.x*dims.y)) {
 			vec4 g=imageLoad(visibility,ivec2(i%uint(dims.x),i/uint(dims.x)));
 			if(g.w>0.) for(bank=0u;bank<8u;bank++) {
@@ -1996,7 +2051,12 @@ R"glsl(
 		if(rays>8) record_stat(38,1u);
 		return;
 	}
-	if((uint(v.light.w)&512u)!=0u) i=block_pixel(blocks[gl_WorkGroupID.x],gl_LocalInvocationIndex,size);
+	uint occupied=0u;
+	if((uint(v.light.w)&512u)!=0u) {
+		occupied=occupied_block(size);
+		if(occupied==0xffffffffu) return;
+		i=block_pixel(occupied,gl_LocalInvocationIndex,size);
+	}
 	if(i>=uint(size.x*size.y)) return;
 	ivec2 pixel=ivec2(i%uint(size.x),i/uint(size.x));
 	vec4 g=imageLoad(visibility,pixel);
@@ -2005,7 +2065,7 @@ R"glsl(
 	bool publish=(uint(v.light.w)&16900u)==16900u && (v.mode==1u || v.mode==3u);
 	uint frame_pixels=uint(size.x*size.y);
 	if(publish && gl_LocalInvocationIndex==0u) {
-		next_depth[frame_pixels+blocks[gl_WorkGroupID.x]]=vec2(float(v.frame&65535u),float(v.frame>>16u)+1.);
+		next_depth[frame_pixels+occupied]=vec2(float(v.frame&65535u),float(v.frame>>16u)+1.);
 	}
 	if(g.w<0.5) {
 		if(publish) next_depth[i]=vec2(0);

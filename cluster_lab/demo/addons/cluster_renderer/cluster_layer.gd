@@ -1334,7 +1334,7 @@ func _prepare():
 	var dims := get_viewport().get_visible_rect().size
 	# Dispatches are bounded by pixel count. Preserve native 2560x1440.
 	var scale := minf(clampf(resolution_scale,0.1,1.0),4096.0/maxf(dims.x,dims.y))
-	scale=minf(scale,sqrt(4194240.0/maxf(1.0,dims.x*dims.y)))
+	scale=minf(scale,sqrt(8388608.0/maxf(1.0,dims.x*dims.y)))
 	_resolution=Vector2i((dims*scale).floor()).maxi(1)
 	_camera=get_viewport().get_camera_3d()
 	var has_world_effects := false

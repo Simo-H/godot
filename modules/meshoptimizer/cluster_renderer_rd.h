@@ -275,6 +275,7 @@ class ClusterRendererRD : public RefCounted {
 	Vector<RID> resources;
 	RID triangles, metadata, material_buffer, commands, visible, cache, world, gbuffer, framebuffer, output;
 	Pass select, raster, lighting, reduce, tiny, match_cards, rank_rays;
+	RID candidates_buffer, occlusion_queue;
 	RID raster_pages, requests, pyramid, micro_ids, micro_queue, lighting_queue, lit_blocks, winners, albedo, depth_out;
 	Vector<Cluster> table;
 	Vector<uint32_t> wanted;
