@@ -12,7 +12,7 @@ try {
     }
     Invoke-ClusterCheck $runtime 'rt-test' 'RT PASS' @('--','--rt','--test')
     Invoke-ClusterCheck $editor 'rt-editor' 'RT PASS' @('--path','demo','--','--rt','--test')
-    foreach ($name in @('stream','scene','card','bounce','animation','rig','filter','graph','world','caster','mirror','coverage','crowd','playback','glass','insert','primary','allocator','detail','plans','seam','dispatch','maps','volume','automatic','slots','steady')) {
+    foreach ($name in @('upload','stream','scene','card','bounce','animation','rig','filter','graph','world','caster','mirror','coverage','crowd','playback','glass','insert','primary','allocator','detail','plans','seam','dispatch','maps','volume','automatic','slots','steady')) {
         Invoke-ClusterCheck $editor "${name}_test" "$($name.ToUpperInvariant()) PASS" @('--path','demo',"res://${name}_test.tscn",'--','--test')
     }
     Invoke-ClusterCheck $editor 'live_glass' 'GLASS PASS' @('--path','demo','res://glass_test.tscn','--','--test','--live')

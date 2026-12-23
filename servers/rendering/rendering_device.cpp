@@ -952,6 +952,37 @@ Error RenderingDevice::_buffer_initialize(Buffer *p_buffer, Span<uint8_t> p_data
 
 		driver->buffer_unmap(p_buffer->driver_id);
 	} else {
+		// A tiny first upload can otherwise put an entire transfer queue
+		// submission on the draw's critical path. Record it with this frame's
+		// ordinary uploads, using the same resource tracker as buffer_update.
+		// Only the render thread can touch the graph and frame staging pool.
+		static const bool stage_small = OS::get_singleton()->get_current_rendering_driver_name() == "vulkan" &&
+				OS::get_singleton()->get_environment("GODOT_VULKAN_STAGE_SMALL_BUFFERS") != "0";
+		if (stage_small && this == singleton && Thread::get_caller_id() == render_thread_id && frames_drawn > 0 &&
+				!draw_list.active && !compute_list.active && !raytracing_list.active &&
+				p_data.size() <= 4096 && p_data.size() % 4 == 0 && p_required_align == 32 &&
+				p_buffer->usage.has_flag(RDD::BUFFER_USAGE_TRANSFER_TO_BIT) &&
+				!p_buffer->usage.has_flag(RDD::BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT) &&
+				!p_buffer->usage.has_flag(RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT) &&
+				!p_buffer->usage.has_flag(RDD::BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT) &&
+				!p_buffer->usage.has_flag(RDD::BUFFER_USAGE_SHADER_BINDING_TABLE_BIT) &&
+				!p_buffer->usage.has_flag(RDD::BUFFER_USAGE_TEXEL_BIT)) {
+			// This is a new allocation with no dependents yet. Creating its
+			// tracker here avoids a whole-graph synchronization on first use.
+			_buffer_make_mutable(p_buffer, RID());
+			const Error result = _buffer_update(p_buffer, RID(), 0, p_data.size(), p_data.ptr());
+			if (result == OK) {
+				static const bool trace_uploads = OS::get_singleton()->get_environment("GODOT_PACING_TRACE") == "1";
+				if (trace_uploads) {
+					static thread_local uint64_t staged = 0;
+					if ((++staged & 255) == 1) {
+						print_line(vformat("Frame uploads staged=%d frame=%d bytes=%d", staged, frames_drawn, p_data.size()));
+					}
+				}
+				return OK;
+			}
+		}
+
 		// Otherwise, use a transfer worker.
 		uint32_t transfer_worker_offset;
 		TransferWorker *transfer_worker = _acquire_transfer_worker(p_data.size(), p_required_align, transfer_worker_offset);

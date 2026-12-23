@@ -425,3 +425,7 @@ For single-pass overlays with preserved scene materials and complete 8 by 8 tile
 When the renderer retains visibility, page demand readbacks stop after eight successful requests from that view. A new visibility pass restarts the window. The steady test compares HDR and depth with the reference path across an isolated micropolygon, a moving camera, an empty view and a return to the original view.
 
 For startup comparisons, distinguish the operating system and graphics driver caches from Godot's per-project shader and Vulkan caches. Compare the first launch of a separate test profile with repeated launches of that same profile. Record the registration-to-activation interval separately from the render-thread initialization phases and steady-state frame statistics.
+
+### Small Vulkan uploads
+
+On the main Vulkan rendering device, aligned initial buffer data up to 4096 bytes can use the current frame's staging pool. This avoids scheduling a transfer worker and waiting on its semaphore for a small first use. The allocation must be created on the render thread after startup, outside any open draw, compute or ray tracing list. Mapped allocations, shader binding tables, addressable or acceleration structure inputs, texel buffers and persistent buffers keep their existing upload paths. Set `GODOT_VULKAN_STAGE_SMALL_BUFFERS=0` before launch to compare against the worker path. Run `upload_test.tscn` to check initial bytes at 4, 240, 4096 and 4100 bytes.
