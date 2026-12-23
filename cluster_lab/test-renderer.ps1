@@ -15,6 +15,13 @@ try {
     foreach ($name in @('upload','stream','scene','card','bounce','animation','rig','filter','graph','world','caster','mirror','coverage','crowd','playback','glass','insert','primary','allocator','detail','plans','seam','dispatch','maps','volume','automatic','slots','steady')) {
         Invoke-ClusterCheck $editor "${name}_test" "$($name.ToUpperInvariant()) PASS" @('--path','demo',"res://${name}_test.tscn",'--','--test')
     }
+    $stageBefore = $env:GODOT_VULKAN_STAGE_SMALL_BUFFERS
+    try {
+        $env:GODOT_VULKAN_STAGE_SMALL_BUFFERS = '1'
+        Invoke-ClusterCheck $editor 'staged_upload' 'UPLOAD PASS' @('--path','demo','res://upload_test.tscn')
+    } finally {
+        $env:GODOT_VULKAN_STAGE_SMALL_BUFFERS = $stageBefore
+    }
     Invoke-ClusterCheck $editor 'live_glass' 'GLASS PASS' @('--path','demo','res://glass_test.tscn','--','--test','--live')
     Invoke-ClusterCheck $editor 'live_volume' 'VOLUME PASS' @('--path','demo','res://volume_test.tscn','--','--test','--live')
     Invoke-ClusterCheck $editor 'tight_budget' 'DETAIL PASS' @('--path','demo','res://detail_test.tscn','--','--test','--tight-budget')
