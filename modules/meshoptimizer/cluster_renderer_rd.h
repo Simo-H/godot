@@ -274,9 +274,10 @@ class ClusterRendererRD : public RefCounted {
 	RID indirect;
 	Vector<RID> resources;
 	RID triangles, metadata, material_buffer, commands, visible, cache, world, gbuffer, framebuffer, output;
-	Pass shadow_plan, select, raster, lighting, reduce, tiny, match_cards, rank_rays;
-	RID candidates_buffer, occlusion_queue, tile_coverage;
+	Pass resolve_plan, shadow_plan, select, raster, lighting, reduce, tiny, match_cards, rank_rays;
+	RID resolve_queue, candidates_buffer, occlusion_queue, tile_coverage;
 	bool coverage_valid = false;
+	bool queued_resolve = false;
 	RID raster_pages, requests, pyramid, micro_ids, micro_queue, lighting_queue, lit_blocks, winners, albedo, depth_out;
 	Vector<Cluster> table;
 	Vector<uint32_t> wanted;
@@ -340,7 +341,7 @@ class ClusterRendererRD : public RefCounted {
 		void start(const Pass &p_pass);
 		void discard();
 		~PipelineBuild();
-	} lighting_build, static_builds[5];
+	} lighting_build, static_builds[9];
 	Thread visibility_builder;
 	SafeFlag visibility_prepared;
 	bool visibility_ok = false;

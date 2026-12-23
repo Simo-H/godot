@@ -956,8 +956,11 @@ Error RenderingDevice::_buffer_initialize(Buffer *p_buffer, Span<uint8_t> p_data
 		// submission on the draw's critical path. Record it with this frame's
 		// ordinary uploads, using the same resource tracker as buffer_update.
 		// Only the render thread can touch the graph and frame staging pool.
-		static const bool stage_small = OS::get_singleton()->get_current_rendering_driver_name() == "vulkan" &&
-				OS::get_singleton()->get_environment("GODOT_VULKAN_STAGE_SMALL_BUFFERS") == "1";
+		static const String staging_override = OS::get_singleton()->get_environment("GODOT_VULKAN_STAGE_SMALL_BUFFERS");
+		static const bool vulkan = OS::get_singleton()->get_current_rendering_driver_name() == "vulkan";
+		const bool stage_small = vulkan && (staging_override.is_empty() ?
+						device.vendor == RenderingContextDriver::Vendor::VENDOR_NVIDIA :
+						staging_override == "1");
 		if (stage_small && this == singleton && Thread::get_caller_id() == render_thread_id && frames_drawn > 0 &&
 				!draw_list.active && !compute_list.active && !raytracing_list.active &&
 				p_data.size() <= 4096 && p_data.size() % 4 == 0 && p_required_align == 32 &&

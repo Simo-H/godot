@@ -187,7 +187,7 @@ func check_overlay(size: Vector2i) -> bool:
 			check.release()
 			matches = false
 			break
-		for x in [0.0, 0.04, 12.0, 0.04, 0.0]:
+		for x in [0.0, 0.04, 12.0, 13.0, 0.04, 0.0]:
 			var cam := Transform3D(Basis.IDENTITY, Vector3(x, 0, 2))
 			check.render(cam, 60, 1, Vector3.ZERO, Color.BLACK, 1)
 			rd.texture_clear(color, Color.BLACK, 0, 1, 0, 1)
@@ -196,8 +196,15 @@ func check_overlay(size: Vector2i) -> bool:
 			var pixels := rd.texture_get_data(color, 0)
 			var resolved := rd.texture_get_data(check.get_depth(), 0)
 			if extra and size == Vector2i(160, 96):
-				var groups := check.counters()[134]
-				matches = matches and (groups == 0 if x == 12.0 else groups > 0 and groups < 4)
+				var counters := check.counters()
+				var groups := counters[134]
+				var tiles := counters[144]
+				print("STEADY resolve tiles=", tiles, " camera=", x)
+				if x == 13.0:
+					matches = matches and tiles == 0
+				elif x != 0.0:
+					matches = matches and tiles > 0 and tiles < 240
+				matches = matches and (groups == 0 if x >= 12.0 else groups > 0 and groups < 4)
 				print("STEADY probe groups=", groups, " camera=", x)
 			if extra == 0:
 				reference.append(pixels)
@@ -211,7 +218,7 @@ func check_overlay(size: Vector2i) -> bool:
 		var stats := check.counters()
 		var passes := 2 if extra == 0 else 1
 		print("STEADY visibility draws=", stats[133], " single_pass=", stats[132])
-		matches = matches and stats[133] == 5 * passes and stats[132] == (0 if extra == 0 else 5)
+		matches = matches and stats[133] == 6 * passes and stats[132] == (0 if extra == 0 else 6)
 		check.release()
 	rd.free_rid(color)
 	rd.free_rid(depth)
