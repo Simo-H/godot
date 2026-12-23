@@ -2316,6 +2316,8 @@ R"glsl(
 			total+=weight;
 		}
 		gi/=max(total,0.001);
+)glsl"
+R"glsl(
 		// History links have already passed the object and depth tests.
 		// Bound reuse even when motion follows the rotating refresh pattern.
 		bool temporal=(uint(v.light.w)&4u)!=0u;
