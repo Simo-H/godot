@@ -353,7 +353,9 @@ class ClusterRendererRD : public RefCounted {
 		void start(const Pass &p_pass);
 		void discard();
 		~PipelineBuild();
-	} lighting_build, static_builds[9];
+	} lighting_build, card_build, probe_build, static_builds[9];
+	Pass card_lighting, probe_lighting;
+	bool split_lighting = false;
 	Thread visibility_builder;
 	SafeFlag visibility_prepared;
 	bool visibility_ok = false;

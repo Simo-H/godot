@@ -3,6 +3,8 @@ const SIZE := Vector2i(320,180)
 var gpu := ClusterRendererRD.new()
 var frame := 0
 var started := false
+var staged := OS.get_cmdline_user_args().has("--staged")
+var polls := 0
 var good := true
 var front := 0
 
@@ -29,14 +31,38 @@ func _ready():
 	nodes.append({"op":"texture","a":1})
 	nodes.append({"op":"albedo","a":20})
 	good=gpu.set_graph(front,nodes) and good
-	RenderingServer.call_on_render_thread(start)
+	if staged:
+		good=gpu.prepare_static_shaders() and good
+	else:
+		RenderingServer.call_on_render_thread(start)
 
 func start():
 	started=gpu.initialize(SIZE)
 	if not started:
 		finish.call_deferred(false)
 
+# A late graph invalidates all predicted lighting variants. Exercise the
+# poll path without advancing the reference frames while the driver works.
+func staged_step():
+	if not started:
+		polls+=1
+		var state := gpu.initialize_step(SIZE)
+		if state<0:
+			finish.call_deferred(false)
+			return
+		if state==0:
+			return
+		started=true
+		print("FILTER staged polls=",polls)
+		good=good and polls>=8
+	frame+=1
+	if frame<=42:
+		check(frame)
+
 func _process(_delta):
+	if staged:
+		RenderingServer.call_on_render_thread(staged_step)
+		return
 	frame+=1
 	if frame<=42:
 		RenderingServer.call_on_render_thread(check.bind(frame))
