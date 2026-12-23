@@ -1006,7 +1006,7 @@ void main() {
 		hi=max(c,hi);
 	}
 	vec4 h=decode_sample(previous_sample);
-	float n=min(12.,h.a+1.);
+	float n=(uint(v.light.w)&262144u)!=0u?1.:min((uint(v.light.w)&1048576u)!=0u?3.:12.,h.a+1.);
 	samples[dst]=encode_sample(mix(clamp(h.rgb,lo,hi),color,1./n),n,normal_code);
 	record_stat(28,1u);
 }
@@ -1032,6 +1032,17 @@ void main() {
 	uint lane=gl_LocalInvocationIndex;
 	uint group=gl_WorkGroupID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x;
 	uint slots=v.clusters;
+	// Larger plans sample only eligible sources. No shared-array indexing
+	// or workgroup barrier is needed for the asynchronous score snapshot.
+	if(slots>64u) {
+		uint i=group*64u+lane;
+		if(i>=slots) return;
+		uint id=schedule[slots+i];
+		uint hits=score[id]&0x7fffffffu;
+		schedule[i]=v.mode!=0u?hits:0u;
+		score[id]=0x80000000u|(hits>>1u);
+		return;
+	}
 	if(group*256u>=v.surfaces) return;
 	if(v.mode!=0u && lane<slots) prior[lane]=schedule[lane];
 	barrier();
@@ -1193,7 +1204,17 @@ void main() {
 			cursor+=lengths[k];
 		}
 	}
+	// Sparse high offsets can pin a mostly empty physical pool. Pack in
+	// lease order only when the span is more than twice the live payload.
+	uint used=0u, high=0u;
 	for(uint k=0u;k<slots;k++) {
+		used+=lengths[k];
+		high=max(high,bases[k]+lengths[k]);
+	}
+	uint cursor=0u;
+	for(uint k=0u;k<slots;k++) {
+		if(high>2u*used && retained[k]!=0u) bases[k]=cursor;
+		cursor+=lengths[k];
 		schedule[k]=retained[k];
 		schedule[slots+k]=bases[k];
 	}
@@ -1950,7 +1971,8 @@ void update_world(uint i,uint slot) {
 	// Schedule fast-changing cells four times as often as settled cells.
 	// Absolute anchors always win over history when the clipmap moves.
 	float prior=keep?volume[id].anchor.w:0.;
-	uint mask=prior>0.22?3u:(prior<0.045?15u:7u);
+	bool moving=(uint(v.light.w)&1048576u)!=0u;
+	uint mask=moving || prior>0.22?3u:(prior<0.045?15u:7u);
 	if(keep && ((id^(id>>4u)^(id>>7u))&mask)!=(v.frame&mask)) {
 		record_stat(43,1u);
 		return;
@@ -1976,7 +1998,7 @@ void update_world(uint i,uint slot) {
 			vec3 old=volume[id].lobe[k].rgb;
 			float residual=max(0.,length(energy-old)-noise)/(0.25+length(energy)+length(old));
 			volatility=max(volatility,residual);
-			energy=mix(old,energy,mix(0.3,0.85,smoothstep(0.04,0.5,residual)));
+			if(!moving) energy=mix(old,energy,mix(0.3,0.85,smoothstep(0.04,0.5,residual)));
 		}
 		volume[id].lobe[k]=vec4(energy,1.);
 	}
@@ -2101,7 +2123,7 @@ R"glsl(
 		bool streamed=(v.base_pages&1u)!=0u && (source.tex.w!=0u || source.maps[0].y!=0u || source.maps[1].y!=0u);
 		// Edited materials cannot inherit a previous chart, even on a
 		// non-selected phase. The optional second bounce reads the new bank.
-		bool edited=source.emission.w==float(1u+(v.frame&0xffffffu));
+		bool edited=(uint(v.light.w)&524288u)!=0u || source.emission.w==float(1u+(v.frame&0xffffffu));
 		bool valid=extra || (!edited && v.frame>0u && (i<v.clusters || (!streamed && read_card(i,start,prev).a>0.)));
 		if (valid && !selected) {
 			for(uint j=lane;j<side*side;j+=step_size) write_card(i,start+j,slot,read_card(i,start+j,prev));
@@ -2173,7 +2195,7 @@ R"glsl(
 		for(int j=0;j<4;j++) {
 			ivec2 off=ivec2((j&1)*7-4,(j>>1)*7-4);
 			vec4 other=imageLoad(visibility,clamp(center+off,ivec2(0),size-1));
-			if(other.w==0. || abs(dot(plane,other.xyz-g.xyz))>tol) edge=true;
+			if(other.w!=g.w || abs(dot(plane,other.xyz-g.xyz))>tol) edge=true;
 		}
 		vec3 energy=vec3(0);
 		float mean=0.,square=0.;
@@ -2255,7 +2277,7 @@ R"glsl(
 				float weight=amount.x*amount.y;
 				// Edge probes may be coplanar across a thin wall. Test the
 				// actual segment between offset surface points before sharing GI.
-				if(probe.normal.w>0. && weight>0.) {
+				if(weight>0. && (probe.normal.w>0. || imageLoad(visibility,min(at*8+4,size-1)).w!=g.w)) {
 					vec3 delta=probe.point.xyz+probe.normal.xyz*0.012-(p+plane*0.012);
 					float span=length(delta);
 					if(span>0.018 && visibility_blocked(p+plane*0.012,delta/span,span-0.006)) continue;
@@ -2323,7 +2345,8 @@ R"glsl(
 		bool temporal=(uint(v.light.w)&4u)!=0u;
 		uint dst=i+(v.frame&1u)*uint(size.x*size.y);
 		uint link=temporal ? uint(imageLoad(velocity,pixel).z) : 0u;
-		bool reuse=(uint(v.light.w)&512u)!=0u && link!=0u && m.color.w>=0.6 && m.pbr.z<0.05 &&
+		bool reactive=(uint(v.light.w)&1310720u)!=0u;
+		bool reuse=!reactive && (uint(v.light.w)&512u)!=0u && link!=0u && m.color.w>=0.6 && m.pbr.z<0.05 &&
 				((uint(pixel.x/8)+2u*uint(pixel.y/8)+v.frame)&3u)!=0u;
 		uvec2 prior=uvec2(0);
 		if(reuse) {
@@ -2448,7 +2471,31 @@ R"glsl(
 					// The same reflected triangle can change emission or be
 					// viewed through moving glass. Reject abrupt radiance changes.
 					vec3 change=abs(old-spec)/(0.1+max(old,spec));
-					if((packed_history.y&0xffffffu)==tag && max(change.r,max(change.g,change.b))<0.65) {
+					// Four reprojected neighbors supply independent glossy
+					// samples without reading the bank being written. Restrict
+					// support to this receiver, orientation and depth plane.
+					if(glossy && !reactive && rough>=0.2 && (packed_history.y&0xffffffu)==tag) {
+						vec3 sum=spec;
+						float total_weight=1.;
+						for(int tap=0;tap<4;tap++) {
+							ivec2 q=pixel+ivec2((tap&1)==0?1:0,tap&1)*(tap<2?1:-1);
+							if(any(lessThan(q,ivec2(0))) || any(greaterThanEqual(q,size))) continue;
+							vec4 near_g=imageLoad(visibility,q);
+							if(near_g.w!=g.w || abs(dot(near_g.xyz-p,plane))>tolerance) continue;
+							uint neighbor=uint(imageLoad(velocity,q).z);
+							if(neighbor==0u) continue;
+							if(dot(n,gi_normal(gi_code(imageLoad(diffuse,q).a)))<0.98) continue;
+							uvec2 sample_data=reflected_light[neighbor-1u];
+							if((sample_data.y&0xffffffu)!=tag) continue;
+							vec3 sample_rgb=decode_reflection(sample_data.x);
+							float delta=length(sample_rgb-spec)/(0.2+length(spec)+length(sample_rgb));
+							float w=smoothstep(0.2,0.55,rough)/(1.+4.*delta*delta);
+							sum+=w*sample_rgb;
+							total_weight+=w;
+						}
+						spec=sum/total_weight;
+					}
+					if(!reactive && (packed_history.y&0xffffffu)==tag && max(change.r,max(change.g,change.b))<0.65) {
 						vec3 bound=0.06+0.35*spec;
 						spec=mix(spec,clamp(old.rgb,spec-bound,spec+bound),0.75);
 						record_stat(30,1u);

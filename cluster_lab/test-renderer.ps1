@@ -36,6 +36,7 @@ try {
     Invoke-ClusterCheck $editor 'vector_mix' 'GRAPH PASS' @('--path','demo','res://graph_test.tscn','--','--vector')
     Invoke-ClusterCheck $editor 'ray_plan' 'RAY PLAN PASS' @('--path','demo','--script','res://ray_plan_test.gd')
     Invoke-ClusterCheck $editor 'shadow_plan' 'SHADOW PLAN PASS' @('--path','demo','--script','res://shadow_plan_test.gd')
+    Invoke-ClusterCheck $editor 'ray_scale' 'RAY SCALE PASS' @('--path','demo','res://ray_scale_test.tscn')
     Invoke-ClusterCheck $editor 'ray_growth' 'RAY STREAM PASS' @('--path','demo','res://ray_stream_test.tscn','--','--grow')
     Invoke-ClusterCheck $editor 'ray_deep' 'RAY STREAM PASS' @('--path','demo','res://ray_stream_test.tscn','--','--wide','--deep')
     Invoke-ClusterCheck $editor 'ray_limited' 'RAY STREAM PASS' @('--path','demo','res://ray_stream_test.tscn','--','--limited')
