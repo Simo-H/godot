@@ -1330,10 +1330,33 @@ int ClusterRendererRD::initialize_step(Vector2i p_resolution) {
 	}
 	// The driver can spend seconds compiling the first ray-query pipeline
 	// after a shader change. Poll without holding up any Forward+ frames.
-	if (startup_phase == 6 && ((lighting_build.thread.is_started() && !lighting_build.complete.is_set()) ||
-			(card_build.thread.is_started() && !card_build.complete.is_set()) ||
-			(probe_build.thread.is_started() && !probe_build.complete.is_set()))) {
-		return 0;
+	if (startup_phase == 6 && lighting_build.thread.is_started()) {
+		// Material imports can change the predicted variant. Never fall back
+		// to a blocking driver build on the render thread for that change.
+		PipelineBuild *jobs[] = { &lighting_build, &card_build, &probe_build };
+		Pass *passes[] = { &lighting, &card_lighting, &probe_lighting };
+		const int count = split_lighting ? 3 : 1;
+		for (int i = 0; i < count; i++) {
+			if (!jobs[i]->complete.is_set()) {
+				return 0;
+			}
+		}
+		bool restarted = false;
+		for (int i = 0; i < count; i++) {
+			if (!compile_pass(*passes[i], ClusterShaders::trace)) {
+				release();
+				startup_phase = -1;
+				return -1;
+			}
+			if (jobs[i]->variant != passes[i]->variant) {
+				jobs[i]->discard();
+				jobs[i]->start(*passes[i]);
+				restarted = true;
+			}
+		}
+		if (restarted) {
+			return 0;
+		}
 	}
 	static const bool timing = OS::get_singleton()->get_environment("GODOT_CLUSTER_STARTUP_TIMING") == "1";
 	const uint64_t start = timing ? OS::get_singleton()->get_ticks_usec() : 0;
