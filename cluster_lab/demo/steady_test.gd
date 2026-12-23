@@ -170,6 +170,11 @@ func check_overlay(size: Vector2i) -> bool:
 		tex.fill(Color.BLACK)
 		if extra:
 			matches = check.prepare_static_shaders() and matches
+		# This isolated sub-five-pixel quad has no hardware fragments in
+		# its tile. Only micropolygon coverage can make its depth visible.
+		var micro := QuadMesh.new()
+		micro.size = Vector2(0.08, 0.08)
+		check.add_mesh(micro, Transform3D(Basis.IDENTITY, Vector3(1.65, 0.8, 0)), Color.GREEN, Color.BLACK, 0.7)
 		# Exercise both old visibility lists. A hidden small quad must lose
 		# the depth test, while the exposed one must survive the merge.
 		var detail := QuadMesh.new()
@@ -189,15 +194,20 @@ func check_overlay(size: Vector2i) -> bool:
 			if not check.composite_scene(color, depth, RID(), size, 0.1, 100.0):
 				matches = false
 			var pixels := rd.texture_get_data(color, 0)
+			var resolved := rd.texture_get_data(check.get_depth(), 0)
 			if extra and size == Vector2i(160, 96):
 				var groups := check.counters()[134]
 				matches = matches and (groups == 0 if x == 12.0 else groups > 0 and groups < 4)
 				print("STEADY probe groups=", groups, " camera=", x)
 			if extra == 0:
 				reference.append(pixels)
+				reference.append(resolved)
 				lit = lit or pixels.decode_half(8 * ((size.y >> 1) * size.x + (size.x >> 1))) > 0
 			else:
 				matches = matches and pixels == reference.pop_front()
+				matches = matches and resolved == reference.pop_front()
+				if size == Vector2i(160, 96) and x == 0.0:
+					matches = matches and check.counters()[10] > 0
 		var stats := check.counters()
 		var passes := 2 if extra == 0 else 1
 		print("STEADY visibility draws=", stats[133], " single_pass=", stats[132])

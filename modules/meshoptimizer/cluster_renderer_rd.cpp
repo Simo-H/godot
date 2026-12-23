@@ -900,21 +900,30 @@ RID ClusterRendererRD::keep(RID p_id) {
 	return p_id;
 }
 
-void ClusterRendererRD::ComputeBuild::run(void *p_data) {
-	ComputeBuild &job = *static_cast<ComputeBuild *>(p_data);
+static RID create_cluster_raster_pipeline(RID p_shader, RD::FramebufferFormatID p_format) {
+	RD::PipelineDepthStencilState depth;
+	depth.enable_depth_test = true;
+	depth.enable_depth_write = true;
+	depth.depth_compare_operator = RD::COMPARE_OP_GREATER;
+	return RD::get_singleton()->render_pipeline_create(p_shader, p_format, RD::INVALID_ID, RD::RENDER_PRIMITIVE_TRIANGLES,
+			{}, {}, depth, RD::PipelineColorBlendState::create_disabled(1));
+}
+
+void ClusterRendererRD::PipelineBuild::run(void *p_data) {
+	PipelineBuild &job = *static_cast<PipelineBuild *>(p_data);
 	const uint64_t start = OS::get_singleton()->get_ticks_usec();
 	RD *rd = RD::get_singleton();
 	job.shader = rd->shader_create_from_bytecode(job.bytecode);
 	if (job.shader.is_valid()) {
-		job.pipeline = rd->compute_pipeline_create(job.shader);
+		job.pipeline = job.format == RD::INVALID_ID ? rd->compute_pipeline_create(job.shader) : create_cluster_raster_pipeline(job.shader, job.format);
 	}
 	if (OS::get_singleton()->get_environment("GODOT_CLUSTER_STARTUP_TIMING") == "1") {
-		print_line(vformat("Cluster %s pipeline: %d us", job.target ? "static" : "lighting", OS::get_singleton()->get_ticks_usec() - start));
+		print_line(vformat("Cluster %s pipeline: %d us", job.format != RD::INVALID_ID ? "raster" : (job.target ? "static" : "lighting"), OS::get_singleton()->get_ticks_usec() - start));
 	}
 	job.complete.set();
 }
 
-void ClusterRendererRD::ComputeBuild::start(const Pass &p_pass) {
+void ClusterRendererRD::PipelineBuild::start(const Pass &p_pass) {
 	complete.clear();
 	variant = p_pass.variant;
 	bytecode = p_pass.bytecode;
@@ -928,7 +937,7 @@ static void free_cluster_pipeline(RID p_pipeline, RID p_shader) {
 	RD::get_singleton()->free_rid(p_shader);
 }
 
-void ClusterRendererRD::ComputeBuild::discard() {
+void ClusterRendererRD::PipelineBuild::discard() {
 	if (thread.is_started()) {
 		thread.wait_to_finish();
 	}
@@ -937,11 +946,12 @@ void ClusterRendererRD::ComputeBuild::discard() {
 	}
 	shader = pipeline = RID();
 	target = nullptr;
+	format = RD::INVALID_ID;
 	bytecode.clear();
 	variant = String();
 }
 
-ClusterRendererRD::ComputeBuild::~ComputeBuild() {
+ClusterRendererRD::PipelineBuild::~PipelineBuild() {
 	discard();
 }
 
@@ -991,18 +1001,31 @@ bool ClusterRendererRD::prepare_visibility() {
 		return false;
 	}
 	// Only shader and pipeline creation can run before scene binding.
-	const Pass *passes[] = { &temporal, &select, &reduce, &tiny };
+	const Pass *passes[] = { &temporal, &select, &reduce, &tiny, &raster };
 	static_assert(std::size(passes) == std::extent_v<decltype(static_builds)>);
 	for (size_t i = 0; i < std::size(passes); i++) {
-		ComputeBuild &job = static_builds[i];
+		PipelineBuild &job = static_builds[i];
 		if (job.target == passes[i] && job.variant == passes[i]->variant && job.pipeline.is_valid()) {
 			continue;
 		}
 		job.discard();
+		if (passes[i] == &raster) {
+			// The two visibility attachments have fixed formats. Validate the
+			// prediction against the actual framebuffer before adopting it.
+			RD::AttachmentFormat color, depth;
+			color.format = RD::DATA_FORMAT_R32G32B32A32_SFLOAT;
+			color.usage_flags = RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
+			depth.format = RD::DATA_FORMAT_D32_SFLOAT;
+			depth.usage_flags = RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+			job.format = RD::get_singleton()->framebuffer_format_create({ color, depth });
+			if (job.format == RD::INVALID_ID) {
+				continue;
+			}
+		}
 		job.target = passes[i];
 		job.variant = passes[i]->variant;
 		job.bytecode = passes[i]->bytecode;
-		ComputeBuild::run(&job);
+		PipelineBuild::run(&job);
 	}
 	return true;
 }
@@ -1066,12 +1089,12 @@ bool ClusterRendererRD::compile_pass(Pass &p_pass, const char *p_code, const cha
 bool ClusterRendererRD::setup_pass(Pass &p_pass, const char *p_code, const Vector<RID> &p_inputs, const char *p_fragment) {
 	RD *rd = RD::get_singleton();
 	ERR_FAIL_COND_V(!compile_pass(p_pass, p_code, p_fragment), false);
-	ComputeBuild *prepared = nullptr;
+	PipelineBuild *prepared = nullptr;
 	if (&p_pass == &lighting && lighting_build.thread.is_started()) {
 		lighting_build.thread.wait_to_finish();
 		prepared = &lighting_build;
 	} else {
-		for (ComputeBuild &job : static_builds) {
+		for (PipelineBuild &job : static_builds) {
 			if (job.target == &p_pass) {
 				prepared = &job;
 				break;
@@ -1081,7 +1104,8 @@ bool ClusterRendererRD::setup_pass(Pass &p_pass, const char *p_code, const Vecto
 	if (prepared) {
 		// A failed texture import or changed scene may invalidate the prediction.
 		// Never install a pipeline with a different material contract.
-		if (prepared->variant == p_pass.variant && prepared->pipeline.is_valid()) {
+		const bool compatible = &p_pass != &raster || prepared->format == rd->framebuffer_get_format(framebuffer);
+		if (compatible && prepared->variant == p_pass.variant && prepared->pipeline.is_valid()) {
 			p_pass.shader = keep(prepared->shader);
 			p_pass.pipeline = keep(prepared->pipeline);
 			prepared->shader = prepared->pipeline = RID();
@@ -1098,7 +1122,9 @@ bool ClusterRendererRD::setup_pass(Pass &p_pass, const char *p_code, const Vecto
 	p_pass.bytecode.clear();
 	p_pass.variant = String();
 	ERR_FAIL_COND_V(p_pass.shader.is_null(), false);
-	if (p_fragment) {
+	if (&p_pass == &raster) {
+		p_pass.pipeline = keep(create_cluster_raster_pipeline(p_pass.shader, rd->framebuffer_get_format(framebuffer)));
+	} else if (p_fragment) {
 		RD::PipelineDepthStencilState depth;
 		depth.enable_depth_test = true;
 		depth.enable_depth_write = true;
@@ -1113,7 +1139,7 @@ bool ClusterRendererRD::setup_pass(Pass &p_pass, const char *p_code, const Vecto
 			color.dst_color_blend_factor = RD::BLEND_FACTOR_ONE;
 			color.write_a = false;
 		}
-		p_pass.pipeline = keep(rd->render_pipeline_create(p_pass.shader, rd->framebuffer_get_format(&p_pass == &raster ? framebuffer : scene_fb), RD::INVALID_ID,
+		p_pass.pipeline = keep(rd->render_pipeline_create(p_pass.shader, rd->framebuffer_get_format(scene_fb), RD::INVALID_ID,
 				RD::RENDER_PRIMITIVE_TRIANGLES, {}, {}, depth, blend));
 	} else {
 		p_pass.pipeline = keep(rd->compute_pipeline_create(p_pass.shader));
@@ -3017,7 +3043,7 @@ void ClusterRendererRD::release() {
 	finish_archive();
 	startup_blas.clear();
 	lighting_build.discard();
-	for (ComputeBuild &job : static_builds) {
+	for (PipelineBuild &job : static_builds) {
 		job.discard();
 	}
 	finish_reads();

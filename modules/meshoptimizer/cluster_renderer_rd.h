@@ -326,18 +326,19 @@ class ClusterRendererRD : public RefCounted {
 	bool ready = false;
 	// The render pump can pick up pool jobs while yielding. Driver compilation
 	// must not run there, even when the rest of the worker pool is busy.
-	struct ComputeBuild {
+	struct PipelineBuild {
 		Thread thread;
 		SafeFlag complete;
 		Vector<uint8_t> bytecode;
 		String variant;
 		RID shader, pipeline;
 		const Pass *target = nullptr;
+		RD::FramebufferFormatID format = RD::INVALID_ID;
 		static void run(void *p_data);
 		void start(const Pass &p_pass);
 		void discard();
-		~ComputeBuild();
-	} lighting_build, static_builds[4];
+		~PipelineBuild();
+	} lighting_build, static_builds[5];
 	Thread visibility_builder;
 	SafeFlag visibility_prepared;
 	bool visibility_ok = false;

@@ -7440,7 +7440,16 @@ void RenderingDevice::_end_transfer_worker(TransferWorker *p_transfer_worker) {
 }
 
 void RenderingDevice::_submit_transfer_worker(TransferWorker *p_transfer_worker, VectorView<RDD::SemaphoreID> p_signal_semaphores) {
+	static const bool trace_transfers = OS::get_singleton()->get_environment("GODOT_PACING_TRACE") == "1";
+	const uint64_t start = trace_transfers ? OS::get_singleton()->get_ticks_usec() : 0;
 	driver->command_queue_execute_and_present(transfer_queue, {}, p_transfer_worker->command_buffer, p_signal_semaphores, p_transfer_worker->command_fence, {});
+	if (trace_transfers) {
+		const uint64_t end = OS::get_singleton()->get_ticks_usec();
+		if (end - start >= 25000) {
+			print_line(vformat("Transfer spike end_us=%d total_us=%d worker=%d bytes=%d draw_dependency=%d", end, end - start,
+					p_transfer_worker->index, p_transfer_worker->staging_buffer_size_in_use, p_signal_semaphores.size() != 0 ? 1 : 0));
+		}
+	}
 
 	for (uint32_t i = 0; i < p_signal_semaphores.size(); i++) {
 		// Indicate the frame should wait on these semaphores before executing the main command buffer.
@@ -8962,12 +8971,22 @@ void RenderingDevice::update_pipeline_cache(bool p_closing) {
 
 void RenderingDevice::_save_pipeline_cache(void *p_data) {
 	RenderingDevice *self = static_cast<RenderingDevice *>(p_data);
+	static const bool trace_cache = OS::get_singleton()->get_environment("GODOT_PACING_TRACE") == "1";
+	const uint64_t start = trace_cache ? OS::get_singleton()->get_ticks_usec() : 0;
 	const size_t size = self->driver->pipeline_cache_query_size();
+	const uint64_t queried = trace_cache ? OS::get_singleton()->get_ticks_usec() : 0;
+	if (trace_cache && queried - start >= 25000) {
+		print_line(vformat("Pipeline cache query spike end_us=%d total_us=%d bytes=%d", queried, queried - start, size));
+	}
 	ERR_FAIL_COND(!size);
 	if (size <= self->pipeline_cache_size || (size - self->pipeline_cache_size) / (1024.0f * 1024.0f) < self->pipeline_cache_save_mb) {
 		return;
 	}
 	Vector<uint8_t> cache_blob = self->driver->pipeline_cache_serialize();
+	if (trace_cache) {
+		const uint64_t end = OS::get_singleton()->get_ticks_usec();
+		print_line(vformat("Pipeline cache snapshot end_us=%d total_us=%d bytes=%d", end, end - queried, cache_blob.size()));
+	}
 	if (cache_blob.is_empty()) {
 		self->pipeline_cache_dirty.set();
 		return;
