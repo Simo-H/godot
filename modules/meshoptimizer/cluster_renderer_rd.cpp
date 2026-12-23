@@ -900,8 +900,8 @@ RID ClusterRendererRD::keep(RID p_id) {
 	return p_id;
 }
 
-void ClusterRendererRD::LightingBuild::run(void *p_data) {
-	LightingBuild &job = *static_cast<LightingBuild *>(p_data);
+void ClusterRendererRD::ComputeBuild::run(void *p_data) {
+	ComputeBuild &job = *static_cast<ComputeBuild *>(p_data);
 	const uint64_t start = OS::get_singleton()->get_ticks_usec();
 	RD *rd = RD::get_singleton();
 	job.shader = rd->shader_create_from_bytecode(job.bytecode);
@@ -909,38 +909,39 @@ void ClusterRendererRD::LightingBuild::run(void *p_data) {
 		job.pipeline = rd->compute_pipeline_create(job.shader);
 	}
 	if (OS::get_singleton()->get_environment("GODOT_CLUSTER_STARTUP_TIMING") == "1") {
-		print_line(vformat("Cluster lighting pipeline: %d us", OS::get_singleton()->get_ticks_usec() - start));
+		print_line(vformat("Cluster %s pipeline: %d us", job.target ? "static" : "lighting", OS::get_singleton()->get_ticks_usec() - start));
 	}
 	job.complete.set();
 }
 
-void ClusterRendererRD::LightingBuild::start(const Pass &p_pass) {
+void ClusterRendererRD::ComputeBuild::start(const Pass &p_pass) {
 	complete.clear();
 	variant = p_pass.variant;
 	bytecode = p_pass.bytecode;
 	thread.start(run, this);
 }
 
-static void free_cluster_lighting(RID p_pipeline, RID p_shader) {
+static void free_cluster_pipeline(RID p_pipeline, RID p_shader) {
 	if (p_pipeline.is_valid()) {
 		RD::get_singleton()->free_rid(p_pipeline);
 	}
 	RD::get_singleton()->free_rid(p_shader);
 }
 
-void ClusterRendererRD::LightingBuild::discard() {
+void ClusterRendererRD::ComputeBuild::discard() {
 	if (thread.is_started()) {
 		thread.wait_to_finish();
 	}
 	if (shader.is_valid() && RenderingServer::get_singleton()) {
-		RenderingServer::get_singleton()->call_on_render_thread(callable_mp_static(&free_cluster_lighting).bind(pipeline, shader));
+		RenderingServer::get_singleton()->call_on_render_thread(callable_mp_static(&free_cluster_pipeline).bind(pipeline, shader));
 	}
 	shader = pipeline = RID();
+	target = nullptr;
 	bytecode.clear();
 	variant = String();
 }
 
-ClusterRendererRD::LightingBuild::~LightingBuild() {
+ClusterRendererRD::ComputeBuild::~ComputeBuild() {
 	discard();
 }
 
@@ -956,7 +957,7 @@ bool ClusterRendererRD::prepare_rigid_lighting(bool p_orm, bool p_normal) {
 // The snapshot worker finishes CPU compilation while Forward+ remains visible.
 bool ClusterRendererRD::prepare_static_shaders() {
 	ERR_FAIL_COND_V(!resources.is_empty() || !RD::get_singleton(), false);
-	return compile_pass(temporal, ClusterShaders::temporal) &&
+	const bool compiled = compile_pass(temporal, ClusterShaders::temporal) &&
 			compile_pass(select, ClusterShaders::cull) &&
 			compile_pass(raster, ClusterShaders::vertex, ClusterShaders::fragment) &&
 			compile_pass(reduce, ClusterShaders::reduce) &&
@@ -965,6 +966,25 @@ bool ClusterRendererRD::prepare_static_shaders() {
 			compile_pass(match_cards, ClusterShaders::match_cards) &&
 			compile_pass(lighting, ClusterShaders::trace) &&
 			compile_pass(overlay, ClusterShaders::fullscreen, ClusterShaders::add_indirect) && finish_archive();
+	if (!compiled) {
+		return false;
+	}
+	// The rigid snapshot already owns a dedicated thread. Build sequentially
+	// there, without scheduling more jobs or creating scene bindings off-thread.
+	const Pass *passes[] = { &temporal, &select, &reduce, &tiny };
+	static_assert(std::size(passes) == std::extent_v<decltype(static_builds)>);
+	for (size_t i = 0; i < std::size(passes); i++) {
+		ComputeBuild &job = static_builds[i];
+		if (job.target == passes[i] && job.variant == passes[i]->variant && job.pipeline.is_valid()) {
+			continue;
+		}
+		job.discard();
+		job.target = passes[i];
+		job.variant = passes[i]->variant;
+		job.bytecode = passes[i]->bytecode;
+		ComputeBuild::run(&job);
+	}
+	return true;
 }
 
 bool ClusterRendererRD::compile_pass(Pass &p_pass, const char *p_code, const char *p_fragment, bool p_orm, bool p_normal) {
@@ -1026,22 +1046,33 @@ bool ClusterRendererRD::compile_pass(Pass &p_pass, const char *p_code, const cha
 bool ClusterRendererRD::setup_pass(Pass &p_pass, const char *p_code, const Vector<RID> &p_inputs, const char *p_fragment) {
 	RD *rd = RD::get_singleton();
 	ERR_FAIL_COND_V(!compile_pass(p_pass, p_code, p_fragment), false);
+	ComputeBuild *prepared = nullptr;
 	if (&p_pass == &lighting && lighting_build.thread.is_started()) {
 		lighting_build.thread.wait_to_finish();
+		prepared = &lighting_build;
+	} else {
+		for (ComputeBuild &job : static_builds) {
+			if (job.target == &p_pass) {
+				prepared = &job;
+				break;
+			}
+		}
+	}
+	if (prepared) {
 		// A failed texture import or changed scene may invalidate the prediction.
 		// Never install a pipeline with a different material contract.
-		if (lighting_build.variant == p_pass.variant && lighting_build.pipeline.is_valid()) {
-			p_pass.shader = keep(lighting_build.shader);
-			p_pass.pipeline = keep(lighting_build.pipeline);
-			lighting_build.shader = lighting_build.pipeline = RID();
-			lighting_build.discard();
+		if (prepared->variant == p_pass.variant && prepared->pipeline.is_valid()) {
+			p_pass.shader = keep(prepared->shader);
+			p_pass.pipeline = keep(prepared->pipeline);
+			prepared->shader = prepared->pipeline = RID();
+			prepared->discard();
 			p_pass.bytecode.clear();
 			p_pass.variant = String();
 			p_pass.inputs = p_inputs;
 			p_pass.bindings = keep(make_bindings(p_pass.shader, p_inputs));
 			return p_pass.bindings.is_valid();
 		}
-		lighting_build.discard();
+		prepared->discard();
 	}
 	p_pass.shader = keep(rd->shader_create_from_bytecode(p_pass.bytecode));
 	p_pass.bytecode.clear();
@@ -2936,6 +2967,9 @@ void ClusterRendererRD::release() {
 	finish_archive();
 	startup_blas.clear();
 	lighting_build.discard();
+	for (ComputeBuild &job : static_builds) {
+		job.discard();
+	}
 	finish_reads();
 	for (const RaySlot &slot : ray_slots) {
 		if (slot.blas.is_valid()) {

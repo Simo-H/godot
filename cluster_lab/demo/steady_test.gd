@@ -19,11 +19,14 @@ func start():
 	valid = cancelled.prepare_rigid_lighting(false, false)
 	var slot := cancelled.add_mesh(QuadMesh.new(), Transform3D.IDENTITY, Color.WHITE, Color.BLACK, 1.0)
 	valid = cancelled.set_virtual_texture(slot, Image.create_empty(257, 129, false, Image.FORMAT_RGBA8), 32) and valid
+	valid = cancelled.prepare_static_shaders() and valid
+	valid = cancelled.prepare_static_shaders() and valid
 	cancelled.release()
 	valid = cancelled.prepare_rigid_lighting(false, false) and valid
 	cancelled.release()
 	# Cancel after BLAS submission but before TLAS creation. Retry
 	# with the same renderer and verify its first frame below.
+	valid = gpu.prepare_static_shaders() and valid
 	for phase in 6:
 		if gpu.initialize_step(Vector2i(160, 90)) != 0:
 			valid = false
