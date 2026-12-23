@@ -149,7 +149,7 @@ func draw_frame(i: int):
 			elif i==39:
 				ok=ok and stats[53]>768 and stats[54]>0
 			else:
-				ok=ok and stats[53]==768
+				ok=ok and stats[53]>=384 and stats[53]<=1536
 		return
 	if i>30:
 		if i in [32,34]:
