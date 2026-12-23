@@ -2082,7 +2082,10 @@ R"glsl(
 		}
 		Material source=mat[uint(s.p[0].w)];
 		bool streamed=(v.base_pages&1u)!=0u && (source.tex.w!=0u || source.maps[0].y!=0u || source.maps[1].y!=0u);
-		bool valid=extra || (v.frame>0u && (i<v.clusters || (!streamed && read_card(i,start,prev).a>0.)));
+		// Edited materials cannot inherit a previous chart, even on a
+		// non-selected phase. The optional second bounce reads the new bank.
+		bool edited=source.emission.w==float(1u+(v.frame&0xffffffu));
+		bool valid=extra || (!edited && v.frame>0u && (i<v.clusters || (!streamed && read_card(i,start,prev).a>0.)));
 		if (valid && !selected) {
 			for(uint j=lane;j<side*side;j+=step_size) write_card(i,start+j,slot,read_card(i,start+j,prev));
 			return;

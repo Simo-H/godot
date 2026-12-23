@@ -239,7 +239,9 @@ void ClusterRendererRD::set_material(int p_id, Color p_color, Color p_emission, 
 	ERR_FAIL_INDEX(p_id, materials.size());
 	MaterialData &m = materials.write[p_id];
 	m.color = F4(Vector3(p_color.r, p_color.g, p_color.b), CLAMP(p_roughness, 0.0f, 1.0f));
-	m.emission = F4(Vector3(p_emission.r, p_emission.g, p_emission.b), 0);
+	// Before textured() replaces W with occlusion, use it as the exact
+	// 24-bit frame stamp of an edit. Zero means no runtime edit.
+	m.emission = F4(Vector3(p_emission.r, p_emission.g, p_emission.b), ready ? float(1u + (frame & 0xffffffu)) : 0.0f);
 	if (ready) {
 		RD::get_singleton()->buffer_update(material_buffer, p_id * sizeof(m), sizeof(m), &m);
 	}
@@ -401,6 +403,7 @@ void ClusterRendererRD::set_surface(int p_id, float p_metallic, float p_specular
 	MaterialData &m = materials.write[p_id];
 	m.pbr = F4(Vector3(CLAMP(p_metallic, 0.0f, 1.0f), CLAMP(p_specular, 0.0f, 1.0f), CLAMP(p_clearcoat, 0.0f, 1.0f)), CLAMP(p_normal_scale, -4.0f, 4.0f));
 	if (ready) {
+		m.emission.w = float(1u + (frame & 0xffffffu));
 		RD::get_singleton()->buffer_update(material_buffer, p_id * sizeof(m), sizeof(m), &m);
 	}
 }
