@@ -206,14 +206,14 @@ class ClusterRendererRD : public RefCounted {
 	}
 	HashMap<int, String> ray_shaders;
 	uint32_t shadow_capacity = 4096;
-	uint32_t map_ids[8] = {};
-	uint32_t last_maps[8] = {};
+	uint32_t map_ids[32] = {};
+	uint32_t last_maps[32] = {};
 	Vector<uint8_t> ray_only, full_detail;
 	uint32_t extra_triangles = 0, sun_index = 0;
 	RID shadow_dispatch, shadow_table, shadow_pool, probes, shadow_changes, world_probes;
 	Vector<AABB> caster_bounds;
-	Vector3 shadow_eye, shadow_direction[8];
-	F4 shadow_positions[8] = {};
+	Vector3 shadow_eye, shadow_direction[32];
+	F4 shadow_positions[32] = {};
 	uint32_t animated_copies = 0;
 	Vector<F4> posed_bounds;
 	uint32_t previous_suns = 0;
@@ -223,7 +223,7 @@ class ClusterRendererRD : public RefCounted {
 	bool shadow_valid = false;
 	F4 shadow_updates[65];
 	uint32_t dirty_count = 0;
-	RID motion, hdr, scene_fb, scene_color, scene_depth, scene_velocity;
+	RID motion, hdr, primary_fb, scene_fb, scene_color, scene_depth, scene_velocity;
 	uint32_t draws = 0, map_uploads[2] = {};
 	Vector<int> tile_channels;
 	bool add_virtual(int p_id, int p_channel, const Ref<Image> &p_image, int p_slots, F4 *r_descriptor = nullptr);
@@ -267,6 +267,10 @@ class ClusterRendererRD : public RefCounted {
 	Vector<int> vertex_counts;
 	RID light_buffer;
 	Vector<Light> lights;
+	// First N registered rigid surfaces own depth and motion. Subsequent
+	// surfaces receive indirect lighting over their Forward+ materials.
+	int primary_count = 0;
+	PackedColorArray scene_sky;
 	Vector<Triangle> leaves, proxies;
 	Vector<Cluster> pages;
 	Vector<MaterialData> materials;
@@ -296,6 +300,7 @@ class ClusterRendererRD : public RefCounted {
 		int id = 0;
 		Transform3D origin, delta;
 		bool visible = true;
+		int copy = -1;
 	};
 	Vector<RigidWatch> rigid_watch;
 	Vector<ObjectID> texture_ids;
@@ -404,6 +409,7 @@ public:
 	bool set_skin(int p_id, const PackedInt32Array &p_indices, const PackedFloat32Array &p_weights, int p_bones);
 	bool load_archive(const String &p_path);
 	bool save_archive(const String &p_path);
+	void watch_scene_source(int p_id, Object *p_node, int p_copy, Transform3D p_origin);
 	void watch_rigid_instance(int p_id, Object *p_node, Transform3D p_origin, Transform3D p_delta);
 	void poll_rigid_instances(uint32_t p_mask, Dictionary p_poses, Dictionary p_visibility);
 	bool prepare_static_shaders();
@@ -417,6 +423,7 @@ public:
 	void set_instance_enabled(int p_id, bool p_enabled);
 	void set_instance_transform(int p_id, Transform3D p_transform);
 	void deform(int p_id, const PackedVector3Array &p_positions, const PackedVector3Array &p_normals);
+	bool configure_scene(const PackedColorArray &p_sky, int p_primary);
 	void set_lights(const Array &p_lights);
 	void set_surface(int p_id, float p_metallic, float p_specular, float p_clearcoat, float p_normal_scale);
 	void set_map(int p_id, int p_channel, const Ref<Image> &p_image);

@@ -267,8 +267,8 @@ layout(std430,binding=0) readonly buffer Table { uint directory[]; };
 layout(std430,binding=1) writeonly buffer Dispatch { uint args[]; };
 void main() {
 	uint total=0u, peak=0u, lights=1u;
-	for(uint j=0u;j<8u;j++) {
-		uint n=directory[1048576u+j];
+	for(uint j=0u;j<32u;j++) {
+		uint n=directory[4194304u+j];
 		total+=n;
 		peak=max(peak,n);
 		if(n!=0u) lights=j+1u;
@@ -812,6 +812,7 @@ void main() {
 	if(z<v.eye.z || z>=v.eye.w) discard;
 	gl_FragDepth=v.eye.z*(v.eye.w-z)/(z*(v.eye.w-v.eye.z));
 	color=imageLoad(hdr,p);
+	if(color.a==0.) discard;
 	speed=imageLoad(velocity,p).xy;
 }
 )glsl";
@@ -831,7 +832,9 @@ void main() {
 		ivec2 p=ivec2(sample_point);
 		float z=texelFetch(linear_depth,p,0).x;
 		if(d<=0. || z<v.eye.z || abs(scene_z-z)>max(0.002,0.0001*z)) discard;
-		color=vec4(imageLoad(hdr,p).rgb,0.);
+		vec4 sample_color=imageLoad(hdr,p);
+		if(sample_color.a>0.) discard;
+		color=sample_color;
 		return;
 	}
 	vec2 xy=(sample_point+(v.power.xy-1.)*size*0.5)*vec2(1.,-1.)/v.right.w;
@@ -852,7 +855,9 @@ void main() {
 		float depth=depths[k];
 		if(depth<=0. || abs(depth-z-dot(slope,delta))>max(0.002,0.35*z/v.right.w)) continue;
 		vec2 w=1.-abs(delta);
-		sum+=vec4(imageLoad(hdr,p).rgb,1.)*(w.x*w.y);
+		vec4 sample_color=imageLoad(hdr,p);
+		if(sample_color.a>0.) continue;
+		sum+=vec4(sample_color.rgb,1.)*(w.x*w.y);
 	}
 	if(sum.w<0.01) discard;
 	color=vec4(sum.rgb/sum.w,0.);
@@ -1349,6 +1354,18 @@ vec3 texel(Material m,ivec2 p,bool request_page) {
 		if(request_page) atomicOr(demand[id],primary_sample ? 2u : 1u);
 		uvec2 entry=tile[id];
 		uint c=entry.y;
+		// A missing close-up page may still have a resident parent. Keep
+		// requesting the child and prefer that parent to a flat tile mean.
+		uint level=m.tex.w&255u;
+		while(primary_sample && entry.x==0u && level>1u) {
+			uvec2 grid=(m.tex.yz+63u)/64u;
+			m.tex.x+=grid.x*grid.y;
+			m.tex.yz=max(m.tex.yz/2u,uvec2(1));
+			p=min(p/2,ivec2(m.tex.yz)-1);
+			id=m.tex.x+uint((p.y/64)*int((m.tex.y+63u)/64u)+p.x/64);
+			entry=tile[id];
+			level--;
+		}
 		if(entry.x!=0u) c=pixels[entry.x+uint((p.y%64)*64+p.x%64)];
 		vec3 value=unpackUnorm4x8(c).rgb;
 		return m.tex.w>=256u ? value : pow(value,vec3(2.2));
@@ -1370,6 +1387,7 @@ vec3 bilinear(Material m,vec2 uv) {
 void next_level(inout Material m) {
 	uvec2 tiles=(m.tex.yz+63u)/64u;
 	m.tex.x+=tiles.x*tiles.y;
+	m.tex.w--;
 	m.tex.yz=max(m.tex.yz/2u,uvec2(1));
 }
 vec3 sample_base(Material m,Triangle t,vec2 uv,float bias) {
@@ -1627,14 +1645,13 @@ R"glsl(
 const uint tiles_per_frame=/*POOL_SIZE*/;
 // Scratch follows the two page tables. Keep the first pool-sized list
 // per light, then interleave by request rank so no bank starves.
-const uint bank_counts=2u*524288u;
-const uint bank_keys=bank_counts+8u;
+const uint bank_counts=2u*2097152u;
+const uint bank_keys=bank_counts+32u;
 const uint depth_offset=tiles_per_frame*2u;
 const uint pool_stride=tiles_per_frame*258u;
 uint bank=0u;
 uint sun_id() {
-	if(bank<4u) return (v.sun>>(8u*bank))&255u;
-	return uint(lights[0].direction[bank-4u]);
+	return uint(lights[33u+bank/4u].direction[bank%4u]);
 }
 mat3 sun_axes() {
 	vec3 z=-lights[sun_id()].direction.xyz;
@@ -1649,7 +1666,7 @@ vec3 grid_origin(vec3 eye,float scale) {
 	vec3 o=transpose(sun_axes())*eye;
 	return vec3(floor(o.xy*scale/16.),round(o.z/32.)*32.);
 }
-uint table_base() { return (v.frame&1u)*524288u; }
+uint table_base() { return (v.frame&1u)*2097152u; }
 uint pool_base() { return (v.frame&1u)*pool_stride; }
 uint page_of(ivec2 tex,uint level) { return bank*65536u+level*16384u+uint(tex.y/16)*128u+uint(tex.x/16); }
 // Local maps store radial distance on a folded octahedron. Both hemispheres
@@ -1690,7 +1707,7 @@ uint previous_page(uint key) {
 	if(changes[0].w<0.) return 0u;
 	bank=key>>16u;
 	if(lights[sun_id()].power.w!=1.) {
-		uint old_slot=directory[524288u-table_base()+key];
+		uint old_slot=directory[2097152u-table_base()+key];
 		if(old_slot==0u || old_slot>tiles_per_frame) return 0u;
 		// Octahedral decode has slope <= 3 including normalization. Bound
 		// the half-diagonal of a 16x16 tile by 3*sqrt(2)*8/256 radians.
@@ -1711,7 +1728,7 @@ uint previous_page(uint key) {
 	vec2 page=vec2(key%128u,(key/128u)%128u)+origin.xy;
 	vec2 prior=page-old.xy;
 	if(any(lessThan(prior,vec2(0))) || any(greaterThanEqual(prior,vec2(128)))) return 0u;
-	uint slot=directory[524288u-table_base()+bank*65536u+level*16384u+uint(prior.y)*128u+uint(prior.x)];
+	uint slot=directory[2097152u-table_base()+bank*65536u+level*16384u+uint(prior.y)*128u+uint(prior.x)];
 	if(slot==0u || slot>tiles_per_frame) return 0u;
 	vec2 center=(page-63.5)*16./scale;
 	for(int j=1;j<=int(changes[0].w);j++) {
@@ -1784,10 +1801,8 @@ float penumbra(vec2 uv,vec3 s,vec3 normal,float scale,uint level,float tangent) 
 }
 float shadowed(int light,vec3 p,vec3 n,vec3 d,float dist) {
 	if(v.sun!=0u && light>0) {
-		for(bank=0u;bank<8u;bank++) {
-			if(sun_id()==0u || sun_id()==uint(light)) break;
-		}
-		if(bank>=8u || sun_id()==0u) return visibility_blocked(p+n*0.008,d,dist-0.005)?1.:0.;
+		bank=uint(lights[33+(light-1)/4].power[(light-1)%4])-1u;
+		if(bank>=32u) return visibility_blocked(p+n*0.008,d,dist-0.005)?1.:0.;
 		if(lights[light].power.w!=1.) {
 			vec2 uv=local_uv(-d)-0.5;
 			vec2 f=fract(uv);
@@ -1928,8 +1943,13 @@ void write_card(uint face,uint index,uint bank,vec4 value) {
 	if(face<v.clusters) cache[bank+index]=value;
 	else cards[index*2u+uint(bank!=0u)]=value;
 }
-vec3 lookup(int hit,uint slot) {
-	if(hit<0) return vec3(0.07,0.09,0.14);
+vec3 lookup(int hit,uint slot,vec3 direction) {
+	if(hit<0) {
+		if(lights[0].position.y==0.) return vec3(0.07,0.09,0.14);
+		float u=fract(atan(-direction.x,-direction.z)*0.159154943+1.);
+		float vsky=acos(clamp(direction.y,-1.,1.))*0.318309886;
+		return lights[41+min(15,int(16.*vsky))*32+min(31,int(32.*u))].power.rgb;
+	}
 	Triangle t=ray_face(uint(hit));
 	vec2 bary=hit_bary;
 	if(uint(hit)>=0x800000u) {
@@ -1985,7 +2005,7 @@ void update_world(uint i,uint slot) {
 		float second=0.;
 		for(int j=0;j<6;j++) {
 			vec3 dir=diffuse_sample(axis,id*6u+uint(k),uint(j),6.);
-			vec3 sample_light=lookup(trace_ray(anchor,dir,1000.),slot);
+			vec3 sample_light=lookup(trace_ray(anchor,dir,1000.),slot,dir);
 			energy+=sample_light;
 			second+=dot(sample_light,sample_light);
 		}
@@ -2053,7 +2073,7 @@ void main() {
 		uint light=gl_WorkGroupID.y, rank=gl_GlobalInvocationID.x;
 		if(rank>=directory[bank_counts+light]) return;
 		uint idx=0u;
-		for(uint j=0u;j<8u;j++) idx+=min(directory[bank_counts+j],rank+uint(j<light));
+		for(uint j=0u;j<32u;j++) idx+=min(directory[bank_counts+j],rank+uint(j<light));
 		if(idx<tiles_per_frame) {
 			uint key=directory[bank_keys+light*tiles_per_frame+rank];
 			physical[pool_base()+idx]=key;
@@ -2079,7 +2099,7 @@ void main() {
 		}
 		if(i<uint(dims.x*dims.y)) {
 			vec4 g=imageLoad(visibility,ivec2(i%uint(dims.x),i/uint(dims.x)));
-			if(g.w>0.) for(bank=0u;bank<8u;bank++) {
+			if(g.w>0.) for(bank=0u;bank<32u;bank++) {
 				if(sun_id()==0u) break;
 				request_shadow(g.xyz);
 			}
@@ -2158,7 +2178,7 @@ R"glsl(
 				uint parity=((v.frame/max(cohort,4u))^(j>>2u))&1u;
 				uint sample_id=extra ? 2u*(j&3u)+parity : j;
 				vec3 d=diffuse_sample(n,(start+cell)^(extra?0x9e3779b9u:0u),sample_id,8.);
-				vec3 sample_light=lookup(trace_ray(p+n*0.008,d,1000.0),prev);
+				vec3 sample_light=lookup(trace_ray(p+n*0.008,d,1000.0),prev,d);
 				bounce+=sample_light;
 				if(extra && j<4u) {
 					float l=dot(sample_light,vec3(0.2126,0.7152,0.0722));
@@ -2212,7 +2232,7 @@ R"glsl(
 			// Complete each eight-ray stratum before the variance decision.
 			vec3 dir=diffuse_sample(n,4u*i+uint(j/8),uint(j%8),8.);
 			int hit=trace_ray(g.xyz+plane*0.012,dir,1000.);
-			vec3 sample_light=lookup(hit,slot);
+			vec3 sample_light=lookup(hit,slot,dir);
 			float l=dot(sample_light,vec3(.2126,.7152,.0722));
 			mean+=l; square+=l*l;
 			energy+=sample_light;
@@ -2309,14 +2329,15 @@ R"glsl(
 			vec3 d=diffuse_sample(n,hsh,uint(k),float(strata));
 			int h=trace_ray(o,d,1000.0);
 			if(h>=0) record_stat(6,1u);
-			gi+=lookup(h,slot);
+			gi+=lookup(h,slot,d);
 		}
 		imageStore(diffuse,pixel,vec4(gi/float(strata),gi_tag(n,false)));
 		return;
 	}
 #endif
 #ifndef PROBE_PASS
-	vec3 color=(uint(v.light.w)&4096u)!=0u ? vec3(0) : direct_light(p,n,m,view);
+	bool overlay_only=(uint(v.light.w)&4096u)!=0u && s.p[0].w>=lights[0].position.x;
+	vec3 color=overlay_only ? vec3(0) : direct_light(p,n,m,view);
 	if(v.mode!=2u) {
 		// Reject neighbors off the local plane to preserve silhouette edges.
 		vec3 gi=vec3(0);
@@ -2446,7 +2467,7 @@ R"glsl(
 			glass_path=false;
 			uint mirror_instance=hit_instance;
 			if(reflected>=0) record_stat(7,1u);
-			spec=lookup(reflected,slot);
+			spec=lookup(reflected,slot,direction);
 			if(reflected>=0) {
 				Triangle hit_surface=ray_face(uint(reflected));
 				Material hit_material=mat[hit_instance];
@@ -2469,7 +2490,7 @@ R"glsl(
 				int other_hit=query_hit(o,other_dir,1000.,distance_to_hit);
 				glass_path=false;
 				if(!/*GLASS*/ || other_hit<0 || uint(mask_data[hit_instance])==0u || mask_data[uint(mask_data[hit_instance])+4u]==0.) {
-					vec3 other=lookup(other_hit,slot);
+					vec3 other=lookup(other_hit,slot,other_dir);
 					spec=mix(spec,other,0.5*smoothstep(0.12,0.45,rough));
 				}
 			}
@@ -2523,7 +2544,7 @@ R"glsl(
 			color=imageLoad(diffuse,pixel).a>0. ? vec3(0,1,0) : vec3(1,0,0);
 		}
 	}
-	imageStore(hdr,pixel,vec4(color,1));
+	imageStore(hdr,pixel,vec4(color,overlay_only?0.:1.));
 	if((uint(v.light.w)&16384u)==0u) imageStore(result,pixel,vec4(pow(color/(1.0+color),vec3(1.0/2.2)),1));
 #endif
 #endif
