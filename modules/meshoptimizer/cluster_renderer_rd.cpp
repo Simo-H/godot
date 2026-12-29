@@ -331,7 +331,14 @@ void ClusterRendererRD::poll_rigid_instances(uint32_t p_mask, Dictionary p_poses
 				visible_now = mm.is_valid() && mm->get_transform_format() == MultiMesh::TRANSFORM_3D &&
 						entry.copy < mm->get_instance_count() && (mm->get_visible_instance_count() < 0 || entry.copy < mm->get_visible_instance_count());
 				if (visible_now) {
-					current *= mm->get_instance_transform(entry.copy);
+					// Reading back a transform synchronizes the rendering server.
+					// Reuse the CPU pose until the resource changes or is replaced.
+					if (entry.source != mm->get_instance_id() || entry.revision != mm->get_transform_revision()) {
+						entry.source = mm->get_instance_id();
+						entry.revision = mm->get_transform_revision();
+						entry.local = mm->get_instance_transform(entry.copy);
+					}
+					current *= entry.local;
 				}
 			}
 		}

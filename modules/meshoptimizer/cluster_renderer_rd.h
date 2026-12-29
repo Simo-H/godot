@@ -301,6 +301,9 @@ class ClusterRendererRD : public RefCounted {
 		Transform3D origin, delta;
 		bool visible = true;
 		int copy = -1;
+		ObjectID source;
+		uint64_t revision = 0;
+		Transform3D local;
 	};
 	Vector<RigidWatch> rigid_watch;
 	Vector<ObjectID> texture_ids;
