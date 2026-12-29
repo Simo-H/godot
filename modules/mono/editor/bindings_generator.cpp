@@ -2881,6 +2881,7 @@ Error BindingsGenerator::_generate_cs_method(const BindingsGenerator::TypeInterf
 
 	String arguments_sig;
 	StringBuilder cs_in_statements;
+	StringBuilder cs_keep_alive;
 	bool cs_in_expr_is_unsafe = false;
 
 	String icall_params = method_bind_field;
@@ -2961,7 +2962,14 @@ Error BindingsGenerator::_generate_cs_method(const BindingsGenerator::TypeInterf
 
 		icall_params += ", ";
 
-		if (iarg.default_argument.size() && iarg.def_param_mode != ArgumentInterface::CONSTANT && !use_span_for_arg) {
+		const bool use_default_local = iarg.default_argument.size() && iarg.def_param_mode != ArgumentInterface::CONSTANT && !use_span_for_arg;
+		if (arg_type->c_type == "godot_array" || arg_type->c_type == "godot_dictionary") {
+			// NativeValue borrows the collection's storage. The JIT can otherwise
+			// finalize the wrapper while native code is still reading that copy.
+			// Keep the actual owner, including any generated null fallback.
+			cs_keep_alive << INDENT2 "global::System.GC.KeepAlive(" << iarg.name << (use_default_local ? "OrDefVal" : "") << ");\n";
+		}
+		if (use_default_local) {
 			// The default value of an argument must be constant. Otherwise we make it Nullable and do the following:
 			// Type arg_in = arg.HasValue ? arg.Value : <non-const default value>;
 			String arg_or_defval_local = iarg.name;
@@ -3152,6 +3160,7 @@ Error BindingsGenerator::_generate_cs_method(const BindingsGenerator::TypeInterf
 			p_output.append("\n");
 		}
 
+		p_output.append(cs_keep_alive.as_string());
 		if (!p_itype.is_singleton && !p_imethod.is_static) {
 			p_output << INDENT2 "global::System.GC.KeepAlive(this);\n";
 		}
@@ -4999,7 +5008,7 @@ void BindingsGenerator::_populate_builtin_type_interfaces() {
 	itype.proxy_name = itype.name;
 	itype.type_parameter_count = 1;
 	itype.cs_type = BINDINGS_NAMESPACE_COLLECTIONS "." + itype.proxy_name;
-	itype.cs_in_expr = "(%1)(%0 ?? new()).NativeValue";
+	itype.cs_in_expr = "(%1)(%0 ?" "?= new()).NativeValue";
 	itype.c_out = "%5%4 %0.CreateTakingOwnershipOfDisposableValue(%1);\n";
 	itype.c_arg_in = "&%s";
 	itype.c_type = "godot_array";
@@ -5026,7 +5035,7 @@ void BindingsGenerator::_populate_builtin_type_interfaces() {
 	itype.proxy_name = itype.name;
 	itype.type_parameter_count = 2;
 	itype.cs_type = BINDINGS_NAMESPACE_COLLECTIONS "." + itype.proxy_name;
-	itype.cs_in_expr = "(%1)(%0 ?? new()).NativeValue";
+	itype.cs_in_expr = "(%1)(%0 ?" "?= new()).NativeValue";
 	itype.c_out = "%5%4 %0.CreateTakingOwnershipOfDisposableValue(%1);\n";
 	itype.c_arg_in = "&%s";
 	itype.c_type = "godot_dictionary";

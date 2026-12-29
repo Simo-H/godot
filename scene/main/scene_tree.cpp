@@ -854,6 +854,11 @@ void SceneTree::process_tweens(double p_delta, bool p_physics) {
 }
 
 void SceneTree::finalize() {
+	// The last iteration may have queued a draw even when it requested
+	// exit. Finish that draw before deleting nodes used by render callbacks.
+	if (OS::get_singleton()->is_separate_thread_rendering_enabled() && RenderingServer::get_singleton()) {
+		RenderingServer::get_singleton()->sync();
+	}
 	_flush_delete_queue();
 
 	_flush_ugc();
@@ -1219,6 +1224,11 @@ void SceneTree::_process_group(ProcessGroup *p_group, bool p_physics) {
 	uint32_t node_count = nodes_copy.size();
 	Node **nodes_ptr = (Node **)nodes_copy.ptr(); // Force cast, pointer will not change.
 
+	// Per-node clock reads are deliberately separate from normal pacing traces.
+	static const bool trace_nodes = OS::get_singleton()->get_environment("GODOT_TRACE_SLOW_NODES") == "1";
+	const bool time_group = trace_nodes && Thread::is_main_thread();
+	ObjectID slowest;
+	uint64_t longest = 0;
 	for (uint32_t i = 0; i < node_count; i++) {
 		Node *n = nodes_ptr[i];
 		if (nodes_removed_on_group_call.has(n)) {
@@ -1231,6 +1241,8 @@ void SceneTree::_process_group(ProcessGroup *p_group, bool p_physics) {
 			continue;
 		}
 
+		const ObjectID id = time_group ? n->get_instance_id() : ObjectID();
+		const uint64_t begin = time_group ? OS::get_singleton()->get_ticks_usec() : 0;
 		if (p_physics) {
 			if (n->is_physics_processing_internal()) {
 				n->notification(Node::NOTIFICATION_INTERNAL_PHYSICS_PROCESS);
@@ -1246,6 +1258,21 @@ void SceneTree::_process_group(ProcessGroup *p_group, bool p_physics) {
 				n->notification(Node::NOTIFICATION_PROCESS);
 			}
 		}
+		if (time_group) {
+			const uint64_t elapsed = OS::get_singleton()->get_ticks_usec() - begin;
+			if (elapsed > longest) {
+				longest = elapsed;
+				slowest = id;
+			}
+		}
+	}
+
+	if (longest >= 3000) {
+		// Notifications can free the original node or remove it from the tree.
+		Node *node = Object::cast_to<Node>(ObjectDB::get_instance(slowest));
+		const String path = node && node->is_inside_tree() ? String(node->get_path()) : String("<removed>");
+		print_line(vformat("Node spike tick=%d physics=%d duration_us=%d path=%s", Engine::get_singleton()->get_physics_frames(), int(p_physics), longest, path));
+
 	}
 
 	p_group->call_queue.flush(); // Flush messages also after processing (for potential deferred calls).

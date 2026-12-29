@@ -4,6 +4,7 @@ var layer := Node3D.new()
 var panel := MeshInstance3D.new()
 var frame := 0
 var ok := true
+var vector_mix := "--vector" in OS.get_cmdline_user_args()
 
 func _ready():
 	var camera := Camera3D.new()
@@ -28,8 +29,13 @@ func _ready():
 	graph.add_node(stage,function,Vector2(200,500),5)
 	var mix_colors := VisualShaderNodeMix.new()
 	mix_colors.op_type=VisualShaderNodeMix.OP_TYPE_VECTOR_3D_SCALAR
+	if vector_mix:
+		mix_colors.op_type=VisualShaderNodeMix.OP_TYPE_VECTOR_3D
+		mix_colors.set_input_port_default_value(2,Vector3(0,0,1))
 	graph.add_node(stage,mix_colors,Vector2(440,100),6)
 	for edge in [[2,6,0],[3,6,1],[4,5,0],[5,6,2],[6,0,5]]:
+		if vector_mix and edge[1]==6 and edge[2]==2:
+			continue
 		ok=graph.connect_nodes(stage,edge[0],0,edge[1],edge[2])==OK and ok
 	material.shader=graph
 	material.set_shader_parameter("amount",0.0)
@@ -48,7 +54,11 @@ func _process(_delta):
 	var color := image.get_pixel(image.get_width()/2,image.get_height()/2)
 	var native: bool = layer.has_method("is_native") and layer.call("is_native")
 	print("frame=",frame," color=",color," native=",native)
-	ok=ok and native and panel.layers==0 and (color.b-color.r if frame==24 else color.r-color.b)>0.4
+	ok=ok and native and panel.layers==0
+	if vector_mix:
+		ok=ok and min(color.r,color.b)-color.g>0.4
+	else:
+		ok=ok and (color.b-color.r if frame==24 else color.r-color.b)>0.4
 	material.set_shader_parameter("amount",1.0 if frame==12 else 0.0)
 	if frame==36:
 		print("GRAPH PASS" if ok else "GRAPH FAIL")

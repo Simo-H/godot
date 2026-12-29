@@ -3,9 +3,27 @@
 namespace ClusterShaders {
 static const char *common = R"glsl(
 #version 460
+vec2 fold_oct(vec2 v) {
+	return (1.-abs(v.yx))*mix(vec2(-1.),vec2(1.),greaterThanEqual(v,vec2(0)));
+}
+// Signed, nonzero integers through 1024 round-trip exactly in RGBA16F.
+// The sign selects the probe filter and the magnitude holds a 5+5 bit normal.
+float gi_tag(vec3 n,bool probe) {
+	n/=max(dot(abs(n),vec3(1)),1.e-7);
+	uvec2 xy=uvec2(round(clamp((n.z<0.?fold_oct(n.xy):n.xy)*15.5+15.5,0.,31.)));
+	float tag=float(1u+xy.x+(xy.y<<5u));
+	return probe ? tag : -tag;
+}
+vec3 gi_normal(uint code) {
+	vec2 xy=vec2(code&31u,(code>>5u)&31u)/15.5-1.;
+	vec3 n=vec3(xy,1.-abs(xy.x)-abs(xy.y));
+	if(n.z<0.) n.xy=fold_oct(n.xy);
+	return normalize(n);
+}
+uint gi_code(float tag) { return uint(abs(tag))-1u; }
 uint block_pixel(uint block_id, uint lane_id, ivec2 extent) {
 	// Each complete workgroup shades one 8x8 tile. Odd sizes retain
-	// linear groups so the indirect X count stays within 65535.
+	// linear groups so partial tiles need no extra storage.
 	if(((extent.x|extent.y)&7)!=0) return block_id*64u+lane_id;
 	uint stride=uint(extent.x)/8u;
 	return (block_id/stride*8u+lane_id/8u)*uint(extent.x)+(block_id%stride)*8u+lane_id%8u;
@@ -53,15 +71,34 @@ static const char *reduce = R"glsl(
 layout(local_size_x=64) in;
 layout(binding=0,rgba32f) uniform readonly image2D visibility;
 layout(std430,binding=1) buffer Hierarchy { float farthest[]; };
+layout(std430,binding=2) readonly buffer Candidates { uint count; } pending;
+layout(std430,binding=3) writeonly buffer OcclusionDispatch { uint x,y,z; } dispatch_size;
 void main() {
+	// No second-pass candidates means no consumer of any pyramid level.
+	// Still retire last frame's indirect dispatch before returning.
+	if(pending.count==0u) {
+		if(v.mode==0u && gl_GlobalInvocationID.x==0u && gl_GlobalInvocationID.y==0u) {
+			dispatch_size.x=0u;
+			dispatch_size.y=1u;
+			dispatch_size.z=1u;
+		}
+		return;
+	}
 	int side=4<<int(v.mode);
 	ivec2 size=imageSize(visibility);
 	ivec2 grid=(size+side-1)/side;
-	int i=int(gl_GlobalInvocationID.x);
+	int i=int(gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*gl_NumWorkGroups.x*64u);
 	if (i>=grid.x*grid.y) return;
 	ivec2 tile=ivec2(i%grid.x,i/grid.x);
 	float depth=0.0;
 	if(v.mode==0u) {
+		// Publish the compact second pass alongside depth reduction.
+		if(i==0) {
+			uint rows=max(1u,(pending.count+65534u)/65535u);
+			dispatch_size.x=(pending.count+rows-1u)/rows;
+			dispatch_size.y=rows;
+			dispatch_size.z=1u;
+		}
 		for(int y=0;y<4;y++) for(int x=0;x<4;x++) {
 			ivec2 p=tile*4+ivec2(x,y);
 			if(any(greaterThanEqual(p,size))) continue;
@@ -92,11 +129,12 @@ layout(std430,binding=1) buffer Draw { uint args[]; };
 layout(std430,binding=2) writeonly buffer Visible { uint ids[]; };
 layout(std430,binding=3) readonly buffer Objects { Material obj[]; };
 layout(std430,binding=4) readonly buffer Geometry { Triangle tri[]; };
-layout(std430,binding=5) writeonly buffer Feedback { uint wants[]; };
+layout(std430,binding=5) buffer Feedback { uint wants[]; };
 layout(std430,binding=6) readonly buffer Hierarchy { float farthest[]; };
 layout(std430,binding=7) writeonly buffer Micro { uint tiny[]; };
 layout(std430,binding=8) buffer Tessellation { uint generated[]; };
 layout(std430,binding=9) buffer MicroDispatch { uint micro_groups; };
+layout(std430,binding=10) buffer Candidates { uint count; uint ids[]; } pending;
 bool refine(Page p) {
 	float scale=obj[p.material].axis[0].w;
 	float near_z=max(0.01,camera(world_pos(obj[p.material],p.sphere.xyz)).z-p.sphere.w*scale);
@@ -132,6 +170,10 @@ bool small(uint id,Material instance_data) {
 shared uint draw_page;
 void main() {
 	uint id=gl_WorkGroupID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x;
+	if(v.mode==11u) {
+		if(id>=pending.count) return;
+		id=pending.ids[id];
+	}
 	if(id>=v.clusters) return;
 	uint lane=gl_LocalInvocationID.x;
 	Page page=pages[id];
@@ -140,8 +182,8 @@ void main() {
 	if(id>=v.base_pages && page.error<0.) {
 		uint address=page.first*8u;
 		uint count=generated[address];
-		if(lane==0u && v.mode==10u) generated[address+3u]=0u;
-		if(lane==0u && v.mode==10u && page.count>0u && instance_data.axis[1].w<=-2. && instance_data.axis[1].w!=-3.) {
+		if(lane==0u && v.mode!=11u) generated[address+3u]=0u;
+		if(lane==0u && v.mode!=11u && page.count>0u && instance_data.axis[1].w<=-2. && instance_data.axis[1].w!=-3.) {
 			float scale=instance_data.axis[0].w;
 			float distance_to_eye=length(world_pos(instance_data,page.sphere.xyz)-v.eye.xyz);
 			float demand=-page.error*scale*v.eye.w/max(0.01,distance_to_eye-page.sphere.w*scale);
@@ -161,23 +203,29 @@ void main() {
 		draw_page=0u;
 		vec3 local=camera(world_pos(instance_data,page.sphere.xyz));
 		float r=page.sphere.w*instance_data.axis[0].w;
-		vec2 slope=screen_size()*(0.5/v.eye.w);
-		bool inside=local.z+r>=0.05 && all(lessThanEqual(abs(local.xy),local.z*slope+r*sqrt(1.0+slope*slope)));
-		// Sparse overlays submit a single list. Depth testing resolves
-		// occlusion without a separate occluder pass or hierarchy.
-		bool big=v.mode==12u || r>0.36*local.z;
-		if(inside && ((v.mode!=11u)==big)) {
-			bool needed=true;
-			for(int a=page.parent;a>=0;a=pages[a].parent) {
-				if(!refine(pages[a])) { needed=false; break; }
-			}
-			if(needed && !big && hidden(local,r)) {
+		bool needed=true;
+		if(v.mode==11u) {
+			// The first pass has already checked frustum and ancestor LOD.
+			if(hidden(local,r)) {
 				atomicAdd(args[8],1u);
 				needed=false;
 			}
-			if(needed && refine(page)) {
-				wants[page.left]=1u;
-				wants[page.right]=1u;
+		} else {
+			vec2 slope=screen_size()*(0.5/v.eye.w);
+			needed=local.z+r>=0.05 && all(lessThanEqual(abs(local.xy),local.z*slope+r*sqrt(1.0+slope*slope)));
+			for(int a=page.parent;needed && a>=0;a=pages[a].parent) {
+				if(!refine(pages[a])) needed=false;
+			}
+			if(needed && v.mode==10u && r<=0.36*local.z) {
+				pending.ids[atomicAdd(pending.count,1u)]=id;
+				needed=false;
+			}
+		}
+		if(needed) {
+			if(refine(page)) {
+				// Siblings are always resident together. Other groups may
+				// concurrently request different pairs in the same word.
+				atomicOr(wants[page.left>>5u],1u<<(page.left&31u));
 				if(!available(page)) atomicAdd(args[11],2u);
 				else needed=false;
 			}
@@ -211,6 +259,63 @@ void main() {
 }
 )glsl";
 
+// Turn this frame's per-light demand into three indirect dispatches.
+// Keep the command buffer separate from the SSBOs used during shading.
+static const char *shadow_plan = R"glsl(
+layout(local_size_x=1) in;
+layout(std430,binding=0) readonly buffer Table { uint directory[]; };
+layout(std430,binding=1) writeonly buffer Dispatch { uint args[]; };
+void main() {
+	uint total=0u, peak=0u, lights=1u;
+	for(uint j=0u;j<32u;j++) {
+		uint n=directory[4194304u+j];
+		total+=n;
+		peak=max(peak,n);
+		if(n!=0u) lights=j+1u;
+	}
+	uint pages=min(total,v.surfaces);
+	args[0]=(min(peak,v.surfaces)+63u)/64u;
+	args[1]=lights;
+	args[2]=1u;
+	args[3]=(pages+63u)/64u;
+	args[4]=1u;
+	args[5]=1u;
+	// Four 64-lane groups per 16x16 page. Use 2 or 4 rows when
+	// needed so X fits Vulkan's minimum guaranteed dispatch limit.
+	uint rows=pages>32767u?4u:(pages>16383u?2u:1u);
+	args[6]=pages*4u/rows;
+	args[7]=rows;
+	args[8]=1u;
+}
+)glsl";
+
+// Compact both newly covered and retiring tiles. A tile absent for two
+// consecutive views needs neither a visibility read nor a depth clear.
+static const char *resolve_plan = R"glsl(
+layout(local_size_x=64) in;
+layout(std430,binding=0) buffer Coverage { uint activity[]; };
+layout(std430,binding=1) buffer Dispatch { uint columns, rows, depth; };
+shared uint count;
+shared uint base;
+void main() {
+	uint tile=gl_GlobalInvocationID.x;
+	if(gl_LocalInvocationIndex==0u) count=0u;
+	barrier();
+	bool emit=tile<v.surfaces && activity[tile]!=0u;
+	uint offset=0u;
+	if(emit) offset=atomicAdd(count,1u);
+	barrier();
+	if(count==0u) return;
+	if(gl_LocalInvocationIndex==0u) {
+		base=atomicAdd(activity[v.surfaces],count);
+		// Allocate only the additional columns required by this batch.
+		atomicAdd(columns,(base+count+rows-1u)/rows-(base+rows-1u)/rows);
+	}
+	barrier();
+	if(emit) activity[v.surfaces+1u+base+offset]=tile;
+}
+)glsl";
+
 static const char *micro = R"glsl(
 layout(local_size_x=64) in;
 layout(std430,binding=0) readonly buffer Geometry { Triangle tri[]; };
@@ -228,17 +333,42 @@ layout(std430,binding=7) buffer Dispatch { uint groups_x, groups_y, groups_z, pr
 layout(std430,binding=8) buffer Blocks { uint blocks[]; };
 layout(binding=9,rgba8) uniform writeonly image2D background;
 layout(std430,binding=10) writeonly buffer ProbeValidity { vec4 probe_data[]; };
+layout(std430,binding=11) buffer TileCoverage { uint activity[]; };
 shared uint covered;
+shared uint touched;
 float edge(vec2 a,vec2 b) { return a.x*b.y-a.y*b.x; }
 void main() {
-	uint i=gl_GlobalInvocationID.x;
+	uint group=gl_WorkGroupID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x;
+	uint i=group*64u+gl_LocalInvocationIndex;
 	ivec2 size=imageSize(visibility);
-	if(v.mode==2u) {
+	if(v.mode==2u || v.mode==3u) {
+		uint block_count=(uint(size.x*size.y)+63u)/64u;
+		if(v.mode==3u) {
+			if(group>=activity[block_count]) return;
+			group=activity[block_count+1u+group];
+		}
+		if(group>=block_count) return;
 		bool compact=(uint(v.light.w)&512u)!=0u;
 		if(compact) {
-			if(gl_LocalInvocationIndex==0u) covered=0u;
+			bool sparse=(uint(v.light.w)&65536u)!=0u;
+			if(gl_LocalInvocationIndex==0u) {
+				covered=0u;
+				// Bit 0 comes from either rasterizer. Bit 1 retires last
+				// view's depth and probe once when a tile leaves the view.
+				if(sparse) {
+					touched=activity[group];
+					activity[group]=(touched&1u)<<1u;
+				}
+			}
 			barrier();
-			i=block_pixel(gl_WorkGroupID.x,gl_LocalInvocationIndex,size);
+			i=block_pixel(group,gl_LocalInvocationIndex,size);
+			if(sparse && (touched&1u)==0u) {
+				if(touched!=0u || (uint(v.light.w)&131072u)!=0u) {
+					imageStore(linear_depth,ivec2(i%uint(size.x),i/uint(size.x)),vec4(0));
+					if(gl_LocalInvocationIndex==36u) probe_data[3u*group]=vec4(0);
+				}
+				return;
+			}
 		}
 		bool inside=i<uint(size.x*size.y);
 		ivec2 px=ivec2(int(i)%size.x,int(i)/size.x);
@@ -271,7 +401,7 @@ void main() {
 			// One lane per complete 8x8 tile owns the center. Invalidate
 			// empty probes so neighboring samples cannot reuse stale light.
 			if(gl_LocalInvocationIndex==36u && (uint(v.light.w)&16400u)==16400u && ((size.x|size.y)&7)==0) {
-				uint tile=gl_WorkGroupID.x;
+				uint tile=group;
 				if(z==0.) probe_data[3u*tile]=vec4(0);
 				else {
 					uint count=uint(size.x*size.y)/64u;
@@ -283,7 +413,16 @@ void main() {
 			if(z!=0.) atomicOr(covered,1u);
 			else if(inside && (uint(v.light.w)&16384u)==0u) imageStore(background,px,vec4(0.055,0.07,0.105,1));
 			barrier();
-			if(gl_LocalInvocationIndex==0u && covered!=0u) blocks[atomicAdd(groups_x,1u)]=gl_WorkGroupID.x;
+			if(gl_LocalInvocationIndex==0u && covered!=0u) {
+				if(groups_y==1u) blocks[atomicAdd(groups_x,1u)]=group;
+				else {
+					// One indirect column per four occupied blocks. Keep the
+					// exact count after the probe list to reject padded lanes.
+					uint idx=atomicAdd(blocks[2u*block_count+1u],1u);
+					blocks[idx]=group;
+					if((idx&3u)==0u) atomicAdd(groups_x,1u);
+				}
+			}
 		}
 		return;
 	}
@@ -306,6 +445,9 @@ void main() {
 		if(any(lessThan(weights,vec3(0)))) continue;
 		uint depth=floatBitsToUint(dot(weights,1.0/vec3(a.z,b.z,c.z)));
 		uint idx=uint(y*size.x+x);
+		if(v.mode==0u && (uint(v.light.w)&65536u)!=0u) {
+			atomicOr(activity[uint(y/8)*v.probe_width+uint(x/8)],1u);
+		}
 #ifdef PACKED_VISIBILITY
 		// Inverse depths are positive. High bits select nearest, low bits
 		// preserve the original highest-triangle-ID tie break at equal depth.
@@ -348,7 +490,15 @@ static const char *fragment = R"glsl(
 layout(location=0) in vec3 position;
 layout(location=1) flat in uint triangle;
 layout(location=0) out vec4 surface;
-void main() { surface = vec4(position,float(triangle+1u)); }
+layout(early_fragment_tests) in;
+layout(std430,binding=6) buffer TileCoverage { uint activity[]; };
+void main() {
+	if((uint(v.light.w)&65536u)!=0u) {
+		uvec2 tile=uvec2(gl_FragCoord.xy)/8u;
+		atomicOr(activity[tile.y*v.probe_width+tile.x],1u);
+	}
+	surface=vec4(position,float(triangle+1u));
+}
 )glsl";
 
 // Append only blocks containing changed actors. Keep indirect
@@ -662,6 +812,7 @@ void main() {
 	if(z<v.eye.z || z>=v.eye.w) discard;
 	gl_FragDepth=v.eye.z*(v.eye.w-z)/(z*(v.eye.w-v.eye.z));
 	color=imageLoad(hdr,p);
+	if(color.a==0.) discard;
 	speed=imageLoad(velocity,p).xy;
 }
 )glsl";
@@ -681,7 +832,9 @@ void main() {
 		ivec2 p=ivec2(sample_point);
 		float z=texelFetch(linear_depth,p,0).x;
 		if(d<=0. || z<v.eye.z || abs(scene_z-z)>max(0.002,0.0001*z)) discard;
-		color=vec4(imageLoad(hdr,p).rgb,0.);
+		vec4 sample_color=imageLoad(hdr,p);
+		if(sample_color.a>0.) discard;
+		color=sample_color;
 		return;
 	}
 	vec2 xy=(sample_point+(v.power.xy-1.)*size*0.5)*vec2(1.,-1.)/v.right.w;
@@ -702,7 +855,9 @@ void main() {
 		float depth=depths[k];
 		if(depth<=0. || abs(depth-z-dot(slope,delta))>max(0.002,0.35*z/v.right.w)) continue;
 		vec2 w=1.-abs(delta);
-		sum+=vec4(imageLoad(hdr,p).rgb,1.)*(w.x*w.y);
+		vec4 sample_color=imageLoad(hdr,p);
+		if(sample_color.a>0.) continue;
+		sum+=vec4(sample_color.rgb,1.)*(w.x*w.y);
 	}
 	if(sum.w<0.01) discard;
 	color=vec4(sum.rgb/sum.w,0.);
@@ -716,11 +871,12 @@ layout(binding=0,rgba32f) uniform readonly image2D visibility;
 layout(binding=1,rgba16f) uniform image2D diffuse;
 layout(std430,binding=2) buffer Positions { vec2 depth_key[]; };
 layout(std430,binding=3) buffer Samples { uvec2 samples[]; };
-uvec2 encode_sample(vec3 rgb,float age) {
-	return uvec2(packHalf2x16(rgb.rg),packHalf2x16(vec2(rgb.b,age)));
+uvec2 encode_sample(vec3 rgb,float age,uint normal_code) {
+	uint meta=(normal_code<<16u)|(uint(age)<<28u);
+	return uvec2(packHalf2x16(rgb.rg),packHalf2x16(vec2(rgb.b,0.))|meta);
 }
 vec4 decode_sample(uvec2 encoded) {
-	return vec4(unpackHalf2x16(encoded.x),unpackHalf2x16(encoded.y));
+	return vec4(unpackHalf2x16(encoded.x),unpackHalf2x16(encoded.y).x,float(encoded.y>>28u));
 }
 layout(std430,binding=4) readonly buffer Pages { Triangle pages[]; };
 layout(std430,binding=5) buffer Stats { uint counts[]; };
@@ -734,6 +890,14 @@ layout(std430,binding=9) readonly buffer Aliases { uvec2 refs[]; };
 layout(std430,binding=10) readonly buffer Posed { Triangle posed[]; };
 layout(std430,binding=11) readonly buffer LiveGeometry { Triangle live_faces[]; };
 layout(std430,binding=12) readonly buffer Blocks { uint blocks[]; };
+uint occupied_block(ivec2 size) {
+	uint group=gl_WorkGroupID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x;
+	if(gl_NumWorkGroups.y>1u) {
+		uint count=(uint(size.x*size.y)+63u)/64u;
+		if(group>=blocks[2u*count+1u]) return 0xffffffffu;
+	}
+	return blocks[group];
+}
 Triangle resolve(uint idx) {
 	if(idx<v.pool_size) return pages[idx];
 	uint live_base=refs[0].x;
@@ -759,7 +923,11 @@ void main() {
 	ivec2 size=imageSize(visibility);
 	uint total=uint(size.x*size.y);
 	bool sparse_history=(uint(v.light.w)&16896u)==16896u;
-	if(v.mode<=1u && v.base_pages!=0u) id=block_pixel(blocks[gl_WorkGroupID.x],gl_LocalInvocationIndex,size);
+	if(v.mode<=1u && v.base_pages!=0u) {
+		uint tile=occupied_block(size);
+		if(tile==0xffffffffu) return;
+		id=block_pixel(tile,gl_LocalInvocationIndex,size);
+	}
 	if(id>=total) return;
 	ivec2 p=ivec2(id%uint(size.x),id/uint(size.x));
 	uint dst=id+(v.frame&1u)*total;
@@ -779,8 +947,10 @@ void main() {
 	imageStore(velocity,p,vec4(0));
 	if(v.mode==4u) return;
 	float key=resolve(uint(g.w)-1u).p[0].w+1.;
-	vec3 color=imageLoad(diffuse,p).rgb;
-	samples[dst]=encode_sample(color,1.);
+	vec4 current=imageLoad(diffuse,p);
+	vec3 color=current.rgb;
+	uint normal_code=gi_code(current.a);
+	samples[dst]=encode_sample(color,1.,normal_code);
 	if(v.mode==0u) return;
 	vec3 before=g.xyz;
 	if(v.base_pages!=2u) {
@@ -819,20 +989,282 @@ void main() {
 		record_stat(29,1u);
 		return;
 	}
-	imageStore(velocity,p,vec4(speed,float(src+1u),1.));
+	// Depth and instance identity alone cannot distinguish a crease or
+	// a rotating surface. A rejected link also retraces its reflection.
+	uvec2 previous_sample=samples[src];
+	vec3 surface_normal=gi_normal(normal_code);
+	float alignment=dot(surface_normal,gi_normal(previous_sample.y>>16u));
+	if(alignment<0.95) {
+		record_stat(29,1u);
+		return;
+	}
+	if(alignment>=0.985) imageStore(velocity,p,vec4(speed,float(src+1u),1.));
 	vec3 lo=color,hi=color;
 	for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) {
 		ivec2 r=clamp(p+ivec2(x,y),ivec2(0),size-1);
 		vec4 neighbor=imageLoad(visibility,r);
 		if(neighbor.w<0.5 || distance(neighbor.xyz,g.xyz)>4.*q.z/v.eye.w) continue;
-		vec3 c=imageLoad(diffuse,r).rgb;
+		vec4 nearby=imageLoad(diffuse,r);
+		if(dot(surface_normal,gi_normal(gi_code(nearby.a)))<0.9) continue;
+		vec3 c=nearby.rgb;
 		lo=min(c,lo);
 		hi=max(c,hi);
 	}
-	vec4 h=decode_sample(samples[src]);
-	float n=min(12.,h.a+1.);
-	samples[dst]=encode_sample(mix(clamp(h.rgb,lo,hi),color,1./n),n);
+	vec4 h=decode_sample(previous_sample);
+	float n=(uint(v.light.w)&262144u)!=0u?1.:min((uint(v.light.w)&1048576u)!=0u?3.:12.,h.a+1.);
+	samples[dst]=encode_sample(mix(clamp(h.rgb,lo,hi),color,1./n),n,normal_code);
 	record_stat(28,1u);
+}
+)glsl";
+
+// Reduce 256 requests per group. Only winners can survive the next round.
+// Layout: owners, triangle offsets, per-source sizes, two banks of (rank, ID).
+static const char *rank_rays = R"glsl(
+layout(local_size_x=64) in;
+layout(std430,binding=0) buffer Demand { uint score[]; };
+layout(std430,binding=1) buffer Schedule { uint schedule[]; };
+shared uvec2 ranks[256];
+shared uint prior[64], retained[64], incoming[64], bases[64], lengths[64];
+shared uvec2 gaps[65];
+shared uint following[65];
+uint faces(uint owner) {
+	return owner==0u ? 0u : schedule[2u*v.clusters+owner-1u];
+}
+bool better(uvec2 a,uvec2 b) {
+	return a.x>b.x || (a.x==b.x && a.y<b.y);
+}
+void main() {
+	uint lane=gl_LocalInvocationIndex;
+	uint group=gl_WorkGroupID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x;
+	uint slots=v.clusters;
+	// Larger plans sample only eligible sources. No shared-array indexing
+	// or workgroup barrier is needed for the asynchronous score snapshot.
+	if(slots>64u) {
+		uint i=group*64u+lane;
+		if(i>=slots) return;
+		uint id=schedule[slots+i];
+		uint hits=score[id]&0x7fffffffu;
+		schedule[i]=v.mode!=0u?hits:0u;
+		score[id]=0x80000000u|(hits>>1u);
+		return;
+	}
+	if(group*256u>=v.surfaces) return;
+	if(v.mode!=0u && lane<slots) prior[lane]=schedule[lane];
+	barrier();
+	for(uint j=lane;j<256u;j+=64u) {
+		uint id=group*256u+j;
+		uvec2 item=uvec2(0);
+		if(id<v.surfaces) {
+			if(v.pool_size==0u) {
+				uint raw=score[id], hits=raw&0x7fffffffu;
+				bool eligible=(raw&0x80000000u)!=0u;
+				score[id]=eligible ? 0x80000000u|(hits>>1u) : 0u;
+				if(v.mode!=0u && eligible && hits!=0u) {
+					for(uint k=0u;k<slots;k++) {
+						if(prior[k]==id+1u) hits+=hits/4u;
+					}
+					item=uvec2(hits,id+1u);
+				}
+			} else {
+				uint offset=v.pool_size+2u*id;
+				item=uvec2(schedule[offset],schedule[offset+1u]);
+			}
+		}
+		ranks[j]=item;
+	}
+	if(v.mode==0u) {
+		if(group==0u && lane<slots) {
+			schedule[lane]=0u;
+			schedule[slots+lane]=0u;
+		}
+		return;
+	}
+	barrier();
+	// Bitonic sorting network, descending hits then ascending source ID.
+	for(uint width=2u;width<=256u;width<<=1u) {
+		for(uint gap=width>>1u;gap!=0u;gap>>=1u) {
+			for(uint pair=lane;pair<128u;pair+=64u) {
+				uint a=2u*pair-(pair&(gap-1u)), b=a+gap;
+				uvec2 x=ranks[a], y=ranks[b];
+				if((a&width)==0u ? better(y,x) : better(x,y)) {
+					ranks[a]=y; ranks[b]=x;
+				}
+			}
+			barrier();
+		}
+	}
+	if(v.base_pages!=0u) {
+		// Carry runners-up into the next round as budget fallbacks.
+		// Two candidates per lease still halve a full 256-entry group.
+		for(uint j=lane;j<2u*slots;j+=64u) {
+			uint offset=v.base_pages+2u*(group*2u*slots+j);
+			schedule[offset]=ranks[j].x;
+			schedule[offset+1u]=ranks[j].y;
+		}
+		return;
+	}
+	// Admit the hottest cuts that fit. A large rejected cut must not
+	// prevent a smaller one later in the shortlist from using the tail.
+	if(lane==0u) {
+		uint space=v.sun, admitted=0u;
+		for(uint k=0u;k<256u && admitted<slots && space>0u;k++) {
+			uint owner=ranks[k].y;
+			if(owner==0u) break;
+			uint size=faces(owner);
+			if(size>space) continue;
+			space-=size;
+			ranks[admitted++].y=owner;
+		}
+		for(uint k=admitted;k<slots;k++) ranks[k].y=0u;
+	}
+	barrier();
+	// Only the final group writes leases. Keep existing winners in place.
+	if(lane<slots) {
+		uint owner=prior[lane], pick=ranks[lane].y;
+		retained[lane]=0u;
+		incoming[lane]=pick;
+		for(uint k=0u;k<slots;k++) {
+			if(ranks[k].y==owner) retained[lane]=owner;
+			if(prior[k]==pick) incoming[lane]=0u;
+		}
+	}
+	barrier();
+	if(lane<slots) {
+		bases[lane]=retained[lane]!=0u ? schedule[slots+lane] : 0u;
+		lengths[lane]=faces(retained[lane]);
+	}
+	barrier();
+	// Each retained interval contributes one following gap, plus the head.
+	for(uint j=lane;j<=slots;j+=64u) {
+		uint start=0u, end=v.sun, successor=slots+1u;
+		if(j>0u) {
+			start=bases[j-1u]+lengths[j-1u];
+			if(lengths[j-1u]==0u) end=0u;
+		}
+		for(uint k=0u;k<slots;k++) {
+			if(lengths[k]!=0u && bases[k]>=start && bases[k]<end) {
+				end=bases[k];
+				successor=k+1u;
+			}
+		}
+		gaps[j]=uvec2(start,end-start);
+		following[j]=successor;
+	}
+	barrier();
+	// Best-fit over at most 65 gaps. Compact only when fragmentation
+	// prevents an admitted cut from fitting, as moves require BLAS builds.
+	if(lane!=0u) return;
+	uint pending=0u;
+	uint vacancy=0u;
+	for(uint k=0u;k<slots;k++) {
+		if(incoming[k]==0u) continue;
+		while(vacancy<slots && retained[vacancy]!=0u) vacancy++;
+		uint size=faces(incoming[k]);
+		retained[vacancy]=incoming[k];
+		lengths[vacancy]=size;
+		uint best=slots+1u, smallest=v.sun+1u;
+		for(uint j=0u;j<=slots;j++) {
+			if(gaps[j].y>=size && gaps[j].y<smallest) {
+				best=j; smallest=gaps[j].y;
+			}
+		}
+		if(best<=slots) {
+			bases[vacancy]=gaps[best].x;
+			// Split the gap and splice the new range into physical order.
+			gaps[vacancy+1u]=uvec2(gaps[best].x+size,gaps[best].y-size);
+			following[vacancy+1u]=following[best];
+			following[best]=vacancy+1u;
+			gaps[best].y=0u;
+		} else {
+			bases[vacancy]=v.sun;
+			pending+=size;
+		}
+		vacancy++;
+	}
+	if(pending!=0u) {
+		// Find the shortest run of adjacent gaps that can hold the
+		// deferred cuts. Sliding just these ranges leaves other BLAS intact.
+		uint left=0u, right=0u, space=0u, span=0u;
+		uint first=0u, count=slots+2u;
+		while(right<=slots) {
+			space+=gaps[right].y;
+			span++;
+			while(space>=pending) {
+				if(span<count) { first=left; count=span; }
+				space-=gaps[left].y;
+				left=following[left];
+				span--;
+			}
+			right=following[right];
+		}
+		uint cursor=gaps[first].x;
+		for(uint i=1u;i<count;i++) {
+			first=following[first];
+			bases[first-1u]=cursor;
+			cursor+=lengths[first-1u];
+		}
+		for(uint k=0u;k<slots;k++) {
+			if(bases[k]!=v.sun) continue;
+			bases[k]=cursor;
+			cursor+=lengths[k];
+		}
+	}
+	// Sparse high offsets can pin a mostly empty physical pool. Pack in
+	// lease order only when the span is more than twice the live payload.
+	uint used=0u, high=0u;
+	for(uint k=0u;k<slots;k++) {
+		used+=lengths[k];
+		high=max(high,bases[k]+lengths[k]);
+	}
+	uint cursor=0u;
+	for(uint k=0u;k<slots;k++) {
+		if(high>2u*used && retained[k]!=0u) bases[k]=cursor;
+		cursor+=lengths[k];
+		schedule[k]=retained[k];
+		schedule[slots+k]=bases[k];
+	}
+}
+)glsl";
+
+// Only runs when a rigid ray cut is promoted. The fixed cut owns the
+// radiance charts. Independent simplification can reorder or flip edges.
+static const char *match_cards = R"glsl(
+layout(local_size_x=64) in;
+layout(std430,binding=0) readonly buffer Proxy { Triangle proxy[]; };
+layout(std430,binding=1) buffer Detail { Triangle detail[]; };
+float edge_distance2(vec3 d,vec3 e) {
+	vec3 r=d-e*clamp(dot(d,e)/max(dot(e,e),1e-24),0.,1.);
+	return dot(r,r);
+}
+void main() {
+	uint i=gl_GlobalInvocationID.x;
+	if(i>=v.surfaces) return;
+	i+=v.base_pages;
+	vec3 a=detail[i].p[0].xyz, b=detail[i].p[1].xyz, c=detail[i].p[2].xyz;
+	vec3 center=(a+b+c)/3.;
+	vec3 normal=cross(b-a,c-a);
+	normal*=inversesqrt(max(dot(normal,normal),1e-24));
+	float scale=max(dot(b-a,b-a),max(dot(c-a,c-a),dot(b-c,b-c)));
+	float best=3.402823e38;
+	uint match=v.pool_size;
+	for(uint j=v.pool_size;j<v.pool_size+v.clusters;j++) {
+		vec3 d=center-proxy[j].p[0].xyz;
+		vec3 e=proxy[j].p[1].xyz-proxy[j].p[0].xyz;
+		vec3 f=proxy[j].p[2].xyz-proxy[j].p[0].xyz;
+		vec3 n=cross(e,f);
+		float nn=dot(n,n);
+		if(nn<1e-24) continue;
+		// Prefer the correct side of thin walls, even at seams.
+		float cost=scale*0.25*(1.-clamp(dot(normal,n)*inversesqrt(nn),-1.,1.));
+		float h=dot(d,n);
+		if(cost+h*h/nn>=best) continue;
+		float u=dot(cross(d,f),n), w=dot(cross(e,d),n);
+		if(u>=0. && w>=0. && u+w<=nn) cost+=h*h/nn;
+		else cost+=min(edge_distance2(d,e),min(edge_distance2(d,f),edge_distance2(d-e,f-e)));
+		if(cost<best) { best=cost; match=j; }
+	}
+	// Detail-only metadata. Leave position, material UVs and normals intact.
+	detail[i].uv[1].z=float(match);
 }
 )glsl";
 
@@ -885,8 +1317,16 @@ layout(std430,binding=22) buffer RadianceVolume { WorldProbe volume[]; };
 layout(std430,binding=24) readonly buffer LiveGeometry { Triangle live_faces[]; };
 layout(std430,binding=25) buffer LiveCards { vec4 cards[]; };
 layout(std430,binding=26) readonly buffer RayDetail { Triangle fine_faces[]; };
-layout(std430,binding=27) buffer RayDemand { uint owners[16]; uint score[]; };
+layout(std430,binding=27) buffer RayDemand { uint score[]; };
 layout(std430,binding=28) readonly buffer Blocks { uint blocks[]; };
+uint occupied_block(ivec2 size) {
+	uint group=gl_WorkGroupID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x;
+	if(gl_NumWorkGroups.y>1u) {
+		uint count=(uint(size.x*size.y)+63u)/64u;
+		if(group>=blocks[2u*count+1u]) return 0xffffffffu;
+	}
+	return blocks[group];
+}
 layout(std430,binding=29) writeonly buffer NextDepth { vec2 next_depth[]; };
 layout(std430,binding=30) readonly buffer Filtered { uvec2 filtered[]; };
 Triangle ray_face(uint idx) {
@@ -914,6 +1354,18 @@ vec3 texel(Material m,ivec2 p,bool request_page) {
 		if(request_page) atomicOr(demand[id],primary_sample ? 2u : 1u);
 		uvec2 entry=tile[id];
 		uint c=entry.y;
+		// A missing close-up page may still have a resident parent. Keep
+		// requesting the child and prefer that parent to a flat tile mean.
+		uint level=m.tex.w&255u;
+		while(primary_sample && entry.x==0u && level>1u) {
+			uvec2 grid=(m.tex.yz+63u)/64u;
+			m.tex.x+=grid.x*grid.y;
+			m.tex.yz=max(m.tex.yz/2u,uvec2(1));
+			p=min(p/2,ivec2(m.tex.yz)-1);
+			id=m.tex.x+uint((p.y/64)*int((m.tex.y+63u)/64u)+p.x/64);
+			entry=tile[id];
+			level--;
+		}
 		if(entry.x!=0u) c=pixels[entry.x+uint((p.y%64)*64+p.x%64)];
 		vec3 value=unpackUnorm4x8(c).rgb;
 		return m.tex.w>=256u ? value : pow(value,vec3(2.2));
@@ -935,6 +1387,7 @@ vec3 bilinear(Material m,vec2 uv) {
 void next_level(inout Material m) {
 	uvec2 tiles=(m.tex.yz+63u)/64u;
 	m.tex.x+=tiles.x*tiles.y;
+	m.tex.w--;
 	m.tex.yz=max(m.tex.yz/2u,uvec2(1));
 }
 vec3 sample_base(Material m,Triangle t,vec2 uv,float bias) {
@@ -1087,16 +1540,13 @@ R"glsl(
 // Equal-area square-to-triangle parameterization. The inverse selects a
 // chart texel directly from a Vulkan ray hit's barycentric coordinates.
 vec2 hit_bary=vec2(0.0);
-uint card_index(Triangle s,vec2 bary) {
-	uint side=uint(s.uv[1].w);
-	float sum=bary.x+bary.y;
-	vec2 uv=vec2(sum*sum,bary.y/max(sum,1e-8));
-	uvec2 xy=uvec2(clamp(uv*float(side),vec2(0),vec2(float(side-1u))));
-	return uint(s.uv[1].z)+xy.y*side+xy.x;
-}
 layout(std430,binding=23) readonly buffer Coverage { float mask_data[]; };
 uint hit_instance=0u;
 bool glass_path=false;
+bool sample_demand() {
+	return (uint(v.light.w)&2048u)!=0u && (v.mode==1u || v.mode==4u || v.mode==7u) &&
+			((gl_GlobalInvocationID.x+v.frame)&15u)==0u;
+}
 int query_hit(vec3 o, vec3 d, float tmax, out float distance_to_hit) {
 	rayQueryEXT q;
 	distance_to_hit=0.0;
@@ -1135,8 +1585,7 @@ int query_hit(vec3 o, vec3 d, float tmax, out float distance_to_hit) {
 		uint face=rayQueryGetIntersectionPrimitiveIndexEXT(q,true)+rayQueryGetIntersectionInstanceCustomIndexEXT(q,true);
 		// Sample secondary rays only. Baking the entire surface cache must
 		// not perpetually request all off-screen geometry.
-		if((uint(v.light.w)&2048u)!=0u && (v.mode==1u || v.mode==4u || v.mode==7u) &&
-				((gl_GlobalInvocationID.x+v.frame)&15u)==0u && (face<v.clusters || face>=0x800000u)) {
+		if(sample_demand() && (face<v.clusters || face>=0x800000u)) {
 			uint source=uint(ray_face(face).p[0].w);
 			if(source<uint(score.length())) atomicAdd(score[source],1u);
 		}
@@ -1147,6 +1596,15 @@ int query_hit(vec3 o, vec3 d, float tmax, out float distance_to_hit) {
 int trace_ray(vec3 o, vec3 d, float tmax) {
 	float t;
 	return query_hit(o,d,tmax,t);
+}
+// Visibility only needs a blocker. Keep nearest-hit traversal for
+// residency feedback and for any material requiring a coverage test.
+bool visibility_blocked(vec3 o,vec3 d,float tmax) {
+	if(!/*OPAQUE*/ || sample_demand()) return trace_ray(o,d,tmax)>=0;
+	rayQueryEXT q;
+	rayQueryInitializeEXT(q,scene,gl_RayFlagsOpaqueEXT|gl_RayFlagsTerminateOnFirstHitEXT,255,o,0.002,d,tmax);
+	while(rayQueryProceedEXT(q)) {}
+	return rayQueryGetIntersectionTypeEXT(q,true)==gl_RayQueryCommittedIntersectionTriangleEXT;
 }
 vec3 normal_at(Triangle t, vec3 p) {
 	vec3 a=t.p[1].xyz-t.p[0].xyz, b=t.p[2].xyz-t.p[0].xyz, d=p-t.p[0].xyz;
@@ -1187,14 +1645,13 @@ R"glsl(
 const uint tiles_per_frame=/*POOL_SIZE*/;
 // Scratch follows the two page tables. Keep the first pool-sized list
 // per light, then interleave by request rank so no bank starves.
-const uint bank_counts=2u*524288u;
-const uint bank_keys=bank_counts+8u;
+const uint bank_counts=2u*2097152u;
+const uint bank_keys=bank_counts+32u;
 const uint depth_offset=tiles_per_frame*2u;
 const uint pool_stride=tiles_per_frame*258u;
 uint bank=0u;
 uint sun_id() {
-	if(bank<4u) return (v.sun>>(8u*bank))&255u;
-	return uint(lights[0].direction[bank-4u]);
+	return uint(lights[33u+bank/4u].direction[bank%4u]);
 }
 mat3 sun_axes() {
 	vec3 z=-lights[sun_id()].direction.xyz;
@@ -1209,14 +1666,11 @@ vec3 grid_origin(vec3 eye,float scale) {
 	vec3 o=transpose(sun_axes())*eye;
 	return vec3(floor(o.xy*scale/16.),round(o.z/32.)*32.);
 }
-uint table_base() { return (v.frame&1u)*524288u; }
+uint table_base() { return (v.frame&1u)*2097152u; }
 uint pool_base() { return (v.frame&1u)*pool_stride; }
 uint page_of(ivec2 tex,uint level) { return bank*65536u+level*16384u+uint(tex.y/16)*128u+uint(tex.x/16); }
 // Local maps store radial distance on a folded octahedron. Both hemispheres
 // fit in a single 512-square map. Spotlights request only the cone interior.
-vec2 fold_oct(vec2 v) {
-	return (1.-abs(v.yx))*mix(vec2(-1.),vec2(1.),greaterThanEqual(v,vec2(0)));
-}
 vec2 local_uv(vec3 v) {
 	v/=max(dot(abs(v),vec3(1)),1.e-7);
 	return clamp(((v.z<0.?fold_oct(v.xy):v.xy)+1.)*256.,vec2(0),vec2(511.999));
@@ -1253,7 +1707,7 @@ uint previous_page(uint key) {
 	if(changes[0].w<0.) return 0u;
 	bank=key>>16u;
 	if(lights[sun_id()].power.w!=1.) {
-		uint old_slot=directory[524288u-table_base()+key];
+		uint old_slot=directory[2097152u-table_base()+key];
 		if(old_slot==0u || old_slot>tiles_per_frame) return 0u;
 		// Octahedral decode has slope <= 3 including normalization. Bound
 		// the half-diagonal of a 16x16 tile by 3*sqrt(2)*8/256 radians.
@@ -1274,7 +1728,7 @@ uint previous_page(uint key) {
 	vec2 page=vec2(key%128u,(key/128u)%128u)+origin.xy;
 	vec2 prior=page-old.xy;
 	if(any(lessThan(prior,vec2(0))) || any(greaterThanEqual(prior,vec2(128)))) return 0u;
-	uint slot=directory[524288u-table_base()+bank*65536u+level*16384u+uint(prior.y)*128u+uint(prior.x)];
+	uint slot=directory[2097152u-table_base()+bank*65536u+level*16384u+uint(prior.y)*128u+uint(prior.x)];
 	if(slot==0u || slot>tiles_per_frame) return 0u;
 	vec2 center=(page-63.5)*16./scale;
 	for(int j=1;j<=int(changes[0].w);j++) {
@@ -1347,10 +1801,8 @@ float penumbra(vec2 uv,vec3 s,vec3 normal,float scale,uint level,float tangent) 
 }
 float shadowed(int light,vec3 p,vec3 n,vec3 d,float dist) {
 	if(v.sun!=0u && light>0) {
-		for(bank=0u;bank<8u;bank++) {
-			if(sun_id()==0u || sun_id()==uint(light)) break;
-		}
-		if(bank>=8u || sun_id()==0u) return trace_ray(p+n*0.008,d,dist-0.005)>=0?1.:0.;
+		bank=uint(lights[33+(light-1)/4].power[(light-1)%4])-1u;
+		if(bank>=32u) return visibility_blocked(p+n*0.008,d,dist-0.005)?1.:0.;
 		if(lights[light].power.w!=1.) {
 			vec2 uv=local_uv(-d)-0.5;
 			vec2 f=fract(uv);
@@ -1374,7 +1826,7 @@ float shadowed(int light,vec3 p,vec3 n,vec3 d,float dist) {
 				return blocked/weight;
 			}
 			record_stat(35,1u);
-			return trace_ray(p+n*0.008,d,dist-0.005)>=0?1.:0.;
+			return visibility_blocked(p+n*0.008,d,dist-0.005)?1.:0.;
 		}
 		uint level=shadow_level(p);
 		float scale=float(32u>>level);
@@ -1415,7 +1867,7 @@ float shadowed(int light,vec3 p,vec3 n,vec3 d,float dist) {
 		}
 		record_stat(35,1u);
 	}
-	return trace_ray(p+n*0.008,d,dist-0.005)>=0?1.:0.;
+	return visibility_blocked(p+n*0.008,d,dist-0.005)?1.:0.;
 }
 vec3 direct_light(vec3 p,vec3 n,Material m,vec3 eye) {
 	vec3 base=m.color.rgb*(1.0-m.pbr.x);
@@ -1491,8 +1943,34 @@ void write_card(uint face,uint index,uint bank,vec4 value) {
 	if(face<v.clusters) cache[bank+index]=value;
 	else cards[index*2u+uint(bank!=0u)]=value;
 }
-vec3 lookup(int hit,uint slot) {
-	return hit<0 ? vec3(0.07,0.09,0.14) : read_card(uint(hit),card_index(ray_face(uint(hit)),hit_bary),slot).rgb;
+vec3 lookup(int hit,uint slot,vec3 direction) {
+	if(hit<0) {
+		if(lights[0].position.y==0.) return vec3(0.07,0.09,0.14);
+		float u=fract(atan(-direction.x,-direction.z)*0.159154943+1.);
+		float vsky=acos(clamp(direction.y,-1.,1.))*0.318309886;
+		return lights[41+min(15,int(16.*vsky))*32+min(31,int(32.*u))].power.rgb;
+	}
+	Triangle t=ray_face(uint(hit));
+	vec2 bary=hit_bary;
+	if(uint(hit)>=0x800000u) {
+		vec3 point=t.p[0].xyz*(1.-bary.x-bary.y)+t.p[1].xyz*bary.x+t.p[2].xyz*bary.y;
+		t=tri[uint(t.uv[1].z)];
+		bary=max(coordinates(t,point),vec2(0));
+		bary/=max(1.,bary.x+bary.y);
+	}
+	uint face=uint(hit), start=uint(t.uv[1].z), side=uint(t.uv[1].w);
+	if(side<=1u) return read_card(face,start,slot).rgb;
+	// Invert the equal-area card parameterization. Clamp to texel centers
+	// on this face before filtering so adjacent allocations cannot bleed.
+	float sum=bary.x+bary.y;
+	vec2 uv=vec2(sum*sum,bary.y/max(sum,1e-8));
+	vec2 xy=clamp(uv*float(side)-0.5,vec2(0),vec2(float(side-1u)));
+	uvec2 lo=uvec2(xy), hi=min(lo+1u,uvec2(side-1u));
+	vec2 f=fract(xy);
+	uint row0=start+lo.y*side, row1=start+hi.y*side;
+	vec3 a=mix(read_card(face,row0+lo.x,slot).rgb,read_card(face,row0+hi.x,slot).rgb,f.x);
+	vec3 b=mix(read_card(face,row1+lo.x,slot).rgb,read_card(face,row1+hi.x,slot).rgb,f.x);
+	return mix(a,b,f.y);
 }
 )glsl"
 R"glsl(
@@ -1510,23 +1988,41 @@ void update_world(uint i,uint slot) {
 	vec3 anchor=(vec3(cell)+0.5)*spacing;
 	bool keep=false;
 	if(v.mode==9u) keep=all(equal(volume[id].anchor.xyz,anchor));
-	if(keep && ((id^(id>>4u)^(id>>7u))&7u)!=(v.frame&7u)) {
+	// Schedule fast-changing cells four times as often as settled cells.
+	// Absolute anchors always win over history when the clipmap moves.
+	float prior=keep?volume[id].anchor.w:0.;
+	bool moving=(uint(v.light.w)&1048576u)!=0u;
+	uint mask=moving || prior>0.22?3u:(prior<0.045?15u:7u);
+	if(keep && ((id^(id>>4u)^(id>>7u))&mask)!=(v.frame&mask)) {
 		record_stat(43,1u);
 		return;
 	}
-	volume[id].anchor=vec4(anchor,1.);
+	float volatility=keep?prior*0.5:0.08;
 	for(int k=0;k<6;k++) {
 		vec3 axis=vec3(0);
 		axis[k/2]=(k&1)==0?1.:-1.;
 		vec3 energy=vec3(0);
+		float second=0.;
 		for(int j=0;j<6;j++) {
 			vec3 dir=diffuse_sample(axis,id*6u+uint(k),uint(j),6.);
-			energy+=lookup(trace_ray(anchor,dir,1000.),slot);
+			vec3 sample_light=lookup(trace_ray(anchor,dir,1000.),slot,dir);
+			energy+=sample_light;
+			second+=dot(sample_light,sample_light);
 		}
-		energy=min(energy/6.,vec3(16.));
-		if(keep) energy=mix(volume[id].lobe[k].rgb,energy,0.45);
+		energy/=6.;
+		// Subtract one estimated standard error of the mean. Otherwise
+		// the noisiest of the six lobes can hold a static cell at full rate.
+		float noise=sqrt(max(0.,second/6.-dot(energy,energy))/5.);
+		energy=min(energy,vec3(16.));
+		if(keep) {
+			vec3 old=volume[id].lobe[k].rgb;
+			float residual=max(0.,length(energy-old)-noise)/(0.25+length(energy)+length(old));
+			volatility=max(volatility,residual);
+			if(!moving) energy=mix(old,energy,mix(0.3,0.85,smoothstep(0.04,0.5,residual)));
+		}
 		volume[id].lobe[k]=vec4(energy,1.);
 	}
+	volume[id].anchor=vec4(anchor,volatility);
 	record_stat(42,1u);
 }
 vec3 gather_level(vec3 p,vec3 n,vec3 local,uint level) {
@@ -1546,7 +2042,7 @@ vec3 gather_level(vec3 p,vec3 n,vec3 local,uint level) {
 		if(dot(n,delta)<0.015 || len<0.04) continue;
 		vec3 w=mix(1.-f,f,vec3(off));
 		float weight=w.x*w.y*w.z;
-		if(weight<0.001 || trace_ray(p+n*0.008,delta/len,len-0.015)>=0) continue;
+		if(weight<0.001 || visibility_blocked(p+n*0.008,delta/len,len-0.015)) continue;
 		for(int j=0;j<3;j++)
 			result+=volume[id].lobe[2*j+(n[j]<0.?1:0)].rgb*n[j]*n[j]*weight;
 		total+=weight;
@@ -1566,55 +2062,20 @@ vec3 world_gather(vec3 p,vec3 n,vec3 local) {
 	return mix(fine,gather_level(p,n,local,level+1u),blend);
 }
 void main() {
-	uint i=gl_GlobalInvocationID.x;
+	uint i=gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*gl_NumWorkGroups.x*64u;
 	uint slot=(v.frame&1u)*uint(v.power.w);
 	uint prev=uint(v.power.w)-slot;
-	if(v.mode==14u) {
-		// Rank hot surfaces, keeping existing leases on ties. Only the
-		// final slot IDs cross back to the render thread.
-		if(i!=0u) return;
-		uint best[16], rank[16];
-		for(uint k=0u;k<16u;k++) { best[k]=0u; rank[k]=0u; }
-		for(uint id=0u;id<v.surfaces;id++) {
-			uint raw=score[id];
-			uint hits=raw&0x7fffffffu;
-			bool eligible=(raw&0x80000000u)!=0u;
-			score[id]=eligible ? 0x80000000u|(hits>>1u) : 0u;
-			if(!eligible || hits==0u) continue;
-			uint name=id+1u;
-			for(uint k=0u;k<v.base_pages;k++) {
-				if(owners[k]==name) hits+=hits/4u;
-			}
-			for(uint k=0u;k<v.base_pages;k++) {
-				if(hits>rank[k]) {
-					uint h=rank[k], b=best[k];
-					rank[k]=hits; best[k]=name; hits=h; name=b;
-				}
-			}
-		}
-		for(uint k=0u;k<16u;k++) {
-			bool keep=false;
-			for(uint j=0u;j<v.base_pages;j++) {
-				if(owners[k]!=0u && owners[k]==best[j]) { keep=true; best[j]=0u; }
-			}
-			if(!keep) owners[k]=0u;
-		}
-		for(uint k=0u;k<v.base_pages;k++) {
-			if(owners[k]!=0u) continue;
-			for(uint j=0u;j<v.base_pages;j++) {
-				if(best[j]!=0u) { owners[k]=best[j]; best[j]=0u; break; }
-			}
-		}
-		return;
-	}
+#if !defined(CARD_PASS) && !defined(RESOLVE_PASS)
 	if(v.mode==9u || v.mode==10u) { update_world(i,slot); return; }
+#endif
+#if !defined(PROBE_PASS) && !defined(RESOLVE_PASS)
 	if(v.mode==11u) {
-		uint light=i/tiles_per_frame, rank=i%tiles_per_frame;
+		uint light=gl_WorkGroupID.y, rank=gl_GlobalInvocationID.x;
 		if(rank>=directory[bank_counts+light]) return;
 		uint idx=0u;
-		for(uint j=0u;j<8u;j++) idx+=min(directory[bank_counts+j],rank+uint(j<light));
+		for(uint j=0u;j<32u;j++) idx+=min(directory[bank_counts+j],rank+uint(j<light));
 		if(idx<tiles_per_frame) {
-			uint key=directory[bank_keys+i];
+			uint key=directory[bank_keys+light*tiles_per_frame+rank];
 			physical[pool_base()+idx]=key;
 			directory[table_base()+key]=idx+1u;
 		}
@@ -1631,10 +2092,14 @@ void main() {
 	if(v.mode==6u) { fill_shadow(i); return; }
 	if(v.mode==5u) {
 		ivec2 dims=imageSize(visibility);
-		if((uint(v.light.w)&512u)!=0u) i=block_pixel(blocks[gl_WorkGroupID.x],gl_LocalInvocationIndex,dims);
+		if((uint(v.light.w)&512u)!=0u) {
+			uint tile=occupied_block(dims);
+			if(tile==0xffffffffu) return;
+			i=block_pixel(tile,gl_LocalInvocationIndex,dims);
+		}
 		if(i<uint(dims.x*dims.y)) {
 			vec4 g=imageLoad(visibility,ivec2(i%uint(dims.x),i/uint(dims.x)));
-			if(g.w>0.) for(bank=0u;bank<8u;bank++) {
+			if(g.w>0.) for(bank=0u;bank<32u;bank++) {
 				if(sun_id()==0u) break;
 				request_shadow(g.xyz);
 			}
@@ -1649,7 +2114,8 @@ R"glsl(
 	}
 	if (v.mode==0u || v.mode==12u || v.mode==13u || v.mode==16u) {
 		uint cohort=(v.base_pages&0x7fffffffu)>>1u;
-		uint step_size=cohort!=0u ? 64u : ((v.base_pages&0x80000000u)!=0u ? 16u : 1u);
+		bool parallel=(v.base_pages&0x80000000u)!=0u;
+		uint step_size=cohort!=0u ? (parallel ? 4u : 64u) : (parallel ? 16u : 1u);
 		uint lane=i&(step_size-1u);
 		i/=step_size;
 		if(cohort!=0u) i=i*cohort+(v.frame%cohort);
@@ -1679,7 +2145,10 @@ R"glsl(
 		}
 		Material source=mat[uint(s.p[0].w)];
 		bool streamed=(v.base_pages&1u)!=0u && (source.tex.w!=0u || source.maps[0].y!=0u || source.maps[1].y!=0u);
-		bool valid=extra || (v.frame>0u && (i<v.clusters || (!streamed && read_card(i,start,prev).a>0.)));
+		// Edited materials cannot inherit a previous chart, even on a
+		// non-selected phase. The optional second bounce reads the new bank.
+		bool edited=(uint(v.light.w)&524288u)!=0u || source.emission.w==float(1u+(v.frame&0xffffffu));
+		bool valid=extra || (!edited && v.frame>0u && (i<v.clusters || (!streamed && read_card(i,start,prev).a>0.)));
 		if (valid && !selected) {
 			for(uint j=lane;j<side*side;j+=step_size) write_card(i,start+j,slot,read_card(i,start+j,prev));
 			return;
@@ -1699,10 +2168,24 @@ R"glsl(
 			// Alternate complementary strata on successive visits to this
 			// chart. The first pass still integrates the complete disk.
 			uint rays=extra?4u:8u;
-			for(uint j=0u;j<rays;j++) {
-				uint sample_id=extra ? 2u*j+((v.frame/max(cohort,4u))&1u) : j;
+			float sum=0., square=0.;
+			for(uint j=0u;j<8u;j++) {
+				// Finish the complementary half of a high-variance stratum
+				// now rather than waiting another chart refresh interval.
+				if(j==4u && extra) {
+					if(square*4.-sum*sum<=0.12*sum*sum+0.002) break;
+					rays=8u;
+				}
+				uint parity=((v.frame/max(cohort,4u))^(j>>2u))&1u;
+				uint sample_id=extra ? 2u*(j&3u)+parity : j;
 				vec3 d=diffuse_sample(n,(start+cell)^(extra?0x9e3779b9u:0u),sample_id,8.);
-				bounce+=lookup(trace_ray(p+n*0.008,d,1000.0),prev);
+				vec3 sample_light=lookup(trace_ray(p+n*0.008,d,1000.0),prev,d);
+				bounce+=sample_light;
+				if(extra && j<4u) {
+					float l=dot(sample_light,vec3(0.2126,0.7152,0.0722));
+					sum+=l;
+					square+=l*l;
+				}
 			}
 			radiance+=0.38*m.emission.w*(1.0-m.pbr.x)*m.color.rgb*bounce/float(rays);
 			radiance=mix(read_card(i,start+cell,prev).rgb,radiance,extra?0.5:0.65);
@@ -1712,7 +2195,10 @@ R"glsl(
 		if(lane==0u) record_stat(5,1u);
 		return;
 	}
+#endif
+#ifndef CARD_PASS
 	ivec2 size=imageSize(visibility);
+#ifndef RESOLVE_PASS
 	if(v.mode==7u) {
 		uint count=v.probe_width*((uint(size.y)+7u)/8u);
 		if((uint(v.light.w)&16912u)==16912u && ((size.x|size.y)&7)==0) {
@@ -1724,15 +2210,19 @@ R"glsl(
 		field[i].point=vec4(0);
 		if(g.w==0.) return;
 		Triangle t=surface_at(uint(g.w)-1u);
-		t=transform_triangle(mat[uint(t.p[0].w)],t);
-		vec3 n=normal_at(t,g.xyz);
+		Material receiver=mat[uint(t.p[0].w)];
+		t=transform_triangle(receiver,t);
+		vec3 plane=normal_at(t,g.xyz);
+		if(receiver.maps[0].w!=0u) receiver=textured(receiver,t,coordinates(t,g.xyz));
+		vec3 n=mapped_normal(receiver,t,g.xyz,plane);
+		if(dot(plane,v.eye.xyz-g.xyz)<0.) plane=-plane;
 		if(dot(n,v.eye.xyz-g.xyz)<0.) n=-n;
 		float tol=max(0.01,length(g.xyz-v.eye.xyz)*2./v.eye.w);
 		bool edge=false;
 		for(int j=0;j<4;j++) {
 			ivec2 off=ivec2((j&1)*7-4,(j>>1)*7-4);
 			vec4 other=imageLoad(visibility,clamp(center+off,ivec2(0),size-1));
-			if(other.w==0. || abs(dot(n,other.xyz-g.xyz))>tol) edge=true;
+			if(other.w!=g.w || abs(dot(plane,other.xyz-g.xyz))>tol) edge=true;
 		}
 		vec3 energy=vec3(0);
 		float mean=0.,square=0.;
@@ -1742,24 +2232,32 @@ R"glsl(
 			if(j>=rays) break;
 			// Complete each eight-ray stratum before the variance decision.
 			vec3 dir=diffuse_sample(n,4u*i+uint(j/8),uint(j%8),8.);
-			int hit=trace_ray(g.xyz+n*0.012,dir,1000.);
-			vec3 sample_light=lookup(hit,slot);
+			int hit=trace_ray(g.xyz+plane*0.012,dir,1000.);
+			vec3 sample_light=lookup(hit,slot,dir);
 			float l=dot(sample_light,vec3(.2126,.7152,.0722));
 			mean+=l; square+=l*l;
 			energy+=sample_light;
 			if(hit>=0) record_stat(6,1u);
 		}
 		field[i].point=vec4(g.xyz,tol);
-		field[i].normal=vec4(n,edge?1.:0.);
+		field[i].normal=vec4(plane,edge?1.:0.);
 		vec3 irradiance=energy/float(rays);
 		if((uint(v.light.w)&32u)!=0u) irradiance=world_gather(g.xyz,n,irradiance);
-		field[i].radiance=vec4(irradiance,1.);
+		// Keep the surface plane for leak rejection. The spare float
+		// carries the orientation used to integrate the irradiance.
+		field[i].radiance=vec4(irradiance,gi_tag(n,false));
 		record_stat(36,1u);
 		record_stat(37,uint(rays));
 		if(rays>8) record_stat(38,1u);
 		return;
 	}
-	if((uint(v.light.w)&512u)!=0u) i=block_pixel(blocks[gl_WorkGroupID.x],gl_LocalInvocationIndex,size);
+#endif
+	uint occupied=0u;
+	if((uint(v.light.w)&512u)!=0u) {
+		occupied=occupied_block(size);
+		if(occupied==0xffffffffu) return;
+		i=block_pixel(occupied,gl_LocalInvocationIndex,size);
+	}
 	if(i>=uint(size.x*size.y)) return;
 	ivec2 pixel=ivec2(i%uint(size.x),i/uint(size.x));
 	vec4 g=imageLoad(visibility,pixel);
@@ -1768,7 +2266,7 @@ R"glsl(
 	bool publish=(uint(v.light.w)&16900u)==16900u && (v.mode==1u || v.mode==3u);
 	uint frame_pixels=uint(size.x*size.y);
 	if(publish && gl_LocalInvocationIndex==0u) {
-		next_depth[frame_pixels+blocks[gl_WorkGroupID.x]]=vec2(float(v.frame&65535u),float(v.frame>>16u)+1.);
+		next_depth[frame_pixels+occupied]=vec2(float(v.frame&65535u),float(v.frame>>16u)+1.);
 	}
 	if(g.w<0.5) {
 		if(publish) next_depth[i]=vec2(0);
@@ -1784,10 +2282,13 @@ R"glsl(
 	// can modify it, but plain albedo and ORM samples cannot.
 	primary_sample=v.mode!=4u;
 	if(v.mode!=4u || m.maps[0].w!=0u) m=textured(m,s,coordinates(s,p));
-	vec3 n=mapped_normal(m,s,p,normal_at(s,p));
+	vec3 plane=normal_at(s,p);
+	vec3 n=mapped_normal(m,s,p,plane);
+	if(dot(plane,view)<0.) plane=-plane;
 	primary_sample=false;
 	if(dot(n,view)<0.0) n=-n;
 	vec3 o=p+n*0.012;
+#ifndef RESOLVE_PASS
 	if(v.mode==4u) {
 		vec3 gi=vec3(0);
 		if((uint(v.light.w)&16u)!=0u) {
@@ -1797,23 +2298,25 @@ R"glsl(
 				ivec2 at=ivec2(floor(grid))+ivec2(k&1,k>>1);
 				if(any(lessThan(at,ivec2(0))) || any(greaterThanEqual(at,(size+7)/8))) continue;
 				Probe probe=field[uint(at.y)*v.probe_width+uint(at.x)];
-				if(probe.point.w==0. || dot(n,probe.normal.xyz)<0.92 ||
-						abs(dot(n,probe.point.xyz-p))>probe.point.w) continue;
+				if(probe.point.w==0. || dot(plane,probe.normal.xyz)<0.92 ||
+						abs(dot(plane,probe.point.xyz-p))>probe.point.w) continue;
+				float alignment=dot(n,gi_normal(gi_code(probe.radiance.w)));
+				if(alignment<0.92) continue;
 				vec2 amount=1.-abs(grid-vec2(at));
 				float weight=amount.x*amount.y;
 				// Edge probes may be coplanar across a thin wall. Test the
 				// actual segment between offset surface points before sharing GI.
-				if(probe.normal.w>0. && weight>0.) {
-					vec3 delta=probe.point.xyz+probe.normal.xyz*0.012-o;
+				if(weight>0. && (probe.normal.w>0. || imageLoad(visibility,min(at*8+4,size-1)).w!=g.w)) {
+					vec3 delta=probe.point.xyz+probe.normal.xyz*0.012-(p+plane*0.012);
 					float span=length(delta);
-					if(span>0.018 && trace_ray(o,delta/span,span-0.006)>=0) continue;
+					if(span>0.018 && visibility_blocked(p+plane*0.012,delta/span,span-0.006)) continue;
 				}
-				weight*=smoothstep(0.92,1.,dot(n,probe.normal.xyz));
+				weight*=smoothstep(0.92,0.99,alignment);
 				gi+=weight*probe.radiance.rgb;
 				sum+=weight;
 			}
 			if(sum>0.1) {
-				imageStore(diffuse,pixel,vec4(gi/sum,2));
+				imageStore(diffuse,pixel,vec4(gi/sum,gi_tag(n,true)));
 				record_stat(39,1u);
 				return;
 			}
@@ -1827,12 +2330,15 @@ R"glsl(
 			vec3 d=diffuse_sample(n,hsh,uint(k),float(strata));
 			int h=trace_ray(o,d,1000.0);
 			if(h>=0) record_stat(6,1u);
-			gi+=lookup(h,slot);
+			gi+=lookup(h,slot,d);
 		}
-		imageStore(diffuse,pixel,vec4(gi/float(strata),1));
+		imageStore(diffuse,pixel,vec4(gi/float(strata),gi_tag(n,false)));
 		return;
 	}
-	vec3 color=(uint(v.light.w)&4096u)!=0u ? vec3(0) : direct_light(p,n,m,view);
+#endif
+#ifndef PROBE_PASS
+	bool overlay_only=(uint(v.light.w)&4096u)!=0u && s.p[0].w>=lights[0].position.x;
+	vec3 color=overlay_only ? vec3(0) : direct_light(p,n,m,view);
 	if(v.mode!=2u) {
 		// Reject neighbors off the local plane to preserve silhouette edges.
 		vec3 gi=vec3(0);
@@ -1840,29 +2346,39 @@ R"glsl(
 		float tolerance=max(0.002,length(v.eye.xyz-p)*0.6/v.eye.w);
 		// Interpolated probes already integrate nearby samples. Preserve
 		// the wider filter for pixels that fell back to stochastic rays.
-		int radius=imageLoad(diffuse,pixel).a>1.5 ? 1 : 3;
+		int radius=imageLoad(diffuse,pixel).a>0. ? 1 : 3;
 		for(int y=-radius;y<=radius;y++) for(int x=-radius;x<=radius;x++) {
 			ivec2 q=clamp(pixel+ivec2(x,y),ivec2(0),size-1);
 			vec4 other=imageLoad(visibility,q);
 			if(other.w<0.5) continue;
 			float dist=dot(other.xyz-p,n)/tolerance;
 			float weight=exp(-float(x*x+y*y)*0.08-dist*dist);
+			uint code;
+			vec3 incoming;
 			if(publish) {
 				uint offset=uint(q.y*size.x+q.x)+(v.frame&1u)*frame_pixels;
 				uvec2 value=filtered[offset];
-				gi+=weight*vec3(unpackHalf2x16(value.x),unpackHalf2x16(value.y).x);
+				incoming=vec3(unpackHalf2x16(value.x),unpackHalf2x16(value.y).x);
+				code=value.y>>16u;
 			} else {
-				gi+=weight*imageLoad(diffuse,q).rgb;
+				vec4 neighbor=imageLoad(diffuse,q);
+				incoming=neighbor.rgb;
+				code=gi_code(neighbor.a);
 			}
+			weight*=smoothstep(0.75,0.98,dot(n,gi_normal(code)));
+			gi+=weight*incoming;
 			total+=weight;
 		}
 		gi/=max(total,0.001);
+)glsl"
+R"glsl(
 		// History links have already passed the object and depth tests.
 		// Bound reuse even when motion follows the rotating refresh pattern.
 		bool temporal=(uint(v.light.w)&4u)!=0u;
 		uint dst=i+(v.frame&1u)*uint(size.x*size.y);
 		uint link=temporal ? uint(imageLoad(velocity,pixel).z) : 0u;
-		bool reuse=(uint(v.light.w)&512u)!=0u && link!=0u && m.color.w>=0.6 && m.pbr.z<0.05 &&
+		bool reactive=(uint(v.light.w)&1310720u)!=0u;
+		bool reuse=!reactive && (uint(v.light.w)&512u)!=0u && link!=0u && m.color.w>=0.6 && m.pbr.z<0.05 &&
 				((uint(pixel.x/8)+2u*uint(pixel.y/8)+v.frame)&3u)!=0u;
 		uvec2 prior=uvec2(0);
 		if(reuse) {
@@ -1878,6 +2394,25 @@ R"glsl(
 			vec3 direction=reflect(-view,n);
 			vec3 ray_start=o;
 			vec3 throughput=vec3(1.);
+			// Stratify a truncated GGX half-vector distribution. Trace one
+			// direction with full hit shading. Keep mirrors and coat sharp.
+			vec3 other_dir=direction;
+			float rough=m.color.w;
+			bool glossy=rough>0.12 && rough<0.98 && m.pbr.z<0.05;
+			if(glossy) {
+				uint h=i*747796405u+(temporal?v.frame:0u)*2891336453u;
+				h=((h>>((h>>28u)+4u))^h)*277803737u;
+				float u=(float(h&65535u)+0.5)*(0.92/65536.);
+				float phi=float(h>>16u)*(6.2831853/65536.);
+				vec3 x=normalize(cross(n,abs(n.z)<0.95?vec3(0,0,1):vec3(0,1,0)));
+				vec3 slope=(x*cos(phi)+cross(n,x)*sin(phi))*rough*rough*sqrt(u/(1.-u));
+				vec3 a=reflect(-view,normalize(n+slope));
+				vec3 b=reflect(-view,normalize(n-slope));
+				if(dot(a,n)>0. && dot(b,n)>0.) {
+					direction=a;
+					other_dir=b;
+				} else glossy=false;
+			}
 			glass_path=/*GLASS*/;
 			int reflected=query_hit(ray_start,direction,1000.0,hit_t);
 			// Parallel dielectric slab. The second interface restores the
@@ -1891,6 +2426,7 @@ R"glsl(
 				}
 				uint addr=uint(mask_data[hit_instance]);
 				if(addr==0u || mask_data[addr+4u]==0.) break;
+				glossy=false; // Keep the fully refracted sample through glass.
 				float ior=mask_data[addr+4u];
 				Triangle sheet=transform_triangle(mat[hit_instance],ray_face(uint(reflected)));
 				vec3 front=ray_start+direction*hit_t;
@@ -1932,7 +2468,7 @@ R"glsl(
 			glass_path=false;
 			uint mirror_instance=hit_instance;
 			if(reflected>=0) record_stat(7,1u);
-			spec=lookup(reflected,slot);
+			spec=lookup(reflected,slot,direction);
 			if(reflected>=0) {
 				Triangle hit_surface=ray_face(uint(reflected));
 				Material hit_material=mat[hit_instance];
@@ -1947,12 +2483,51 @@ R"glsl(
 				spec=mix(hit_light,spec,0.06);
 			}
 			spec*=throughput;
+			if(glossy) {
+				// The symmetric sample uses the surface cache, without a
+				// second direct lighting or shadow evaluation.
+				glass_path=/*GLASS*/;
+				float distance_to_hit;
+				int other_hit=query_hit(o,other_dir,1000.,distance_to_hit);
+				glass_path=false;
+				if(!/*GLASS*/ || other_hit<0 || uint(mask_data[hit_instance])==0u || mask_data[uint(mask_data[hit_instance])+4u]==0.) {
+					vec3 other=lookup(other_hit,slot,other_dir);
+					spec=mix(spec,other,0.5*smoothstep(0.12,0.45,rough));
+				}
+			}
 			if((uint(v.light.w)&4u)!=0u) {
 				uint tag=reflected>=0 ? 1u+((uint(reflected)^mirror_instance*2654435761u)&0x7fffffu) : 0u;
 				if(link!=0u && reflected>=0) {
 					uvec2 packed_history=reflected_light[link-1u];
 					vec3 old=decode_reflection(packed_history.x);
-					if((packed_history.y&0xffffffu)==tag) {
+					// The same reflected triangle can change emission or be
+					// viewed through moving glass. Reject abrupt radiance changes.
+					vec3 change=abs(old-spec)/(0.1+max(old,spec));
+					// Four reprojected neighbors supply independent glossy
+					// samples without reading the bank being written. Restrict
+					// support to this receiver, orientation and depth plane.
+					if(glossy && !reactive && rough>=0.2 && (packed_history.y&0xffffffu)==tag) {
+						vec3 sum=spec;
+						float total_weight=1.;
+						for(int tap=0;tap<4;tap++) {
+							ivec2 q=pixel+ivec2((tap&1)==0?1:0,tap&1)*(tap<2?1:-1);
+							if(any(lessThan(q,ivec2(0))) || any(greaterThanEqual(q,size))) continue;
+							vec4 near_g=imageLoad(visibility,q);
+							if(near_g.w!=g.w || abs(dot(near_g.xyz-p,plane))>tolerance) continue;
+							uint neighbor=uint(imageLoad(velocity,q).z);
+							if(neighbor==0u) continue;
+							if(dot(n,gi_normal(gi_code(imageLoad(diffuse,q).a)))<0.98) continue;
+							uvec2 sample_data=reflected_light[neighbor-1u];
+							if((sample_data.y&0xffffffu)!=tag) continue;
+							vec3 sample_rgb=decode_reflection(sample_data.x);
+							float delta=length(sample_rgb-spec)/(0.2+length(spec)+length(sample_rgb));
+							float w=smoothstep(0.2,0.55,rough)/(1.+4.*delta*delta);
+							sum+=w*sample_rgb;
+							total_weight+=w;
+						}
+						spec=sum/total_weight;
+					}
+					if(!reactive && (packed_history.y&0xffffffu)==tag && max(change.r,max(change.g,change.b))<0.65) {
 						vec3 bound=0.06+0.35*spec;
 						spec=mix(spec,clamp(old.rgb,spec-bound,spec+bound),0.75);
 						record_stat(30,1u);
@@ -1966,9 +2541,14 @@ R"glsl(
 		float reflection=pow(1.0-m.color.w,2.0)*mix(0.42+0.58*fresnel,1.0,m.pbr.x);
 		color=mix(color,spec*mix(vec3(1.0),m.color.rgb,m.pbr.x),clamp(reflection+m.pbr.z*fresnel,0.0,1.0));
 		if(v.mode==3u) color=gi;
+		if((uint(v.light.w)&32768u)!=0u) {
+			color=imageLoad(diffuse,pixel).a>0. ? vec3(0,1,0) : vec3(1,0,0);
+		}
 	}
-	imageStore(hdr,pixel,vec4(color,1));
+	imageStore(hdr,pixel,vec4(color,overlay_only?0.:1.));
 	if((uint(v.light.w)&16384u)==0u) imageStore(result,pixel,vec4(pow(color/(1.0+color),vec3(1.0/2.2)),1));
+#endif
+#endif
 }
 )glsl";
 }

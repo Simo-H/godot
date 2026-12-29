@@ -45,6 +45,9 @@ env.modules_sources += thirdparty_obj
 
 module_obj = []
 
+if env["builtin_zstd"]:
+    env_meshoptimizer.Prepend(CPPPATH=["#thirdparty/zstd/"])
+
 env_meshoptimizer.add_source_files(module_obj, "*.cpp")
 env.modules_sources += module_obj
 

@@ -1244,6 +1244,8 @@ private:
 	RID_Owner<RenderPipeline, true> render_pipeline_owner;
 
 	bool pipeline_cache_enabled = false;
+	SafeFlag pipeline_cache_dirty;
+	float pipeline_cache_save_mb = 0.0f;
 	size_t pipeline_cache_size = 0;
 	String pipeline_cache_file_path;
 	WorkerThreadPool::TaskID pipeline_cache_save_task = WorkerThreadPool::INVALID_TASK_ID;
@@ -1353,6 +1355,8 @@ private:
 
 		// --- Top Level ---
 		uint32_t max_instance_count = 0;
+		bool allow_tlas_update = false;
+		LocalVector<uint8_t> active_instances;
 
 		struct InstanceBuffer {
 			RDD::BufferID driver_id;

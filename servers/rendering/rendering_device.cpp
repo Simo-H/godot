@@ -484,6 +484,7 @@ RID RenderingDevice::tlas_create(uint32_t p_max_instance_count, BitField<Acceler
 	acceleration_structure.draw_tracker->usage = RDG::RESOURCE_USAGE_ACCELERATION_STRUCTURE_READ_WRITE;
 
 	acceleration_structure.max_instance_count = p_max_instance_count;
+	acceleration_structure.allow_tlas_update = p_flags.has_flag(ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT);
 
 	RID id = acceleration_structure_owner.make_rid(acceleration_structure);
 #ifdef DEV_ENABLED
@@ -565,7 +566,9 @@ Error RenderingDevice::tlas_build(RID p_tlas, Span<AccelerationStructureInstance
 		AccelerationStructure::InstanceBuffer instance_buffer;
 		instance_buffer.driver_id = instance_buffer_driver_id;
 		instance_buffer.frame_used = frames_drawn;
-		instance_buffer.used_size = 0;
+		// Reserve the first upload too. Another TLAS build in this frame
+		// may otherwise overwrite it before the graph is submitted.
+		instance_buffer.used_size = instance_buffer_used_size;
 		instance_buffer.data_ptr = data_ptr;
 
 		instance_buffer_index = tlas->instance_buffers.size();
@@ -613,7 +616,25 @@ Error RenderingDevice::tlas_build(RID p_tlas, Span<AccelerationStructureInstance
 		driver->acceleration_structure_instance_write(instance_buffer.data_ptr + instance_buffer_offset + (instance_size * i), rdd_instance);
 	}
 
-	draw_graph.add_tlas_build(tlas->driver_id, tlas->scratch_buffer, instance_buffer.driver_id, instance_buffer_offset, p_instances.size(), tlas->draw_tracker, draw_trackers);
+	// A zero BLAS reference means inactive. Masks, transforms and the choice
+	// of non-null BLAS can change on an update. Commit the activity pattern
+	// only after every instance has passed validation.
+	bool update = false;
+	if (tlas->allow_tlas_update && !p_instances.is_empty()) {
+		update = tlas->active_instances.size() == p_instances.size();
+		tlas->active_instances.resize(p_instances.size());
+		for (uint32_t i = 0; i < p_instances.size(); i++) {
+			const uint8_t active = p_instances[i].blas.is_valid();
+			if (update && tlas->active_instances[i] != active) {
+				update = false;
+			}
+			tlas->active_instances[i] = active;
+		}
+	} else {
+		tlas->active_instances.clear();
+	}
+
+	draw_graph.add_tlas_build(tlas->driver_id, tlas->scratch_buffer, instance_buffer.driver_id, instance_buffer_offset, p_instances.size(), update, tlas->draw_tracker, draw_trackers);
 
 	tlas->invalidated = false;
 
@@ -931,6 +952,40 @@ Error RenderingDevice::_buffer_initialize(Buffer *p_buffer, Span<uint8_t> p_data
 
 		driver->buffer_unmap(p_buffer->driver_id);
 	} else {
+		// A tiny first upload can otherwise put an entire transfer queue
+		// submission on the draw's critical path. Record it with this frame's
+		// ordinary uploads, using the same resource tracker as buffer_update.
+		// Only the render thread can touch the graph and frame staging pool.
+		static const String staging_override = OS::get_singleton()->get_environment("GODOT_VULKAN_STAGE_SMALL_BUFFERS");
+		static const bool vulkan = OS::get_singleton()->get_current_rendering_driver_name() == "vulkan";
+		const bool stage_small = vulkan && (staging_override.is_empty() ?
+						device.vendor == RenderingContextDriver::Vendor::VENDOR_NVIDIA :
+						staging_override == "1");
+		if (stage_small && this == singleton && Thread::get_caller_id() == render_thread_id && frames_drawn > 0 &&
+				!draw_list.active && !compute_list.active && !raytracing_list.active &&
+				p_data.size() <= 4096 && p_data.size() % 4 == 0 && p_required_align == 32 &&
+				p_buffer->usage.has_flag(RDD::BUFFER_USAGE_TRANSFER_TO_BIT) &&
+				!p_buffer->usage.has_flag(RDD::BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT) &&
+				!p_buffer->usage.has_flag(RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT) &&
+				!p_buffer->usage.has_flag(RDD::BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT) &&
+				!p_buffer->usage.has_flag(RDD::BUFFER_USAGE_SHADER_BINDING_TABLE_BIT) &&
+				!p_buffer->usage.has_flag(RDD::BUFFER_USAGE_TEXEL_BIT)) {
+			// This is a new allocation with no dependents yet. Creating its
+			// tracker here avoids a whole-graph synchronization on first use.
+			_buffer_make_mutable(p_buffer, RID());
+			const Error result = _buffer_update(p_buffer, RID(), 0, p_data.size(), p_data.ptr());
+			if (result == OK) {
+				static const bool trace_uploads = OS::get_singleton()->get_environment("GODOT_PACING_TRACE") == "1";
+				if (trace_uploads) {
+					static thread_local uint64_t staged = 0;
+					if ((++staged & 255) == 1) {
+						print_line(vformat("Frame uploads staged=%d frame=%d bytes=%d", staged, frames_drawn, p_data.size()));
+					}
+				}
+				return OK;
+			}
+		}
+
 		// Otherwise, use a transfer worker.
 		uint32_t transfer_worker_offset;
 		TransferWorker *transfer_worker = _acquire_transfer_worker(p_data.size(), p_required_align, transfer_worker_offset);
@@ -5098,7 +5153,7 @@ RID RenderingDevice::render_pipeline_create(RID p_shader, FramebufferFormatID p_
 	ERR_FAIL_COND_V(!pipeline.driver_id, RID());
 
 	if (pipeline_cache_enabled) {
-		update_pipeline_cache();
+		pipeline_cache_dirty.set();
 	}
 
 	pipeline.shader = p_shader;
@@ -5186,7 +5241,7 @@ RID RenderingDevice::compute_pipeline_create(RID p_shader, const Vector<Pipeline
 	ERR_FAIL_COND_V(!pipeline.driver_id, RID());
 
 	if (pipeline_cache_enabled) {
-		update_pipeline_cache();
+		pipeline_cache_dirty.set();
 	}
 
 	pipeline.shader = p_shader;
@@ -5430,7 +5485,7 @@ RID RenderingDevice::raytracing_pipeline_create(Span<PipelineShader> p_raygen_sh
 	ERR_FAIL_COND_V(!pipeline.driver_id, RID());
 
 	if (pipeline_cache_enabled) {
-		update_pipeline_cache();
+		pipeline_cache_dirty.set();
 	}
 
 	pipeline.layout_defining_shader = layout_defining_shader_rid;
@@ -7419,7 +7474,16 @@ void RenderingDevice::_end_transfer_worker(TransferWorker *p_transfer_worker) {
 }
 
 void RenderingDevice::_submit_transfer_worker(TransferWorker *p_transfer_worker, VectorView<RDD::SemaphoreID> p_signal_semaphores) {
+	static const bool trace_transfers = OS::get_singleton()->get_environment("GODOT_PACING_TRACE") == "1";
+	const uint64_t start = trace_transfers ? OS::get_singleton()->get_ticks_usec() : 0;
 	driver->command_queue_execute_and_present(transfer_queue, {}, p_transfer_worker->command_buffer, p_signal_semaphores, p_transfer_worker->command_fence, {});
+	if (trace_transfers) {
+		const uint64_t end = OS::get_singleton()->get_ticks_usec();
+		if (end - start >= 25000) {
+			print_line(vformat("Transfer spike end_us=%d total_us=%d worker=%d bytes=%d draw_dependency=%d", end, end - start,
+					p_transfer_worker->index, p_transfer_worker->staging_buffer_size_in_use, p_signal_semaphores.size() != 0 ? 1 : 0));
+		}
+	}
 
 	for (uint32_t i = 0; i < p_signal_semaphores.size(); i++) {
 		// Indicate the frame should wait on these semaphores before executing the main command buffer.
@@ -8133,17 +8197,33 @@ RenderingDevice::DriverWorkarounds RenderingDevice::get_driver_workarounds() con
 void RenderingDevice::swap_buffers(bool p_present) {
 	ERR_RENDER_THREAD_GUARD();
 
+	static const bool trace_pacing = OS::get_singleton()->get_environment("GODOT_PACING_TRACE") == "1";
+	const uint64_t start = trace_pacing ? OS::get_singleton()->get_ticks_usec() : 0;
 	GodotProfileZoneGroupedFirst(_profile_zone, "_end_frame");
 	_end_frame();
 
 	GodotProfileZoneGrouped(_profile_zone, "_execute_frame");
+	const uint64_t execute = trace_pacing ? OS::get_singleton()->get_ticks_usec() : 0;
 	_execute_frame(p_present);
+	const uint64_t begin = trace_pacing ? OS::get_singleton()->get_ticks_usec() : 0;
 
 	// Advance to the next frame and begin recording again.
 	frame = (frame + 1) % frames.size();
 
 	GodotProfileZoneGrouped(_profile_zone, "_begin_frame");
 	_begin_frame(true);
+
+	// Coalesce bursts of pipeline creation. Only the main device owns a
+	// disk cache. No worker or draw call should have to query its size.
+	if (pipeline_cache_enabled && frames_drawn % 60 == 0 && pipeline_cache_dirty.is_set()) {
+		update_pipeline_cache();
+	}
+	if (trace_pacing) {
+		const uint64_t finish = OS::get_singleton()->get_ticks_usec();
+		if (finish - start >= 25000) {
+			print_line(vformat("Device spike end_us=%d record_us=%d submit_present_us=%d begin_next_us=%d", finish, execute - start, begin - execute, finish - begin));
+		}
+	}
 }
 
 void RenderingDevice::submit() {
@@ -8483,8 +8563,16 @@ void RenderingDevice::_stall_for_frame(uint32_t p_frame) {
 
 	if (frames[p_frame].fence_signaled) {
 		GodotProfileZoneGroupedFirst(_profile_zone, "driver->fence_wait");
+		static const bool trace_fences = OS::get_singleton()->get_environment("GODOT_PACING_TRACE") == "1";
+		const uint64_t start = trace_fences ? OS::get_singleton()->get_ticks_usec() : 0;
 		driver->fence_wait(frames[p_frame].fence);
 		frames[p_frame].fence_signaled = false;
+		if (trace_fences) {
+			const uint64_t finish = OS::get_singleton()->get_ticks_usec();
+			if (finish - start >= 25000) {
+				print_line(vformat("Device fence spike end_us=%d wait_us=%d", finish, finish - start));
+			}
+		}
 
 		// Flush any pending requests for asynchronous buffer downloads.
 		if (!frames[p_frame].download_buffer_get_data_requests.is_empty()) {
@@ -8680,7 +8768,10 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 	main_queue = driver->command_queue_create(main_queue_family, true);
 	ERR_FAIL_COND_V(!main_queue, FAILED);
 
-	transfer_queue_family = driver->command_queue_family_get(RDD::COMMAND_QUEUE_FAMILY_TRANSFER_BIT);
+	// A/B diagnostic for drivers that stall on dedicated transfer queues.
+	// Keep distinct logical queues, fences and semaphore dependencies.
+	const bool graphics_transfers = OS::get_singleton()->get_current_rendering_driver_name() == "vulkan" && OS::get_singleton()->get_environment("GODOT_VULKAN_GRAPHICS_TRANSFERS") == "1";
+	transfer_queue_family = graphics_transfers ? main_queue_family : driver->command_queue_family_get(RDD::COMMAND_QUEUE_FAMILY_TRANSFER_BIT);
 	if (!transfer_queue_family) {
 		// Use main queue family if transfer queue family is not supported.
 		transfer_queue_family = main_queue_family;
@@ -8889,9 +8980,8 @@ Vector<uint8_t> RenderingDevice::_load_pipeline_cache() {
 void RenderingDevice::update_pipeline_cache(bool p_closing) {
 	ERR_FAIL_COND(!pipeline_cache_enabled);
 
-	// Only the main device owns a pipeline cache. Compiler workers can finish
-	// while the render thread holds the device mutex, so keep cache bookkeeping
-	// independent of resource creation and command recording.
+	// Android can also request a save at pause. Serialize scheduling,
+	// independent of the device mutex. The worker never takes this lock.
 	static Mutex cache_mutex;
 	MutexLock lock(cache_mutex);
 	if (pipeline_cache_save_task != WorkerThreadPool::INVALID_TASK_ID) {
@@ -8899,54 +8989,49 @@ void RenderingDevice::update_pipeline_cache(bool p_closing) {
 		if (!p_closing && !pool->is_task_completed(pipeline_cache_save_task)) {
 			return;
 		}
-		// Reap completed tasks too. The writer never needs cache_mutex.
 		pool->wait_for_task_completion(pipeline_cache_save_task);
 		pipeline_cache_save_task = WorkerThreadPool::INVALID_TASK_ID;
 	}
 
-	{
-		size_t new_pipelines_cache_size = driver->pipeline_cache_query_size();
-		ERR_FAIL_COND(!new_pipelines_cache_size);
-		size_t difference = new_pipelines_cache_size - pipeline_cache_size;
-
-		bool must_save = false;
-
-		if (p_closing) {
-			must_save = difference > 0;
-		} else {
-			float save_interval = GLOBAL_GET("rendering/rendering_device/pipeline_cache/save_chunk_size_mb");
-			must_save = difference > 0 && difference / (1024.0f * 1024.0f) >= save_interval;
-		}
-
-		if (must_save) {
-			pipeline_cache_size = new_pipelines_cache_size;
-		} else {
-			return;
-		}
-	}
-
+	pipeline_cache_dirty.clear_if_set();
 	if (p_closing) {
+		pipeline_cache_save_mb = 0.0f;
 		_save_pipeline_cache(this);
 	} else {
+		pipeline_cache_save_mb = GLOBAL_GET("rendering/rendering_device/pipeline_cache/save_chunk_size_mb");
 		pipeline_cache_save_task = WorkerThreadPool::get_singleton()->add_native_task(&_save_pipeline_cache, this, false, "PipelineCacheSave");
 	}
 }
 
 void RenderingDevice::_save_pipeline_cache(void *p_data) {
 	RenderingDevice *self = static_cast<RenderingDevice *>(p_data);
-
-	// update_pipeline_cache excludes new size queries until this job finishes.
-	// Do not hold the device mutex during driver serialization or hashing.
+	static const bool trace_cache = OS::get_singleton()->get_environment("GODOT_PACING_TRACE") == "1";
+	const uint64_t start = trace_cache ? OS::get_singleton()->get_ticks_usec() : 0;
+	const size_t size = self->driver->pipeline_cache_query_size();
+	const uint64_t queried = trace_cache ? OS::get_singleton()->get_ticks_usec() : 0;
+	if (trace_cache && queried - start >= 25000) {
+		print_line(vformat("Pipeline cache query spike end_us=%d total_us=%d bytes=%d", queried, queried - start, size));
+	}
+	ERR_FAIL_COND(!size);
+	if (size <= self->pipeline_cache_size || (size - self->pipeline_cache_size) / (1024.0f * 1024.0f) < self->pipeline_cache_save_mb) {
+		return;
+	}
 	Vector<uint8_t> cache_blob = self->driver->pipeline_cache_serialize();
-
+	if (trace_cache) {
+		const uint64_t end = OS::get_singleton()->get_ticks_usec();
+		print_line(vformat("Pipeline cache snapshot end_us=%d total_us=%d bytes=%d", end, end - queried, cache_blob.size()));
+	}
 	if (cache_blob.is_empty()) {
+		self->pipeline_cache_dirty.set();
 		return;
 	}
 	print_verbose(vformat("Updated PSO cache (%.1f MiB)", cache_blob.size() / (1024.0f * 1024.0f)));
 
 	Ref<FileAccess> f = FileAccess::open(self->pipeline_cache_file_path, FileAccess::WRITE, nullptr);
-	if (f.is_valid()) {
-		f->store_buffer(cache_blob);
+	if (f.is_valid() && f->store_buffer(cache_blob)) {
+		self->pipeline_cache_size = size;
+	} else {
+		self->pipeline_cache_dirty.set();
 	}
 }
 

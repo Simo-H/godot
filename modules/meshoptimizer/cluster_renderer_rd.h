@@ -7,6 +7,7 @@
 #include "servers/rendering/rendering_device.h"
 #include "core/os/thread.h"
 #include "core/os/semaphore.h"
+#include "virtual_mesh_3d.h"
 
 // Scene preparation runs before initialize(). Only thread-safe shader and pipeline creation runs off the render thread.
 class ClusterRendererRD : public RefCounted {
@@ -114,7 +115,7 @@ class ClusterRendererRD : public RefCounted {
 	uint32_t virtual_faces = 0;
 	uint32_t control_capacity = 0, cached_faces = 0, cache_hits = 0;
 	RID tess_counts, live_faces, live_cache, old_points;
-	bool replace_buffers(const Vector<RID> &p_old, const Vector<RID> &p_new);
+	bool replace_buffers(const Vector<RID> &p_old, const Vector<RID> &p_new, bool p_retain = false);
 	uint32_t live_draw_base() const { return capacity + extra_triangles - control_capacity; }
 	uint32_t tile_epoch = 0, tile_capacity = 0, tile_slots = 0;
 	int static_tiles = 0;
@@ -206,22 +207,25 @@ class ClusterRendererRD : public RefCounted {
 	}
 	HashMap<int, String> ray_shaders;
 	uint32_t shadow_capacity = 4096;
-	uint32_t map_ids[8] = {};
-	uint32_t last_maps[8] = {};
+	uint32_t map_ids[32] = {};
+	uint32_t last_maps[32] = {};
 	Vector<uint8_t> ray_only, full_detail;
 	uint32_t extra_triangles = 0, sun_index = 0;
-	RID shadow_table, shadow_pool, probes, shadow_changes, world_probes;
+	RID shadow_dispatch, shadow_table, shadow_pool, probes, shadow_changes, world_probes;
 	Vector<AABB> caster_bounds;
-	Vector3 shadow_eye, shadow_direction[8];
-	F4 shadow_positions[8] = {};
+	Vector3 shadow_eye, shadow_direction[32];
+	F4 shadow_positions[32] = {};
 	uint32_t animated_copies = 0;
 	Vector<F4> posed_bounds;
 	uint32_t previous_suns = 0;
 	bool world_valid = false;
+	bool relight = false, edited_material = false;
+	bool rolling_cards = false;
+	uint32_t dynamic_refresh = 0;
 	bool shadow_valid = false;
 	F4 shadow_updates[65];
 	uint32_t dirty_count = 0;
-	RID motion, hdr, scene_fb, scene_color, scene_depth, scene_velocity;
+	RID motion, hdr, primary_fb, scene_fb, scene_color, scene_depth, scene_velocity;
 	uint32_t draws = 0, map_uploads[2] = {};
 	Vector<int> tile_channels;
 	bool add_virtual(int p_id, int p_channel, const Ref<Image> &p_image, int p_slots, F4 *r_descriptor = nullptr);
@@ -249,6 +253,14 @@ class ClusterRendererRD : public RefCounted {
 	RID bind_pages, bind_rays, palette;
 	bool loaded = false;
 	Vector<DiskPage> archive;
+	// Shared only during a rigid build. Retain the original packed arrays
+	// to keep their storage alive and detect any copy-on-write edits.
+	struct MeshCut {
+		PackedVector3Array vertices;
+		PackedInt32Array indices;
+		Vector<VirtualMesh3D::Page> pages;
+	};
+	HashMap<const Vector3 *, MeshCut> mesh_cuts;
 	Vector<ReadJob> reads;
 	Ref<FileAccess> backing;
 	int64_t task = -1;
@@ -258,13 +270,18 @@ class ClusterRendererRD : public RefCounted {
 	static bool valid_triangle(const Triangle &p_triangle, uint32_t p_material, int p_vertices);
 	void read_batch();
 	void finish_reads();
-	bool store_page(const Triangle *p_source, uint32_t p_count, bool p_root);
+	struct PageEncoder;
+	bool store_page(const Triangle *p_source, uint32_t p_count, bool p_root, PageEncoder &p_encoder);
 	Vector<Transform3D> transforms;
 	Vector<Vector<int>> remaps;
 	Vector<Transform3D> original;
 	Vector<int> vertex_counts;
 	RID light_buffer;
 	Vector<Light> lights;
+	// First N registered rigid surfaces own depth and motion. Subsequent
+	// surfaces receive indirect lighting over their Forward+ materials.
+	int primary_count = 0;
+	PackedColorArray scene_sky;
 	Vector<Triangle> leaves, proxies;
 	Vector<Cluster> pages;
 	Vector<MaterialData> materials;
@@ -274,10 +291,17 @@ class ClusterRendererRD : public RefCounted {
 	RID indirect;
 	Vector<RID> resources;
 	RID triangles, metadata, material_buffer, commands, visible, cache, world, gbuffer, framebuffer, output;
-	Pass select, raster, lighting, reduce, tiny;
+	Pass resolve_plan, shadow_plan, select, raster, lighting, reduce, tiny, match_cards, rank_rays;
+	RID resolve_queue, candidates_buffer, occlusion_queue, tile_coverage;
+	bool coverage_valid = false;
+	bool queued_resolve = false;
 	RID raster_pages, requests, pyramid, micro_ids, micro_queue, lighting_queue, lit_blocks, winners, albedo, depth_out;
 	Vector<Cluster> table;
 	Vector<uint32_t> wanted;
+	static constexpr int DEMAND_FRAMES = 8;
+	Vector<uint32_t> demand_window;
+	uint32_t identical_requests = 0;
+	int demand_cursor = 0;
 	bool stream_dirty = true, tile_demand_dirty = true;
 	uint32_t stream_policy = 0;
 	Vector<uint32_t> pixels;
@@ -287,6 +311,10 @@ class ClusterRendererRD : public RefCounted {
 		int id = 0;
 		Transform3D origin, delta;
 		bool visible = true;
+		int copy = -1;
+		ObjectID source;
+		uint64_t revision = 0;
+		Transform3D local;
 	};
 	Vector<RigidWatch> rigid_watch;
 	Vector<ObjectID> texture_ids;
@@ -299,15 +327,29 @@ class ClusterRendererRD : public RefCounted {
 	void update_pressure();
 	// Additional complete cuts for frequently hit rigid archive surfaces.
 	struct RaySlot {
+		uint32_t base = 0, faces = 0;
 		int owner = -1;
 		RID blas;
+		RID vertices;
 	};
+	struct RayBuffers {
+		RID vertices, indices;
+	};
+	Vector<RayBuffers> retired_vertices;
+	Vector<uint32_t> cut_sizes, eligible_cuts;
+	uint32_t trim_age = 0, ray_migrations = 0;
+	RID build_ray_blas(uint32_t p_base, uint32_t p_faces);
+	uint32_t ray_allocated = 0, ray_resizes = 0, ray_batch_peak = 0;
+	bool resize_ray_pool(uint32_t p_target);
 	Vector<RaySlot> ray_slots;
 	Vector<Vector<int>> ray_cuts;
+	uint32_t ray_budget = 65536, cut_limit = 4096, cut_depth = 3;
+	uint32_t upload_batches = 0, skipped_stream_scans = 0;
 	Vector<RID> fallback_blas;
 	Vector<uint32_t> requested_cuts;
-	RID ray_detail, ray_scores, ray_indices;
-	uint32_t ray_stride = 0, ray_builds = 0, ray_drops = 0, ray_plans = 0, ray_stamp = 0;
+	RID ray_detail, ray_scores, ray_schedule, ray_indices;
+	uint32_t ray_resident = 0, ray_faces = 0, ray_peak = 0, ray_peak_faces = 0;
+	uint32_t ray_capacity = 0, ray_largest = 0, ray_builds = 0, ray_drops = 0, ray_plans = 0, ray_stamp = 0;
 	void ray_feedback(PackedByteArray p_bytes, int64_t p_generation, int64_t p_frame);
 	void stream_rays(Vector<uint8_t> &r_keep);
 	void switch_ray_cut(int p_source, RID p_blas, uint32_t p_offset);
@@ -318,17 +360,27 @@ class ClusterRendererRD : public RefCounted {
 	bool ready = false;
 	// The render pump can pick up pool jobs while yielding. Driver compilation
 	// must not run there, even when the rest of the worker pool is busy.
-	struct LightingBuild {
+	struct PipelineBuild {
 		Thread thread;
 		SafeFlag complete;
 		Vector<uint8_t> bytecode;
 		String variant;
 		RID shader, pipeline;
+		const Pass *target = nullptr;
+		RD::FramebufferFormatID format = RD::INVALID_ID;
 		static void run(void *p_data);
 		void start(const Pass &p_pass);
 		void discard();
-		~LightingBuild();
-	} lighting_build;
+		~PipelineBuild();
+	} lighting_build, card_build, probe_build, static_builds[9];
+	Pass card_lighting, probe_lighting;
+	bool split_lighting = false;
+	Thread visibility_builder;
+	SafeFlag visibility_prepared;
+	bool visibility_ok = false;
+	static void build_visibility(void *p_data);
+	bool prepare_visibility();
+	bool join_visibility();
 	bool packed_visibility = false;
 	int startup_phase = 0;
 	Vector<RID> startup_blas;
@@ -371,6 +423,7 @@ public:
 	bool set_skin(int p_id, const PackedInt32Array &p_indices, const PackedFloat32Array &p_weights, int p_bones);
 	bool load_archive(const String &p_path);
 	bool save_archive(const String &p_path);
+	void watch_scene_source(int p_id, Object *p_node, int p_copy, Transform3D p_origin);
 	void watch_rigid_instance(int p_id, Object *p_node, Transform3D p_origin, Transform3D p_delta);
 	void poll_rigid_instances(uint32_t p_mask, Dictionary p_poses, Dictionary p_visibility);
 	bool prepare_static_shaders();
@@ -379,18 +432,20 @@ public:
 	int add_mesh(const Ref<Mesh> &p_mesh, const Transform3D &p_transform, Color p_color, Color p_emission, float p_roughness);
 	int initialize_step(Vector2i p_resolution);
 	bool initialize(Vector2i p_resolution);
-	~ClusterRendererRD() { finish_archive(); finish_reads(); finish_texture_jobs(true); }
+	~ClusterRendererRD() { join_visibility(); finish_archive(); finish_reads(); finish_texture_jobs(true); }
 	void set_out_of_core(bool p_enabled);
 	void set_instance_enabled(int p_id, bool p_enabled);
 	void set_instance_transform(int p_id, Transform3D p_transform);
 	void deform(int p_id, const PackedVector3Array &p_positions, const PackedVector3Array &p_normals);
+	bool configure_scene(const PackedColorArray &p_sky, int p_primary);
 	void set_lights(const Array &p_lights);
 	void set_surface(int p_id, float p_metallic, float p_specular, float p_clearcoat, float p_normal_scale);
 	void set_map(int p_id, int p_channel, const Ref<Image> &p_image);
 	void set_texture(int p_id, const Ref<Image> &p_image);
 	void set_budget(int p_triangles);
+	bool set_ray_stream_budget(int p_total, int p_per_mesh, int p_depth);
 	void set_live_budget(int p_triangles, int p_split, int p_retention);
-	void set_features(int p_mask) { feature_mask = p_mask & 32767; }
+	void set_features(int p_mask) { feature_mask = p_mask & 65535; }
 	RID get_depth() const { return ready ? depth_out : RID(); }
 	void set_material(int p_id, Color p_color, Color p_emission, float p_roughness);
 	void set_offset(int p_id, Vector3 p_offset);
