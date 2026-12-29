@@ -2114,7 +2114,8 @@ R"glsl(
 	}
 	if (v.mode==0u || v.mode==12u || v.mode==13u || v.mode==16u) {
 		uint cohort=(v.base_pages&0x7fffffffu)>>1u;
-		uint step_size=cohort!=0u ? 64u : ((v.base_pages&0x80000000u)!=0u ? 16u : 1u);
+		bool parallel=(v.base_pages&0x80000000u)!=0u;
+		uint step_size=cohort!=0u ? (parallel ? 4u : 64u) : (parallel ? 16u : 1u);
 		uint lane=i&(step_size-1u);
 		i/=step_size;
 		if(cohort!=0u) i=i*cohort+(v.frame%cohort);

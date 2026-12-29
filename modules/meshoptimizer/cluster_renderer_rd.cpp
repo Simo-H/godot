@@ -7,6 +7,7 @@
 #include "scene/3d/multimesh_instance_3d.h"
 #include "core/os/os.h"
 #include "servers/rendering/rendering_server.h"
+#include <zstd.h>
 #ifdef VULKAN_ENABLED
 #include "drivers/vulkan/godot_vulkan.h"
 #include "drivers/vulkan/rendering_device_driver_vulkan.h"
@@ -94,6 +95,15 @@ int ClusterRendererRD::add_mesh(const Ref<Mesh> &p_mesh, const Transform3D &p_tr
 	return add_mesh_arrays(p_mesh->surface_get_arrays(0), p_transform, p_color, p_emission, p_roughness);
 }
 
+// Streamed pages are short lived. Reuse the work space across a mesh and
+// favor encoding latency over compression ratio. Each frame is still a
+// standalone Zstandard stream for random reads and existing archive tools.
+struct ClusterRendererRD::PageEncoder {
+	ZSTD_CCtx *context = nullptr;
+	PackedByteArray packed;
+	~PageEncoder() { ZSTD_freeCCtx(context); }
+};
+
 // A worker can consume an immutable CPU snapshot without touching the source mesh or its RID.
 int ClusterRendererRD::add_mesh_arrays(const Array &p_arrays, const Transform3D &p_transform, Color p_color, Color p_emission, float p_roughness) {
 	ERR_FAIL_COND_V(loaded || !clone_pages.is_empty() || !resources.is_empty() || Math::is_zero_approx(p_transform.basis.determinant()), -1);
@@ -103,7 +113,21 @@ int ClusterRendererRD::add_mesh_arrays(const Array &p_arrays, const Transform3D 
 	const PackedVector2Array input_uv = p_arrays[Mesh::ARRAY_TEX_UV];
 	ERR_FAIL_COND_V((!input_normals.is_empty() && input_normals.size() != count) || (!input_uv.is_empty() && input_uv.size() != count), -1);
 	VirtualMesh3D *mesh = memnew(VirtualMesh3D);
-	mesh->build_arrays(p_arrays);
+	const PackedVector3Array positions = p_arrays[Mesh::ARRAY_VERTEX];
+	const PackedInt32Array indices = p_arrays[Mesh::ARRAY_INDEX];
+	const bool share = lighting_build.thread.is_started() && count > 0;
+	const MeshCut *cut = share ? mesh_cuts.getptr(positions.ptr()) : nullptr;
+	if (cut && cut->indices.ptr() == indices.ptr()) {
+		// Topology depends on positions and indices only. The per-instance
+		// transform, normals, UVs and material are still applied below.
+		mesh->arrays = p_arrays;
+		mesh->pages = cut->pages;
+	} else {
+		mesh->build_arrays(p_arrays);
+		if (share && !mesh->pages.is_empty()) {
+			mesh_cuts.insert(positions.ptr(), { positions, indices, mesh->pages });
+		}
+	}
 	if (mesh->pages.is_empty()) {
 		memdelete(mesh);
 		return -1;
@@ -132,6 +156,7 @@ int ClusterRendererRD::add_mesh_arrays(const Array &p_arrays, const Transform3D 
 		}
 	}
 	const int base = pages.size();
+	PageEncoder encoder;
 	pages.resize(base + mesh->pages.size());
 	if (!disk) {
 		remaps.resize(pages.size());
@@ -191,7 +216,7 @@ int ClusterRendererRD::add_mesh_arrays(const Array &p_arrays, const Transform3D 
 			output_triangles[j / 3] = triangle;
 		}
 		if (disk) {
-			if (!store_page(staging.ptr(), staging.size(), page.parent < 0)) {
+			if (!store_page(staging.ptr(), staging.size(), page.parent < 0, encoder)) {
 				memdelete(mesh);
 				ERR_FAIL_V_MSG(-1, "Unable to write the cluster archive. Discard this renderer.");
 			}
@@ -2025,19 +2050,27 @@ void ClusterRendererRD::set_out_of_core(bool p_enabled) {
 	disk = p_enabled;
 }
 
-bool ClusterRendererRD::store_page(const Triangle *p_source, uint32_t p_count, bool p_root) {
+bool ClusterRendererRD::store_page(const Triangle *p_source, uint32_t p_count, bool p_root, PageEncoder &p_encoder) {
 	if (backing.is_null()) {
 		Error err;
 		backing = FileAccess::create_temp(FileAccess::WRITE_READ, "cluster_pages", "zst", false, &err);
 		ERR_FAIL_COND_V(backing.is_null(), false);
 	}
 	uint32_t bytes = p_count * sizeof(Triangle);
-	PackedByteArray compressed;
-	compressed.resize(Compression::get_max_compressed_buffer_size(bytes));
+	if (!p_encoder.context) {
+		p_encoder.context = ZSTD_createCCtx();
+		ERR_FAIL_NULL_V(p_encoder.context, false);
+	}
+	PackedByteArray &compressed = p_encoder.packed;
+	const int64_t bound = ZSTD_compressBound(bytes);
+	if (bound > compressed.size() && compressed.resize(bound) != OK) {
+		return false;
+	}
 	DiskPage page;
 	page.offset = backing->get_position();
-	int64_t length = Compression::compress(compressed.ptrw(), reinterpret_cast<const uint8_t *>(p_source), bytes);
-	if (length <= 0 || !backing->store_buffer(compressed.ptr(), length)) {
+	const int level = lighting_build.thread.is_started() ? -2 : 3;
+	const size_t length = ZSTD_compressCCtx(p_encoder.context, compressed.ptrw(), compressed.size(), p_source, bytes, level);
+	if (ZSTD_isError(length) || !length || !backing->store_buffer(compressed.ptr(), length)) {
 		return false;
 	}
 	page.length = length;
@@ -3257,19 +3290,29 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 	if (view.surfaces) {
 		// Synchronize both banks once, then mirror only changed charts.
 		// Live charts use separate interleaved banks.
-		const bool sparse = stable_cards >= 24 && !live_count && view.frame;
-		constexpr uint32_t cohort = 128;
+		// Direct light and visibility are still evaluated at the current pose.
+		// A flickering light or a streamed ray LOD must not force every texel
+		// of the indirect cache to be reintegrated on every frame.
+		constexpr uint32_t fast_temporal = 16384 | 512 | 4;
+		const bool rolling = primary_count && (feature_mask & fast_temporal) == fast_temporal && !(feature_mask & 128) &&
+				bones.is_empty() && patches.is_empty() && !dynamic_graph && !live_count;
+		const bool sparse = (rolling || stable_cards >= 24) && !live_count && view.frame;
+		const uint32_t cohort = rolling && stable_cards < 24 ? 16u : 128u;
 		uint32_t work = view.surfaces;
 		if (sparse) {
-			if (stable_cards == 24) {
+			if (rolling ? !rolling_cards : stable_cards == 24) {
 				view.mode = 15;
 				compute(lighting, view, card_texels);
 				view.mode = 0;
 			}
 			view.base_pages |= cohort << 1;
-			// Give each selected chart a whole workgroup. No change in
-			// texel count, ray pattern, or update cadence.
-			work = ((view.surfaces + cohort - 1) / cohort) * 64;
+			// Most streamed charts contain only four samples. Pack several
+			// into a warp while keeping the long-chart loop intact.
+			const uint32_t lanes = rolling ? 4u : 64u;
+			if (rolling) {
+				view.base_pages |= 0x80000000u;
+			}
+			work = ((view.surfaces + cohort - 1) / cohort) * lanes;
 		}
 		// During convergence, parallelize long chart loops on rigid layers.
 		// Bound the dispatch to the single-row limit used by this shader.
@@ -3289,6 +3332,9 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 			view.mode = 16;
 			compute(lighting, view, work);
 		}
+		rolling_cards = rolling && sparse;
+	} else {
+		rolling_cards = false;
 	}
 	stamp("Cluster/cards");
 	if (p_mode != 2 && (feature_mask & 48) == 48) {
@@ -3573,7 +3619,7 @@ void ClusterRendererRD::release() {
 	cut_sizes.clear();
 	eligible_cuts.clear();
 	trim_age = ray_migrations = dynamic_refresh = 0;
-	relight = edited_material = false;
+	rolling_cards = relight = edited_material = false;
 	ray_resizes = ray_allocated = ray_batch_peak = 0;
 	ray_cuts.clear();
 	fallback_blas.clear();
@@ -4280,6 +4326,7 @@ void ClusterRendererRD::bake_archive(void *p_data) {
 }
 
 bool ClusterRendererRD::finish_archive() {
+	mesh_cuts.clear();
 	if (archive_writer.is_started()) {
 		archive_pending.post();
 		archive_writer.wait_to_finish();

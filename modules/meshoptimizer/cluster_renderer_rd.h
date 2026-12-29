@@ -7,6 +7,7 @@
 #include "servers/rendering/rendering_device.h"
 #include "core/os/thread.h"
 #include "core/os/semaphore.h"
+#include "virtual_mesh_3d.h"
 
 // Scene preparation runs before initialize(). Only thread-safe shader and pipeline creation runs off the render thread.
 class ClusterRendererRD : public RefCounted {
@@ -219,6 +220,7 @@ class ClusterRendererRD : public RefCounted {
 	uint32_t previous_suns = 0;
 	bool world_valid = false;
 	bool relight = false, edited_material = false;
+	bool rolling_cards = false;
 	uint32_t dynamic_refresh = 0;
 	bool shadow_valid = false;
 	F4 shadow_updates[65];
@@ -251,6 +253,14 @@ class ClusterRendererRD : public RefCounted {
 	RID bind_pages, bind_rays, palette;
 	bool loaded = false;
 	Vector<DiskPage> archive;
+	// Shared only during a rigid build. Retain the original packed arrays
+	// to keep their storage alive and detect any copy-on-write edits.
+	struct MeshCut {
+		PackedVector3Array vertices;
+		PackedInt32Array indices;
+		Vector<VirtualMesh3D::Page> pages;
+	};
+	HashMap<const Vector3 *, MeshCut> mesh_cuts;
 	Vector<ReadJob> reads;
 	Ref<FileAccess> backing;
 	int64_t task = -1;
@@ -260,7 +270,8 @@ class ClusterRendererRD : public RefCounted {
 	static bool valid_triangle(const Triangle &p_triangle, uint32_t p_material, int p_vertices);
 	void read_batch();
 	void finish_reads();
-	bool store_page(const Triangle *p_source, uint32_t p_count, bool p_root);
+	struct PageEncoder;
+	bool store_page(const Triangle *p_source, uint32_t p_count, bool p_root, PageEncoder &p_encoder);
 	Vector<Transform3D> transforms;
 	Vector<Vector<int>> remaps;
 	Vector<Transform3D> original;
