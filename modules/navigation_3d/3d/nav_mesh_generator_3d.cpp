@@ -314,10 +314,12 @@ void NavMeshGenerator3D::generator_bake_from_source_geometry_data(NavMeshGenerat
 	Vector<int> source_geometry_indices;
 	Vector<NavigationMeshSourceGeometryData3D::ProjectedObstruction> projected_obstructions;
 
+	AABB filter = p_navigation_mesh->get_filter_baking_aabb();
+	filter.position += p_navigation_mesh->get_filter_baking_aabb_offset();
 	p_source_geometry_data->get_data(
 			source_geometry_vertices,
 			source_geometry_indices,
-			projected_obstructions);
+			projected_obstructions, filter);
 
 	if (source_geometry_vertices.size() < 3 || source_geometry_indices.size() < 3) {
 		return;

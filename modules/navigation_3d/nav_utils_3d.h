@@ -110,6 +110,9 @@ struct NavigationPoly {
 	/// This poly.
 	const Polygon *poly = nullptr;
 
+	// Per-query-slot stamp. A polygon is initialized on first use by a search.
+	uint32_t search_id = 0;
+
 	/// Index in the heap of traversable polygons.
 	uint32_t traversable_poly_index = UINT32_MAX;
 

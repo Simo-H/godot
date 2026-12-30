@@ -5726,7 +5726,19 @@ RenderingDevice::DrawListID RenderingDevice::draw_list_begin_for_screen(DisplayS
 	clear_value.color = p_clear_color;
 
 	RDD::RenderPassID render_pass = driver->swap_chain_get_render_pass(sc_it->value);
-	draw_graph.add_draw_list_begin(render_pass, fb_it->value, viewport, RDG::ATTACHMENT_OPERATION_CLEAR, clear_value, RDD::PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, RDD::BreadcrumbMarker::BLIT_PASS, split_swapchain_into_its_own_cmd_buffer);
+	// On uncapped Windows NVIDIA Vulkan the offscreen pass and final blit can
+	// both block in vkQueueSubmit. Record them together. The normal acquire
+	// wait, final fence and present signal remain on this submission.
+	bool split = split_swapchain_into_its_own_cmd_buffer;
+#ifdef WINDOWS_ENABLED
+	static const bool combine_blit = OS::get_singleton()->get_current_rendering_driver_name() == "vulkan" &&
+			OS::get_singleton()->get_environment("GODOT_VULKAN_SPLIT_BLIT") != "1";
+	if (combine_blit && device.vendor == RenderingContextDriver::Vendor::VENDOR_NVIDIA &&
+			context->surface_get_vsync_mode(surface) == DisplayServerEnums::VSYNC_DISABLED) {
+		split = false;
+	}
+#endif
+	draw_graph.add_draw_list_begin(render_pass, fb_it->value, viewport, RDG::ATTACHMENT_OPERATION_CLEAR, clear_value, RDD::PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, RDD::BreadcrumbMarker::BLIT_PASS, split);
 
 	draw_graph.add_draw_list_set_viewport(viewport);
 	draw_graph.add_draw_list_set_scissor(viewport);
@@ -8215,7 +8227,17 @@ void RenderingDevice::swap_buffers(bool p_present) {
 
 	// Coalesce bursts of pipeline creation. Only the main device owns a
 	// disk cache. No worker or draw call should have to query its size.
-	if (pipeline_cache_enabled && frames_drawn % 60 == 0 && pipeline_cache_dirty.is_set()) {
+	// Serializing a large cache on a worker can still contend with queue
+	// submission inside the driver. In desktop NVIDIA Vulkan players keep
+	// the live cache, and persist it once at device shutdown (see finalize).
+#if defined(WINDOWS_ENABLED) && !defined(TOOLS_ENABLED)
+	static const bool defer_cache_save = OS::get_singleton()->get_current_rendering_driver_name() == "vulkan" &&
+			OS::get_singleton()->get_environment("GODOT_VULKAN_DEFER_CACHE_SAVE") != "0";
+	const bool save_during_play = !defer_cache_save || device.vendor != RenderingContextDriver::Vendor::VENDOR_NVIDIA;
+#else
+	const bool save_during_play = true;
+#endif
+	if (pipeline_cache_enabled && save_during_play && frames_drawn % 60 == 0 && pipeline_cache_dirty.is_set()) {
 		update_pipeline_cache();
 	}
 	if (trace_pacing) {
@@ -8387,7 +8409,10 @@ uint64_t RenderingDevice::get_memory_usage(MemoryType p_type) const {
 void RenderingDevice::_begin_frame(bool p_presented) {
 	GodotProfileZoneGroupedFirst(_profile_zone, "_stall_for_frame");
 	// Before writing to this frame, wait for it to be finished.
+	static const bool trace = OS::get_singleton()->get_environment("GODOT_PACING_TRACE") == "1";
+	const uint64_t start = trace ? OS::get_singleton()->get_ticks_usec() : 0;
 	_stall_for_frame(frame);
+	const uint64_t recycled = trace ? OS::get_singleton()->get_ticks_usec() : 0;
 
 	if (command_pool_reset_enabled) {
 		GodotProfileZoneGrouped(_profile_zone, "driver->command_pool_reset");
@@ -8401,6 +8426,7 @@ void RenderingDevice::_begin_frame(bool p_presented) {
 		driver->linear_uniform_set_pools_reset(frame);
 	}
 
+	const uint64_t reset = trace ? OS::get_singleton()->get_ticks_usec() : 0;
 	// Begin recording on the frame's command buffers.
 	GodotProfileZoneGrouped(_profile_zone, "driver->begin_segment");
 	driver->begin_segment(frame, frames_drawn++);
@@ -8414,6 +8440,12 @@ void RenderingDevice::_begin_frame(bool p_presented) {
 	// Erase pending resources.
 	GodotProfileZoneGrouped(_profile_zone, "_free_pending_resources");
 	_free_pending_resources(frame);
+	if (trace) {
+		const uint64_t now = OS::get_singleton()->get_ticks_usec();
+		if (now - start >= 8000) {
+			print_line(vformat("Device recycle draw=%d end_us=%d fence_download_us=%d pools_us=%d begin_free_us=%d", frames_drawn, now, recycled - start, reset - recycled, now - reset));
+		}
+	}
 
 	// Advance staging buffers if used.
 	if (upload_staging_buffers.used) {
@@ -8452,6 +8484,8 @@ void RenderingDevice::_end_frame() {
 	}
 
 	// The command buffer must be copied into a stack variable as the driver workarounds can change the command buffer in use.
+	static const bool trace_record = OS::get_singleton()->get_environment("GODOT_PACING_TRACE") == "1";
+	const uint64_t record_start = trace_record ? OS::get_singleton()->get_ticks_usec() : 0;
 	RDD::CommandBufferID command_buffer = frames[frame].command_buffer;
 	GodotProfileZoneGroupedFirst(_profile_zone, "_submit_transfer_workers");
 	_submit_transfer_workers(command_buffer);
@@ -8467,11 +8501,26 @@ void RenderingDevice::_end_frame() {
 #endif
 
 	GodotProfileZoneGrouped(_profile_zone, "draw_graph.end");
+	const uint64_t graph_start = trace_record ? OS::get_singleton()->get_ticks_usec() : 0;
 	draw_graph.end(reorder_commands, full_barriers, command_buffer, frames[frame].command_buffer_pool);
+	const uint64_t close_start = trace_record ? OS::get_singleton()->get_ticks_usec() : 0;
 	GodotProfileZoneGrouped(_profile_zone, "driver->command_buffer_end");
 	driver->command_buffer_end(command_buffer);
 	GodotProfileZoneGrouped(_profile_zone, "driver->end_segment");
 	driver->end_segment();
+	if (trace_record) {
+		const uint64_t end = OS::get_singleton()->get_ticks_usec();
+		static thread_local uint64_t peak = 0, transfers = 0, graph = 0, close = 0, count = 0, sum = 0;
+		sum += end - record_start;
+		peak = MAX(peak, end - record_start);
+		transfers = MAX(transfers, graph_start - record_start);
+		graph = MAX(graph, close_start - graph_start);
+		close = MAX(close, end - close_start);
+		if (++count == 120 || end - record_start >= 4000) {
+			print_line(vformat("Device record frames=%d sum_us=%d peak_us=%d transfers_us=%d graph_us=%d close_us=%d end_us=%d", count, sum, peak, transfers, graph, close, end));
+			peak = transfers = graph = close = count = sum = 0;
+		}
+	}
 }
 
 void RenderingDevice::execute_chained_cmds(bool p_present_swap_chain, RenderingDeviceDriver::FenceID p_draw_fence,

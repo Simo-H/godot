@@ -115,6 +115,7 @@ class CommandQueueMT {
 	uint32_t sync_tail = 0;
 	uint32_t sync_awaiters = 0;
 	WorkerThreadPool::TaskID pump_task_id = WorkerThreadPool::INVALID_TASK_ID;
+	bool coalesce_wakeups = false;
 	uint64_t flush_read_ptr = 0;
 	std::atomic<bool> pending{ false };
 
@@ -134,9 +135,14 @@ class CommandQueueMT {
 
 	template <typename T, bool NeedsSync, typename... Args>
 	_FORCE_INLINE_ void _push_internal(MutexLock<BinaryMutex> &p_lock, Args &&...p_args) {
+		// The pump drains through the last command under this same mutex,
+		// including commands appended while it has unlocked to run a call.
+		// Only the first push after clear() needs to wake a sleeping pump.
+		// Always notify on a fence, including the initialization handshake.
+		const bool wake = NeedsSync || !coalesce_wakeups || command_mem.is_empty();
 		create_command<T>(std::forward<Args>(p_args)...);
 
-		if (pump_task_id != WorkerThreadPool::INVALID_TASK_ID) {
+		if (wake && pump_task_id != WorkerThreadPool::INVALID_TASK_ID) {
 			WorkerThreadPool::get_singleton()->notify_yield_over(pump_task_id);
 		}
 
@@ -278,9 +284,10 @@ public:
 		_flush();
 	}
 
-	void set_pump_task_id(WorkerThreadPool::TaskID p_task_id) {
+	void set_pump_task_id(WorkerThreadPool::TaskID p_task_id, bool p_coalesce_wakeups = false) {
 		MutexLock lock(mutex);
 		pump_task_id = p_task_id;
+		coalesce_wakeups = p_coalesce_wakeups;
 	}
 
 	CommandQueueMT() {

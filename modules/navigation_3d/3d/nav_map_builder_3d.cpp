@@ -209,14 +209,44 @@ void NavMapBuilder3D::_build_step_edge_connection_margin_connections(NavMapItera
 
 	const real_t edge_connection_margin_squared = edge_connection_margin * edge_connection_margin;
 
+	// Free edges arrive in region order. Reject whole runs outside the
+	// search margin before projecting edge pairs. Preserve the original
+	// iteration order, including ties at tile corners.
+	LocalVector<AABB> edge_boxes;
+	LocalVector<AABB> run_boxes;
+	LocalVector<uint32_t> run_ends;
+	edge_boxes.reserve(free_edges.size());
+	for (uint32_t i = 0; i < free_edges.size(); i++) {
+		const Connection &edge = free_edges[i];
+		AABB box(edge.pathway_start, Vector3());
+		box.expand_to(edge.pathway_end);
+		edge_boxes.push_back(box);
+		if (i == 0 || edge.polygon->owner != free_edges[i - 1].polygon->owner) {
+			run_boxes.push_back(box);
+			run_ends.push_back(i + 1);
+		} else {
+			run_boxes[run_boxes.size() - 1].merge_with(box);
+			run_ends[run_ends.size() - 1] = i + 1;
+		}
+	}
+
 	for (uint32_t i = 0; i < free_edges.size(); i++) {
 		const Connection &free_edge = free_edges[i];
 		const Vector3 &edge_p1 = free_edge.pathway_start;
 		const Vector3 &edge_p2 = free_edge.pathway_end;
 
+		const AABB query = edge_boxes[i].grow(edge_connection_margin + CMP_EPSILON);
+		uint32_t next_run = 0;
 		for (uint32_t j = 0; j < free_edges.size(); j++) {
+			if (next_run == 0 || j == run_ends[next_run - 1]) {
+				uint32_t run = next_run++;
+				if (free_edge.polygon->owner == free_edges[j].polygon->owner || !query.intersects_inclusive(run_boxes[run])) {
+					j = run_ends[run] - 1;
+					continue;
+				}
+			}
 			const Connection &other_edge = free_edges[j];
-			if (i == j || free_edge.polygon->owner == other_edge.polygon->owner) {
+			if (!query.intersects_inclusive(edge_boxes[j])) {
 				continue;
 			}
 
@@ -310,11 +340,36 @@ void NavMapBuilder3D::_build_step_navlink_connections(NavMapIterationBuild3D &r_
 				continue;
 			}
 
-			for (Polygon &polyon : region->navmesh_polygons) {
+			// Reuse the region's padded world-space bounds for link attachment.
+			// Visit candidates in the original order so strict distance ties
+			// choose the same polygon, even on shared edges.
+			const auto possible = [link_connection_radius](const AABB &p_box, const Vector3 &p_point) {
+				const Vector3 d = p_point - p_box.position;
+				return d.x >= -link_connection_radius && d.x <= p_box.size.x + link_connection_radius &&
+						d.z >= -link_connection_radius && d.z <= p_box.size.z + link_connection_radius &&
+						d.y >= -link_connection_radius && d.y <= p_box.size.y + link_connection_radius;
+			};
+			constexpr uint32_t block_size = NavRegionIteration3D::POLYGONS_PER_BLOCK;
+			const uint32_t size = region->navmesh_polygons.size();
+			const bool indexed = region->polygon_bounds.size() == size && region->block_bounds.size() == (size + block_size - 1) / block_size;
+			for (uint32_t i = 0; i < size; i++) {
+				if (indexed && i % block_size == 0) {
+					const AABB &block = region->block_bounds[i / block_size];
+					if (!possible(block, link_start_pos) && !possible(block, link_end_pos)) {
+						i += block_size - 1;
+						continue;
+					}
+				}
+				const bool check_start = !indexed || possible(region->polygon_bounds[i], link_start_pos);
+				const bool check_end = !indexed || possible(region->polygon_bounds[i], link_end_pos);
+				if (!check_start && !check_end) {
+					continue;
+				}
+				Polygon &polyon = region->navmesh_polygons[i];
 				for (uint32_t point_id = 2; point_id < polyon.vertices.size(); point_id += 1) {
 					const Face3 face(polyon.vertices[0], polyon.vertices[point_id - 1], polyon.vertices[point_id]);
 
-					{
+					if (check_start) {
 						const Vector3 start_point = face.get_closest_point_to(link_start_pos);
 						const real_t sqr_dist = start_point.distance_squared_to(link_start_pos);
 
@@ -326,7 +381,7 @@ void NavMapBuilder3D::_build_step_navlink_connections(NavMapIterationBuild3D &r_
 						}
 					}
 
-					{
+					if (check_end) {
 						const Vector3 end_point = face.get_closest_point_to(link_end_pos);
 						const real_t sqr_dist = end_point.distance_squared_to(link_end_pos);
 

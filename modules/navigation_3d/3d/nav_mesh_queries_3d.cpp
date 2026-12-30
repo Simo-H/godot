@@ -255,8 +255,16 @@ void NavMeshQueries3D::_query_task_find_start_end_positions(NavMeshPathQueryTask
 					delta.y >= -p_radius && delta.y <= p_box.size.y + p_radius;
 		};
 		const auto &polygons = region->get_navmesh_polygons();
-		const bool indexed = region->polygon_bounds.size() == polygons.size();
 		constexpr uint32_t block_size = NavRegionIteration3D::POLYGONS_PER_BLOCK;
+		const bool indexed = region->polygon_bounds.size() == polygons.size() && region->block_bounds.size() == (polygons.size() + block_size - 1) / block_size;
+		if (indexed) {
+			const AABB bounds = region->get_bounds();
+			const Vector3 extent = bounds.position.abs() + bounds.size;
+			const real_t padding = CMP_EPSILON * MAX(real_t(1), extent[extent.max_axis_index()]);
+			if (!possible(bounds, p_query_task.start_position, begin_d + padding) && !possible(bounds, p_query_task.target_position, end_d + padding)) {
+				continue;
+			}
+		}
 		for (uint32_t i = 0; i < polygons.size(); i++) {
 			if (indexed && i % block_size == 0) {
 				const AABB &block = region->block_bounds[i / block_size];
@@ -321,7 +329,17 @@ void NavMeshQueries3D::_query_task_search_polygon_connections(NavMeshPathQueryTa
 	real_t new_traveled_distance = p_least_cost_poly.entry.distance_to(new_entry) * poly_travel_cost + p_poly_enter_cost + p_least_cost_poly.traveled_distance;
 
 	// Check if the neighbor polygon has already been processed.
-	NavigationPoly &neighbor_poly = navigation_polys[p_query_task.path_query_slot->poly_to_id[p_connection.polygon]];
+	// The map builder appends each region's polygons in local id order.
+	// Links and transitions to other regions still need the map lookup.
+	const uint32_t neighbor_id = connection_owner == p_least_cost_poly.poly->owner ?
+			p_least_cost_id - p_least_cost_poly.poly->id + p_connection.polygon->id :
+			p_query_task.path_query_slot->poly_to_id[p_connection.polygon];
+	DEV_ASSERT(neighbor_id == p_query_task.path_query_slot->poly_to_id[p_connection.polygon]);
+	NavigationPoly &neighbor_poly = navigation_polys[neighbor_id];
+	if (neighbor_poly.search_id != p_query_task.path_query_slot->search_id) {
+		neighbor_poly.reset();
+		neighbor_poly.search_id = p_query_task.path_query_slot->search_id;
+	}
 	if (new_traveled_distance < neighbor_poly.traveled_distance) {
 		// Add the polygon to the heap of polygons to traverse next.
 		neighbor_poly.back_navigation_poly_id = p_least_cost_id;
@@ -356,12 +374,20 @@ void NavMeshQueries3D::_query_task_build_path_corridor(NavMeshPathQueryTask3D &p
 	traversable_polys.clear();
 
 	LocalVector<NavigationPoly> &navigation_polys = p_query_task.path_query_slot->path_corridor;
-	for (NavigationPoly &polygon : navigation_polys) {
-		polygon.reset();
+	// Slots are exclusive to one task. Leave the rest of the map untouched
+	// for local paths and invalidate every stamp on counter wraparound.
+	uint32_t &search_id = p_query_task.path_query_slot->search_id;
+	if (++search_id == 0) {
+		for (NavigationPoly &polygon : navigation_polys) {
+			polygon.search_id = 0;
+		}
+		search_id = 1;
 	}
 
 	// Initialize the matching navigation polygon.
 	NavigationPoly &begin_navigation_poly = navigation_polys[p_query_task.path_query_slot->poly_to_id[begin_poly]];
+	begin_navigation_poly.reset();
+	begin_navigation_poly.search_id = search_id;
 	begin_navigation_poly.poly = begin_poly;
 	begin_navigation_poly.entry = begin_point;
 	begin_navigation_poly.back_navigation_edge_pathway_start = begin_point;
@@ -484,7 +510,7 @@ void NavMeshQueries3D::_query_task_build_path_corridor(NavMeshPathQueryTask3D &p
 			reachable_end = nullptr;
 		} else {
 			// Pop the polygon with the lowest travel cost from the heap of traversable polygons.
-			least_cost_id = p_query_task.path_query_slot->poly_to_id[traversable_polys.pop()->poly];
+			least_cost_id = uint32_t(traversable_polys.pop() - navigation_polys.ptr());
 
 			// Store the farthest reachable end polygon in case our goal is not reachable.
 			if (is_reachable) {
@@ -991,7 +1017,27 @@ ClosestPointQueryResult NavMeshQueries3D::map_iteration_get_closest_point_info(c
 
 	const LocalVector<Ref<NavRegionIteration3D>> &regions = p_map_iteration.region_iterations;
 	for (const Ref<NavRegionIteration3D> &region : regions) {
-		for (const Polygon &polygon : region->get_navmesh_polygons()) {
+		// Reuse the immutable, padded bounds from path endpoint queries.
+		// Keep the exact projection and polygon order for shared-edge ties.
+		const auto &polygons = region->get_navmesh_polygons();
+		constexpr uint32_t block_size = NavRegionIteration3D::POLYGONS_PER_BLOCK;
+		const bool indexed = region->polygon_bounds.size() == polygons.size() && region->block_bounds.size() == (polygons.size() + block_size - 1) / block_size;
+		const auto too_far = [&](const AABB &p_box) {
+			const Vector3 delta = p_point - p_box.position;
+			const Vector3 outside = (-delta).max(delta - p_box.size).max(Vector3());
+			return outside.length_squared() > closest_point_distance_squared;
+		};
+		for (uint32_t i = 0; i < polygons.size(); i++) {
+			if (indexed) {
+				if (i % block_size == 0 && too_far(region->block_bounds[i / block_size])) {
+					i += block_size - 1;
+					continue;
+				}
+				if (too_far(region->polygon_bounds[i])) {
+					continue;
+				}
+			}
+			const Polygon &polygon = polygons[i];
 			Vector3 plane_normal = (polygon.vertices[1] - polygon.vertices[0]).cross(polygon.vertices[2] - polygon.vertices[0]);
 			Vector3 closest_on_polygon;
 			real_t closest = FLT_MAX;

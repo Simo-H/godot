@@ -30,6 +30,8 @@
 
 #pragma once
 
+#include "core/os/semaphore.h"
+#include "core/os/thread.h"
 #include "core/templates/hash_map.h"
 #include "core/templates/paged_allocator.h"
 #include "core/templates/rb_map.h"
@@ -352,6 +354,8 @@ private:
 	struct Fence {
 		VkFence vk_fence = VK_NULL_HANDLE;
 		CommandQueue *queue_signaled_from = nullptr;
+		bool pending_present = false;
+		bool submit_failed = false;
 	};
 
 public:
@@ -377,6 +381,7 @@ public:
 	// ----- QUEUE -----
 private:
 	struct CommandQueue {
+		bool main = false;
 		LocalVector<VkSemaphore> image_semaphores;
 		LocalVector<SwapChain *> image_semaphores_swap_chains;
 		LocalVector<uint32_t> pending_semaphores_for_execute;
@@ -386,6 +391,43 @@ private:
 		uint32_t queue_family = 0;
 		uint32_t queue_index = 0;
 	};
+
+	VkResult _submit(CommandQueue *p_queue, const VkSubmitInfo &p_info, VkFence p_fence, uint32_t p_presents);
+
+	// A single packet owns all Vulkan input arrays until both calls return.
+	// Only the render thread changes queue, fence and swap-chain bookkeeping.
+	struct PresentJob {
+		Thread thread;
+		Semaphore start, present_ready, done;
+		bool deferred = false; // Owned by the render thread.
+		bool paired = false; // Immutable from start.post() to done.wait().
+		uint64_t posted_us = 0;
+		uint64_t dispatch_us = 0;
+		uint64_t submit_us = 0;
+		uint64_t present_lock_us = 0;
+		uint32_t defer_frames = 0; // Render thread only.
+		bool stop = false;
+		CommandQueue *queue = nullptr;
+		SwapChain *chain = nullptr;
+		Fence *fence = nullptr;
+		VkCommandBuffer buffer = VK_NULL_HANDLE;
+		// Keep the acquire and upload dependencies alive across the handoff.
+		// Larger or unusual batches retain the synchronous submission path.
+		static constexpr uint32_t MAX_WAITS = 16;
+		uint32_t wait_count = 0;
+		VkSemaphore waits[MAX_WAITS] = {};
+		VkPipelineStageFlags stages[MAX_WAITS] = {};
+		VkSemaphore rendered = VK_NULL_HANDLE;
+		VkSwapchainKHR swapchain = VK_NULL_HANDLE;
+		uint32_t index = 0;
+		VkResult submit_result = VK_SUCCESS;
+		VkResult present_result = VK_SUCCESS;
+		uint64_t present_us = 0;
+	} present_job;
+
+	static void _present_loop(void *p_driver);
+	void _release_present();
+	void _drain_present();
 
 public:
 	virtual CommandQueueID command_queue_create(CommandQueueFamilyID p_cmd_queue_family, bool p_identify_as_main_queue = false) override final;
@@ -428,6 +470,14 @@ public:
 
 private:
 	struct SwapChain {
+		bool async_present = false;
+		bool reserve_enabled = false;
+		bool reserve_in_flight = false;
+		VkFence reserve_fence = VK_NULL_HANDLE;
+		uint32_t reserved_image = UINT_MAX;
+		uint32_t reserved_semaphore = UINT_MAX;
+		CommandQueue *reserved_queue = nullptr;
+		uint32_t reserve_hits = 0, reserve_misses = 0;
 		VkSwapchainKHR vk_swapchain = VK_NULL_HANDLE;
 		RenderingContextDriver::SurfaceID surface = RenderingContextDriver::SurfaceID();
 		VkFormat format = VK_FORMAT_UNDEFINED;
@@ -449,6 +499,8 @@ private:
 
 	bool _determine_swap_chain_format(RenderingContextDriver::SurfaceID p_surface, VkFormat &r_format, VkColorSpaceKHR &r_color_space, RDD::ColorSpace &r_rdd_color_space);
 	void _swap_chain_release(SwapChain *p_swap_chain);
+	VkResult _acquire_image(CommandQueue *command_queue, SwapChain *swap_chain, bool p_reserve, uint32_t &r_index, uint32_t &r_semaphore);
+	void _reserve_image(CommandQueue *p_queue, SwapChain *p_chain);
 
 public:
 	virtual SwapChainID swap_chain_create(RenderingContextDriver::SurfaceID p_surface) override final;
