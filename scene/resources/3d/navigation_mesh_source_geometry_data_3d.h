@@ -35,10 +35,19 @@
 
 class NavigationMeshSourceGeometryData3D : public Resource {
 	GDCLASS(NavigationMeshSourceGeometryData3D, Resource);
-	RWLock geometry_rwlock;
+	mutable RWLock geometry_rwlock;
 
-	Vector<float> vertices;
-	Vector<int> indices;
+	// Logical geometry includes the ordered tail below. A bake worker can
+	// expand the snapshots without touching any scene nodes or resources.
+	struct TriangleBatch {
+		PackedVector3Array points;
+		PackedInt32Array triangles;
+		Transform3D transform;
+	};
+	mutable Vector<TriangleBatch> batches;
+	mutable Vector<AABB> batch_bounds;
+	mutable Vector<float> vertices;
+	mutable Vector<int> indices;
 
 	AABB bounds;
 	bool bounds_dirty = true;
@@ -58,7 +67,8 @@ private:
 	void _add_vertex(const Vector3 &p_vec3);
 	void _add_mesh(const Ref<Mesh> &p_mesh, const Transform3D &p_xform);
 	void _add_mesh_array(const Array &p_array, const Transform3D &p_xform);
-	void _add_faces(const PackedVector3Array &p_faces, const Transform3D &p_xform);
+	void _append_triangles(const PackedVector3Array &p_points, const PackedInt32Array &p_indices, const Transform3D &p_xform) const;
+	void _expand_batches() const;
 
 public:
 	struct ProjectedObstruction {
@@ -101,7 +111,7 @@ public:
 	Array get_projected_obstructions() const;
 
 	void set_data(const Vector<float> &p_vertices, const Vector<int> &p_indices, Vector<ProjectedObstruction> &p_projected_obstructions);
-	void get_data(Vector<float> &r_vertices, Vector<int> &r_indices, Vector<ProjectedObstruction> &r_projected_obstructions);
+	void get_data(Vector<float> &r_vertices, Vector<int> &r_indices, Vector<ProjectedObstruction> &r_projected_obstructions, const AABB &p_filter = AABB());
 
 	AABB get_bounds();
 

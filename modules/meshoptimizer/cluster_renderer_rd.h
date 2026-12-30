@@ -50,6 +50,7 @@ class ClusterRendererRD : public RefCounted {
 		PackedByteArray raw;
 		uint32_t last_used = 0;
 		bool cold = false;
+		bool prefetched = false;
 	};
 	struct ReadJob {
 		int page;
@@ -220,6 +221,7 @@ class ClusterRendererRD : public RefCounted {
 	uint32_t previous_suns = 0;
 	bool world_valid = false;
 	bool relight = false, edited_material = false;
+	uint32_t card_work[16] = {};
 	bool rolling_cards = false;
 	uint32_t dynamic_refresh = 0;
 	bool shadow_valid = false;
@@ -323,6 +325,10 @@ class ClusterRendererRD : public RefCounted {
 	uint32_t budget = 100000, capacity = 0, generation = 0, feature_mask = 7;
 	uint32_t uploads = 0, evictions = 0, resident = 0;
 	void feedback(PackedByteArray p_bytes, int64_t p_generation);
+	Vector3 last_eye, predicted_eye;
+	bool eye_valid = false, forecast_pending = false;
+	uint32_t predicted_reads = 0, prediction_hits = 0, preserved_pages = 0, repacks = 0;
+	void forecast_pages(Vector3 p_eye);
 	void stream();
 	void update_pressure();
 	// Additional complete cuts for frequently hit rigid archive surfaces.

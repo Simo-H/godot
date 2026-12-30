@@ -38,6 +38,10 @@
 
 #include <thirdparty/misc/smolv.h>
 
+#ifdef WINDOWS_ENABLED
+#include <windows.h>
+#endif
+
 #if defined(SWAPPY_FRAME_PACING_ENABLED)
 #include "platform/android/java_godot_wrapper.h"
 #include "platform/android/os_android.h"
@@ -3134,6 +3138,11 @@ RDD::FenceID RenderingDeviceDriverVulkan::fence_create() {
 
 Error RenderingDeviceDriverVulkan::fence_wait(FenceID p_fence) {
 	Fence *fence = (Fence *)(p_fence.id);
+	if (fence->pending_present) {
+		_drain_present();
+	}
+	// A rejected asynchronous submission cannot signal its fence.
+	ERR_FAIL_COND_V(fence->submit_failed, FAILED);
 	VkResult fence_status = vkGetFenceStatus(vk_device, fence->vk_fence);
 	if (fence_status == VK_NOT_READY) {
 		VkResult err = vkWaitForFences(vk_device, 1, &fence->vk_fence, VK_TRUE, UINT64_MAX);
@@ -3165,6 +3174,9 @@ Error RenderingDeviceDriverVulkan::fence_wait(FenceID p_fence) {
 
 void RenderingDeviceDriverVulkan::fence_free(FenceID p_fence) {
 	Fence *fence = (Fence *)(p_fence.id);
+	if (fence->pending_present) {
+		_drain_present();
+	}
 	vkDestroyFence(vk_device, fence->vk_fence, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_FENCE));
 	memdelete(fence);
 }
@@ -3259,6 +3271,7 @@ RDD::CommandQueueID RenderingDeviceDriverVulkan::command_queue_create(CommandQue
 
 	// Create the virtual queue.
 	CommandQueue *command_queue = memnew(CommandQueue);
+	command_queue->main = p_identify_as_main_queue;
 	command_queue->queue_family = family_index;
 	command_queue->queue_index = picked_queue_index;
 	queue_family[picked_queue_index].virtual_count++;
@@ -3271,12 +3284,155 @@ RDD::CommandQueueID RenderingDeviceDriverVulkan::command_queue_create(CommandQue
 	return CommandQueueID(command_queue);
 }
 
+VkResult RenderingDeviceDriverVulkan::_submit(CommandQueue *p_queue, const VkSubmitInfo &p_info, VkFence p_fence, uint32_t p_presents) {
+	static const bool trace_pacing = OS::get_singleton()->get_environment("GODOT_PACING_TRACE") == "1";
+	Queue &device_queue = queue_families[p_queue->queue_family][p_queue->queue_index];
+	const uint64_t before_lock = trace_pacing ? OS::get_singleton()->get_ticks_usec() : 0;
+	device_queue.submit_mutex.lock();
+	const uint64_t before_submit = trace_pacing ? OS::get_singleton()->get_ticks_usec() : 0;
+	const VkResult err = vkQueueSubmit(device_queue.queue, 1, &p_info, p_fence);
+	device_queue.submit_mutex.unlock();
+	if (trace_pacing) {
+		const uint64_t finish = OS::get_singleton()->get_ticks_usec();
+		// Account for both halves of a split frame, without logging each call.
+		static thread_local uint64_t calls = 0, presents = 0, max_wait = 0, max_call = 0, sum_call = 0;
+		calls++;
+		sum_call += finish - before_submit;
+		max_wait = MAX(max_wait, before_submit - before_lock);
+		max_call = MAX(max_call, finish - before_submit);
+		if (p_presents && ++presents == 120) {
+			print_line(vformat("Vulkan submits end_us=%d frames=120 calls=%d sum_us=%d max_us=%d max_lock_us=%d", finish, calls, sum_call, max_call, max_wait));
+			calls = presents = max_wait = max_call = sum_call = 0;
+		}
+		if (finish - before_lock >= 4000) {
+			print_line(vformat("Vulkan slow end_us=%d lock_us=%d call_us=%d family=%d present=%d waits=%d", finish, before_submit - before_lock, finish - before_submit, p_queue->queue_family, p_presents, p_info.waitSemaphoreCount));
+		}
+		if (finish - before_lock >= 25000) {
+			print_line(vformat("Vulkan submit spike end_us=%d lock_us=%d call_us=%d family=%d index=%d", finish, before_submit - before_lock, finish - before_submit, p_queue->queue_family, p_queue->queue_index));
+		}
+	}
+	return err;
+}
+
+void RenderingDeviceDriverVulkan::_present_loop(void *p_driver) {
+	Thread::set_name("VulkanPresent");
+#ifdef WINDOWS_ENABLED
+	// This dedicated worker only wakes to feed one graphics queue. Keep it
+	// ahead of background compilation and tile jobs, below realtime priority.
+	if (OS::get_singleton()->get_environment("GODOT_VULKAN_PRESENT_PRIORITY") != "0") {
+		SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+	}
+#endif
+	auto *driver = static_cast<RenderingDeviceDriverVulkan *>(p_driver);
+	PresentJob &job = driver->present_job;
+	while (true) {
+		job.start.wait();
+		if (job.stop) {
+			return;
+		}
+		const uint64_t dispatched = job.posted_us ? OS::get_singleton()->get_ticks_usec() : 0;
+		job.dispatch_us = dispatched - job.posted_us;
+		VkSubmitInfo submit = {};
+		submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+		submit.waitSemaphoreCount = job.wait_count;
+		submit.pWaitSemaphores = job.waits;
+		submit.pWaitDstStageMask = job.stages;
+		submit.commandBufferCount = 1;
+		submit.pCommandBuffers = &job.buffer;
+		submit.signalSemaphoreCount = 1;
+		submit.pSignalSemaphores = &job.rendered;
+		job.present_result = VK_SUCCESS;
+		job.present_us = 0;
+		job.present_lock_us = 0;
+		job.submit_result = driver->_submit(job.queue, submit, job.fence->vk_fence, 1);
+		job.submit_us = dispatched ? OS::get_singleton()->get_ticks_usec() - dispatched : 0;
+		// Immediate mode can start presentation as soon as the render
+		// semaphore is submitted. Keep the two-stage handoff for drivers
+		// showing backpressure, or when explicitly requested.
+		if (!job.paired) {
+			job.present_ready.wait();
+		}
+		if (job.submit_result == VK_SUCCESS) {
+			VkPresentInfoKHR present = {};
+			present.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+			present.waitSemaphoreCount = 1;
+			present.pWaitSemaphores = &job.rendered;
+			present.swapchainCount = 1;
+			present.pSwapchains = &job.swapchain;
+			present.pImageIndices = &job.index;
+			Queue &queue = driver->queue_families[job.queue->queue_family][job.queue->queue_index];
+			const uint64_t start = OS::get_singleton()->get_ticks_usec();
+			queue.submit_mutex.lock();
+			job.present_lock_us = job.posted_us ? OS::get_singleton()->get_ticks_usec() - start : 0;
+			job.present_result = driver->device_functions.QueuePresentKHR(queue.queue, &present);
+			queue.submit_mutex.unlock();
+			job.present_us = OS::get_singleton()->get_ticks_usec() - start;
+		}
+		job.done.post();
+	}
+}
+
+void RenderingDeviceDriverVulkan::_release_present() {
+	if (present_job.deferred) {
+		present_job.deferred = false;
+		present_job.present_ready.post();
+	}
+}
+
+void RenderingDeviceDriverVulkan::_drain_present() {
+	_release_present(); // Resize, shutdown or early exit before begin_segment.
+	PresentJob &job = present_job;
+	if (!job.fence) {
+		return;
+	}
+	static const bool trace = OS::get_singleton()->get_environment("GODOT_PACING_TRACE") == "1";
+	const uint64_t start = trace ? OS::get_singleton()->get_ticks_usec() : 0;
+	job.done.wait();
+	job.fence->submit_failed = job.submit_result != VK_SUCCESS;
+	job.fence->pending_present = false;
+	job.fence = nullptr;
+	// Some drivers serialize command pool recycling against presentation.
+	// Stop overlapping those calls temporarily after a long present.
+	if (job.paired && job.present_us >= 4000) {
+		job.defer_frames = 120;
+	}
+	if (trace) {
+		const uint64_t wait = OS::get_singleton()->get_ticks_usec() - start;
+		static thread_local uint64_t count = 0, total = 0, peak = 0, present_peak = 0, upload_frames = 0, paired_frames = 0;
+		upload_frames += job.wait_count > 1;
+		paired_frames += job.paired;
+		if (wait >= 1000 || job.present_us >= 4000 || job.dispatch_us >= 1000 || job.submit_us >= 4000) {
+			print_line(vformat("Vulkan drain end_us=%d wait_us=%d present_us=%d paired=%d dispatch_us=%d submit_us=%d present_lock_us=%d", start + wait, wait, job.present_us, int(job.paired), job.dispatch_us, job.submit_us, job.present_lock_us));
+		}
+		total += wait;
+		peak = MAX(peak, wait);
+		present_peak = MAX(present_peak, job.present_us);
+		if (++count == 120) {
+			print_line(vformat("Vulkan worker frames=120 wait_us=%d max_wait_us=%d max_present_us=%d uploads=%d paired_frames=%d", total, peak, present_peak, upload_frames, paired_frames));
+			count = total = peak = present_peak = upload_frames = paired_frames = 0;
+		}
+	}
+	if (job.submit_result == VK_ERROR_DEVICE_LOST || job.present_result == VK_ERROR_DEVICE_LOST) {
+		print_lost_device_info();
+		CRASH_NOW_MSG("Vulkan device was lost during submission or presentation.");
+	}
+	ERR_FAIL_COND_MSG(job.submit_result != VK_SUCCESS, vformat("Vulkan submission failed: %d", job.submit_result));
+	if (job.present_result == VK_ERROR_OUT_OF_DATE_KHR) {
+		context_driver->surface_set_needs_resize(job.chain->surface, true);
+		return;
+	}
+	ERR_FAIL_COND_MSG(job.present_result != VK_SUCCESS && job.present_result != VK_SUBOPTIMAL_KHR, vformat("Vulkan presentation failed: %d", job.present_result));
+}
+
 Error RenderingDeviceDriverVulkan::command_queue_execute_and_present(CommandQueueID p_cmd_queue, VectorView<SemaphoreID> p_wait_semaphores, VectorView<CommandBufferID> p_cmd_buffers, VectorView<SemaphoreID> p_cmd_semaphores, FenceID p_cmd_fence, VectorView<SwapChainID> p_swap_chains) {
 	static const bool trace_pacing = OS::get_singleton()->get_environment("GODOT_PACING_TRACE") == "1";
 	DEV_ASSERT(p_cmd_queue.id != 0);
 
 	VkResult err;
 	CommandQueue *command_queue = (CommandQueue *)(p_cmd_queue.id);
+	if (command_queue->main) {
+		_drain_present();
+	}
 	Queue &device_queue = queue_families[command_queue->queue_family][command_queue->queue_index];
 	Fence *fence = (Fence *)(p_cmd_fence.id);
 	VkFence vk_fence = (fence != nullptr) ? fence->vk_fence : VK_NULL_HANDLE;
@@ -3348,17 +3504,46 @@ Error RenderingDeviceDriverVulkan::command_queue_execute_and_present(CommandQueu
 		submit_info.signalSemaphoreCount = signal_semaphores.size();
 		submit_info.pSignalSemaphores = signal_semaphores.ptr();
 
-		const uint64_t before_lock = trace_pacing ? OS::get_singleton()->get_ticks_usec() : 0;
-		device_queue.submit_mutex.lock();
-		const uint64_t before_submit = trace_pacing ? OS::get_singleton()->get_ticks_usec() : 0;
-		err = vkQueueSubmit(device_queue.queue, 1, &submit_info, vk_fence);
-		device_queue.submit_mutex.unlock();
-		if (trace_pacing) {
-			const uint64_t finish = OS::get_singleton()->get_ticks_usec();
-			if (finish - before_lock >= 25000) {
-				print_line(vformat("Vulkan submit spike end_us=%d lock_us=%d call_us=%d family=%d index=%d", finish, before_submit - before_lock, finish - before_submit, command_queue->queue_family, command_queue->queue_index));
+		// One acquired image, optionally preceded by transfer submissions.
+		// Only the final graphics job moves to the worker. The transfer queue,
+		// chained commands and shared queues keep their original ordering.
+		SwapChain *single = p_swap_chains.size() == 1 ? (SwapChain *)p_swap_chains[0].id : nullptr;
+		if (single && single->async_present && command_queue->main && device_queue.virtual_count == 1 &&
+				fence && command_buffers.size() == 1 && signal_semaphores.size() == 1 &&
+				wait_semaphores.size() == p_wait_semaphores.size() + 1 && wait_semaphores.size() <= PresentJob::MAX_WAITS) {
+			PresentJob &job = present_job;
+			if (!job.thread.is_started()) {
+				job.thread.start(_present_loop, this);
+			}
+			if (job.thread.is_started()) {
+				job.queue = command_queue;
+				job.chain = single;
+				job.fence = fence;
+				job.buffer = command_buffers[0];
+				job.wait_count = wait_semaphores.size();
+				for (uint32_t i = 0; i < job.wait_count; i++) {
+					job.waits[i] = wait_semaphores[i];
+					job.stages[i] = wait_semaphores_stages[i];
+				}
+				job.rendered = signal_semaphores[0];
+				job.swapchain = single->vk_swapchain;
+				job.index = single->image_index;
+				_reserve_image(command_queue, single);
+				fence->pending_present = true;
+				single->image_index = UINT_MAX;
+				// Let the render thread recycle its command pool before WSI.
+				// Immediate pairing is only for explicit comparisons.
+				static const bool pair_calls = OS::get_singleton()->get_environment("GODOT_VULKAN_PAIR_PRESENT") == "1";
+				job.paired = pair_calls && job.defer_frames == 0 && !single->reserve_enabled;
+				if (job.defer_frames) {
+					job.defer_frames--;
+				}
+				job.deferred = !job.paired;
+				job.posted_us = trace_pacing ? OS::get_singleton()->get_ticks_usec() : 0;
+				job.start.post();
 			}
 		}
+		err = fence && fence->pending_present ? VK_SUCCESS : _submit(command_queue, submit_info, vk_fence, p_swap_chains.size());
 
 		if (err == VK_ERROR_DEVICE_LOST) {
 			print_lost_device_info();
@@ -3377,6 +3562,9 @@ Error RenderingDeviceDriverVulkan::command_queue_execute_and_present(CommandQueu
 			command_queue->pending_semaphores_for_fence.clear();
 		}
 
+		if (fence && fence->pending_present) {
+			return OK;
+		}
 		if (!present_semaphores.is_empty()) {
 			// If command buffers were executed, swap chains must wait on the present semaphore used by the command queue.
 			wait_semaphores = present_semaphores;
@@ -3472,6 +3660,9 @@ void RenderingDeviceDriverVulkan::command_queue_free(CommandQueueID p_cmd_queue)
 
 	CommandQueue *command_queue = (CommandQueue *)(p_cmd_queue.id);
 
+	if (command_queue->main) {
+		_drain_present();
+	}
 	// Erase all the semaphores used for image acquisition.
 	for (VkSemaphore semaphore : command_queue->image_semaphores) {
 		vkDestroySemaphore(vk_device, semaphore, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_SEMAPHORE));
@@ -3718,6 +3909,17 @@ bool RenderingDeviceDriverVulkan::_determine_swap_chain_format(RenderingContextD
 }
 
 void RenderingDeviceDriverVulkan::_swap_chain_release(SwapChain *swap_chain) {
+	// An unused lookahead may have no queue submission waiting on it.
+	if (swap_chain->reserve_fence) {
+		if (swap_chain->reserve_in_flight) {
+			vkWaitForFences(vk_device, 1, &swap_chain->reserve_fence, VK_TRUE, UINT64_MAX);
+		}
+		vkDestroyFence(vk_device, swap_chain->reserve_fence, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_FENCE));
+		swap_chain->reserve_fence = VK_NULL_HANDLE;
+		swap_chain->reserve_in_flight = false;
+	}
+	swap_chain->reserved_image = UINT_MAX;
+	swap_chain->reserved_queue = nullptr;
 	// Destroy views and framebuffers associated to the swapchain's images.
 	for (FramebufferID framebuffer : swap_chain->framebuffers) {
 		framebuffer_free(framebuffer);
@@ -3774,6 +3976,7 @@ RenderingDeviceDriver::SwapChainID RenderingDeviceDriverVulkan::swap_chain_creat
 }
 
 Error RenderingDeviceDriverVulkan::swap_chain_resize(CommandQueueID p_cmd_queue, SwapChainID p_swap_chain, uint32_t p_desired_framebuffer_count) {
+	_drain_present();
 	DEV_ASSERT(p_cmd_queue.id != 0);
 	DEV_ASSERT(p_swap_chain.id != 0);
 
@@ -3876,6 +4079,23 @@ Error RenderingDeviceDriverVulkan::swap_chain_resize(CommandQueueID p_cmd_queue,
 
 	// Clamp the desired image count to the surface's capabilities.
 	uint32_t desired_swapchain_images = MAX(p_desired_framebuffer_count, surface_capabilities.minImageCount);
+#if defined(WINDOWS_ENABLED) && defined(THREADS_ENABLED)
+	// A separate queue or a shared hardware queue must retain synchronous ordering.
+	swap_chain->async_present = !VulkanHooks::get_singleton() && command_queue->main && frame_count >= 2 && present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR &&
+			physical_device_properties.vendorID == RenderingContextDriver::Vendor::VENDOR_NVIDIA &&
+			OS::get_singleton()->get_environment("GODOT_VULKAN_PRESENT_WORKER") != "0";
+#endif
+	// A compositor-owned image need not block acquisition. This changes
+	// swapchain storage only, never the number of CPU frames in flight.
+	if (swap_chain->async_present) {
+		desired_swapchain_images = MAX(desired_swapchain_images, frame_count + 1u);
+		// The desktop compositor can retain the previous image while a flip
+		// is pending. Leave room for both without queuing another CPU frame
+		// or reserving an image before presentation has been submitted.
+		if (OS::get_singleton()->get_environment("GODOT_VULKAN_PRESENT_SPARE") != "0") {
+			desired_swapchain_images = MAX(desired_swapchain_images, 4u);
+		}
+	}
 	if (surface_capabilities.maxImageCount > 0) {
 		// Only clamp to the max image count if it's defined. A max image count of 0 means there's no upper limit to the amount of images.
 		desired_swapchain_images = MIN(desired_swapchain_images, surface_capabilities.maxImageCount);
@@ -3946,6 +4166,7 @@ Error RenderingDeviceDriverVulkan::swap_chain_resize(CommandQueueID p_cmd_queue,
 	}
 	swap_create_info.compositeAlpha = composite_alpha;
 	swap_create_info.presentMode = present_mode;
+
 	swap_create_info.clipped = true;
 	err = device_functions.CreateSwapchainKHR(vk_device, &swap_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_SWAPCHAIN_KHR), &swap_chain->vk_swapchain);
 	ERR_FAIL_COND_V_MSG(err != VK_SUCCESS, ERR_CANT_CREATE, vformat("Couldn't create Vulkan swapchain (VkResult error %d).", err));
@@ -3985,6 +4206,13 @@ Error RenderingDeviceDriverVulkan::swap_chain_resize(CommandQueueID p_cmd_queue,
 	ERR_FAIL_COND_V_MSG(err != VK_SUCCESS, ERR_CANT_CREATE, vformat("Couldn't get Vulkan swapchain images (VkResult error %d).", err));
 
 	swap_chain->images.resize(image_count);
+	if (swap_chain->async_present && OS::get_singleton()->get_environment("GODOT_PACING_TRACE") == "1") {
+		print_line(vformat("Vulkan surface images=%d frames_in_flight=%d min=%d max=%d", image_count, frame_count, surface_capabilities.minImageCount, surface_capabilities.maxImageCount));
+	}
+	// Keep early acquisition experimental. Reserving reduces the host wait
+	// in some captures but can put additional pressure on presentation.
+	swap_chain->reserve_enabled = swap_chain->async_present && swap_chain->images.size() > surface_capabilities.minImageCount &&
+			OS::get_singleton()->get_environment("GODOT_VULKAN_RESERVE_IMAGE") == "1";
 	err = device_functions.GetSwapchainImagesKHR(vk_device, swap_chain->vk_swapchain, &image_count, swap_chain->images.ptr());
 	ERR_FAIL_COND_V_MSG(err != VK_SUCCESS, ERR_CANT_CREATE, vformat("Couldn't get Vulkan swapchain images (VkResult error %d).", err));
 
@@ -4090,18 +4318,7 @@ Error RenderingDeviceDriverVulkan::swap_chain_resize(CommandQueueID p_cmd_queue,
 	return OK;
 }
 
-RDD::FramebufferID RenderingDeviceDriverVulkan::swap_chain_acquire_framebuffer(CommandQueueID p_cmd_queue, SwapChainID p_swap_chain, bool &r_resize_required) {
-	DEV_ASSERT(p_cmd_queue);
-	DEV_ASSERT(p_swap_chain);
-
-	CommandQueue *command_queue = (CommandQueue *)(p_cmd_queue.id);
-	SwapChain *swap_chain = (SwapChain *)(p_swap_chain.id);
-	if ((swap_chain->vk_swapchain == VK_NULL_HANDLE) || context_driver->surface_get_needs_resize(swap_chain->surface)) {
-		// The surface does not have a valid swap chain or it indicates it requires a resize.
-		r_resize_required = true;
-		return FramebufferID();
-	}
-
+VkResult RenderingDeviceDriverVulkan::_acquire_image(CommandQueue *command_queue, SwapChain *swap_chain, bool p_reserve, uint32_t &r_index, uint32_t &r_semaphore) {
 	VkResult err;
 	VkSemaphore semaphore = VK_NULL_HANDLE;
 	uint32_t semaphore_index = 0;
@@ -4110,7 +4327,7 @@ RDD::FramebufferID RenderingDeviceDriverVulkan::swap_chain_acquire_framebuffer(C
 		VkSemaphoreCreateInfo create_info = {};
 		create_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
 		err = vkCreateSemaphore(vk_device, &create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_SEMAPHORE), &semaphore);
-		ERR_FAIL_COND_V_MSG(err != VK_SUCCESS, FramebufferID(), vformat("Couldn't create Vulkan semaphore for acquiring swapchain image (VkResult error %d).", err));
+		ERR_FAIL_COND_V_MSG(err != VK_SUCCESS, err, vformat("Couldn't create Vulkan semaphore for acquiring swapchain image (VkResult error %d).", err));
 
 		semaphore_index = command_queue->image_semaphores.size();
 		command_queue->image_semaphores.push_back(semaphore);
@@ -4128,19 +4345,100 @@ RDD::FramebufferID RenderingDeviceDriverVulkan::swap_chain_acquire_framebuffer(C
 	swap_chain->command_queues_acquired.push_back(command_queue);
 	swap_chain->command_queues_acquired_semaphores.push_back(semaphore_index);
 
-	err = device_functions.AcquireNextImageKHR(vk_device, swap_chain->vk_swapchain, UINT64_MAX, semaphore, VK_NULL_HANDLE, &swap_chain->image_index);
-	if (err == VK_ERROR_OUT_OF_DATE_KHR) {
-		// Out of date leaves the semaphore in a signaled state that will never finish, so it's necessary to recreate it.
-		bool semaphore_recreated = _recreate_image_semaphore(command_queue, semaphore_index, true);
-		ERR_FAIL_COND_V_MSG(!semaphore_recreated, FramebufferID(), "Couldn't recreate Vulkan semaphore after swapchain becoming out of date.");
+	r_semaphore = semaphore_index;
+	static const bool trace = OS::get_singleton()->get_environment("GODOT_PACING_TRACE") == "1";
+	const uint64_t begin = trace ? OS::get_singleton()->get_ticks_usec() : 0;
+	err = device_functions.AcquireNextImageKHR(vk_device, swap_chain->vk_swapchain, p_reserve ? 0 : UINT64_MAX,
+			semaphore, p_reserve ? swap_chain->reserve_fence : VK_NULL_HANDLE, &r_index);
+	if (trace) {
+		const uint64_t end = OS::get_singleton()->get_ticks_usec();
+		if (end - begin >= 2000) {
+			print_line(vformat("Vulkan acquire end_us=%d reserve=%d call_us=%d", end, int(p_reserve), end - begin));
+		}
+	}
+	if (err != VK_SUCCESS && err != VK_SUBOPTIMAL_KHR) {
+		// An unsuccessful acquire leaves the binary semaphore unsignaled.
+		_release_image_semaphore(command_queue, semaphore_index, true);
+		command_queue->free_image_semaphores.push_back(semaphore_index);
+		r_index = UINT_MAX;
+	}
+	return err;
+}
 
-		// Swap chain is out of date and must be recreated.
+// Reserve at most one spare image before handing the current image to the
+// worker. Timeout zero never waits for a compositor-owned image to return.
+// No host swapchain operations race QueuePresentKHR. The render thread can
+// now build the next frame up to its first queue dependency.
+void RenderingDeviceDriverVulkan::_reserve_image(CommandQueue *p_queue, SwapChain *p_chain) {
+	if (!p_chain->reserve_enabled || p_chain->reserved_image != UINT_MAX) {
+		return;
+	}
+	if (!p_chain->reserve_fence) {
+		VkFenceCreateInfo info = {};
+		info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+		if (vkCreateFence(vk_device, &info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_FENCE), &p_chain->reserve_fence) != VK_SUCCESS) {
+			p_chain->reserve_fence = VK_NULL_HANDLE;
+			p_chain->reserve_enabled = false;
+			return;
+		}
+	}
+	if (p_chain->reserve_in_flight) {
+		if (vkGetFenceStatus(vk_device, p_chain->reserve_fence) != VK_SUCCESS ||
+				vkResetFences(vk_device, 1, &p_chain->reserve_fence) != VK_SUCCESS) {
+			return;
+		}
+		p_chain->reserve_in_flight = false;
+	}
+	VkResult result = _acquire_image(p_queue, p_chain, true, p_chain->reserved_image, p_chain->reserved_semaphore);
+	if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) {
+		p_chain->reserve_in_flight = true;
+		p_chain->reserved_queue = p_queue;
+		p_chain->reserve_hits++;
+	} else {
+		p_chain->reserve_misses++;
+		if (result == VK_ERROR_OUT_OF_DATE_KHR) {
+			context_driver->surface_set_needs_resize(p_chain->surface, true);
+		} else if (result != VK_NOT_READY && result != VK_TIMEOUT) {
+			p_chain->reserve_enabled = false;
+			ERR_PRINT(vformat("Vulkan image reservation failed (%d). Returning to regular acquisition.", result));
+		}
+	}
+	static const bool trace = OS::get_singleton()->get_environment("GODOT_PACING_TRACE") == "1";
+	if (trace && (p_chain->reserve_hits + p_chain->reserve_misses) % 240 == 0) {
+		print_line(vformat("Vulkan reserved hits=%d misses=%d", p_chain->reserve_hits, p_chain->reserve_misses));
+	}
+}
+
+RDD::FramebufferID RenderingDeviceDriverVulkan::swap_chain_acquire_framebuffer(CommandQueueID p_cmd_queue, SwapChainID p_swap_chain, bool &r_resize_required) {
+	DEV_ASSERT(p_cmd_queue);
+	DEV_ASSERT(p_swap_chain);
+
+	CommandQueue *command_queue = (CommandQueue *)(p_cmd_queue.id);
+	SwapChain *swap_chain = (SwapChain *)(p_swap_chain.id);
+	if ((swap_chain->vk_swapchain == VK_NULL_HANDLE) || context_driver->surface_get_needs_resize(swap_chain->surface)) {
+		// The surface does not have a valid swap chain or it indicates it requires a resize.
 		r_resize_required = true;
 		return FramebufferID();
-	} else if (err != VK_SUCCESS && err != VK_SUBOPTIMAL_KHR) {
-		// Swap chain failed to present but the reason is unknown.
-		// Refer to the comment in command_queue_present() as to why VK_SUBOPTIMAL_KHR is handled the same as VK_SUCCESS.
-		return FramebufferID();
+	}
+
+	uint32_t semaphore_index = UINT_MAX;
+	if (swap_chain->reserved_image != UINT_MAX && swap_chain->reserved_queue == command_queue) {
+		swap_chain->image_index = swap_chain->reserved_image;
+		semaphore_index = swap_chain->reserved_semaphore;
+		swap_chain->reserved_image = UINT_MAX;
+		swap_chain->reserved_queue = nullptr;
+	} else {
+		_drain_present();
+		if (context_driver->surface_get_needs_resize(swap_chain->surface) || swap_chain->reserved_image != UINT_MAX) {
+			r_resize_required = true;
+			return FramebufferID();
+		}
+		VkResult err = _acquire_image(command_queue, swap_chain, false, swap_chain->image_index, semaphore_index);
+		if (err == VK_ERROR_OUT_OF_DATE_KHR) {
+			r_resize_required = true;
+			return FramebufferID();
+		}
+		ERR_FAIL_COND_V_MSG(err != VK_SUCCESS && err != VK_SUBOPTIMAL_KHR, FramebufferID(), vformat("Could not acquire Vulkan image (%d).", err));
 	}
 
 	// Indicate the command queue should wait on these semaphores on the next submission and that it should
@@ -4269,6 +4567,7 @@ void RenderingDeviceDriverVulkan::swap_chain_set_max_fps(SwapChainID p_swap_chai
 }
 
 void RenderingDeviceDriverVulkan::swap_chain_free(SwapChainID p_swap_chain) {
+	_drain_present();
 	DEV_ASSERT(p_swap_chain.id != 0);
 
 	SwapChain *swap_chain = (SwapChain *)(p_swap_chain.id);
@@ -5812,9 +6111,10 @@ void RenderingDeviceDriverVulkan::command_bind_render_uniform_sets(CommandBuffer
 		return;
 	}
 
-	thread_local LocalVector<VkDescriptorSet> sets;
-	sets.clear();
-	sets.resize(p_set_count);
+	// RD validates the set range when building the list. Keep its small
+	// binding packet on the recording thread's stack, including on workers.
+	ERR_FAIL_COND(p_set_count > MAX_UNIFORM_SETS);
+	VkDescriptorSet sets[MAX_UNIFORM_SETS];
 
 	uint32_t dynamic_offsets[MAX_DYNAMIC_BUFFERS];
 	uint32_t shift = 0u;
@@ -5879,17 +6179,31 @@ void RenderingDeviceDriverVulkan::command_render_draw_indirect_count(CommandBuff
 
 void RenderingDeviceDriverVulkan::command_render_bind_vertex_buffers(CommandBufferID p_cmd_buffer, uint32_t p_binding_count, const BufferID *p_buffers, const uint64_t *p_offsets, uint64_t p_dynamic_offsets) {
 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
-	VkBuffer *vk_buffers = ALLOCA_ARRAY(VkBuffer, p_binding_count);
-	uint64_t *vk_offsets = ALLOCA_ARRAY(uint64_t, p_binding_count);
+	// The common path has static offsets (or all dynamic slots on frame
+	// zero). Reuse the recorded offsets directly and skip the per-buffer
+	// dynamic lookup. Preserve the packed slot order for mixed bindings.
+	constexpr uint32_t local_bindings = 16;
+	VkBuffer local_buffers[local_bindings];
+	VkBuffer *vk_buffers = p_binding_count <= local_bindings ? local_buffers : ALLOCA_ARRAY(VkBuffer, p_binding_count);
+	if (!p_dynamic_offsets) {
+		for (uint32_t i = 0; i < p_binding_count; i++) {
+			vk_buffers[i] = ((const BufferInfo *)p_buffers[i].id)->vk_buffer;
+		}
+		vkCmdBindVertexBuffers(command_buffer->vk_command_buffer, 0, p_binding_count, vk_buffers, p_offsets);
+		return;
+	}
+
+	uint64_t local_offsets[local_bindings];
+	uint64_t *vk_offsets = p_binding_count <= local_bindings ? local_offsets : ALLOCA_ARRAY(uint64_t, p_binding_count);
 	for (uint32_t i = 0; i < p_binding_count; i++) {
 		const BufferInfo *buf_info = (const BufferInfo *)p_buffers[i].id;
 		uint64_t offset = p_offsets[i];
 		if (buf_info->is_dynamic()) {
-			uint64_t frame_idx = p_dynamic_offsets & 0x3; // Assuming max 4 frames.
+			const uint64_t frame_idx = p_dynamic_offsets & 0x3;
 			p_dynamic_offsets >>= 2;
 			offset += frame_idx * buf_info->size;
 		}
-		vk_buffers[i] = ((const BufferInfo *)p_buffers[i].id)->vk_buffer;
+		vk_buffers[i] = buf_info->vk_buffer;
 		vk_offsets[i] = offset;
 	}
 	vkCmdBindVertexBuffers(command_buffer->vk_command_buffer, 0, p_binding_count, vk_buffers, vk_offsets);
@@ -6818,9 +7132,10 @@ void RenderingDeviceDriverVulkan::command_bind_compute_uniform_sets(CommandBuffe
 		return;
 	}
 
-	thread_local LocalVector<VkDescriptorSet> sets;
-	sets.clear();
-	sets.resize(p_set_count);
+	// RD validates the set range when building the list. Keep its small
+	// binding packet on the recording thread's stack, including on workers.
+	ERR_FAIL_COND(p_set_count > MAX_UNIFORM_SETS);
+	VkDescriptorSet sets[MAX_UNIFORM_SETS];
 
 	uint32_t dynamic_offsets[MAX_DYNAMIC_BUFFERS];
 	uint32_t shift = 0u;
@@ -7299,7 +7614,7 @@ inline String RenderingDeviceDriverVulkan::get_vulkan_result(VkResult err) {
 /********************/
 
 void RenderingDeviceDriverVulkan::begin_segment(uint32_t p_frame_index, uint32_t p_frames_drawn) {
-	// Per-frame segments are not required in Vulkan.
+	_release_present();
 }
 
 void RenderingDeviceDriverVulkan::end_segment() {
@@ -7636,6 +7951,12 @@ RenderingDeviceDriverVulkan::RenderingDeviceDriverVulkan(RenderingContextDriverV
 }
 
 RenderingDeviceDriverVulkan::~RenderingDeviceDriverVulkan() {
+	if (present_job.thread.is_started()) {
+		_drain_present();
+		present_job.stop = true;
+		present_job.start.post();
+		present_job.thread.wait_to_finish();
+	}
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 	if (breadcrumb_buffer != BufferID()) {
 		buffer_free(breadcrumb_buffer);

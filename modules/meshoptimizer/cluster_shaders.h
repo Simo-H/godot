@@ -2113,13 +2113,24 @@ R"glsl(
 		return;
 	}
 	if (v.mode==0u || v.mode==12u || v.mode==13u || v.mode==16u) {
-		uint cohort=(v.base_pages&0x7fffffffu)>>1u;
+		uint cohort=(v.base_pages&0x3fffffffu)>>1u;
 		bool parallel=(v.base_pages&0x80000000u)!=0u;
 		uint step_size=cohort!=0u ? (parallel ? 4u : 64u) : (parallel ? 16u : 1u);
 		uint lane=i&(step_size-1u);
-		i/=step_size;
-		if(cohort!=0u) i=i*cohort+(v.frame%cohort);
-		else if(v.mode!=0u && v.frame!=0u) i=i*4u+(v.frame&3u);
+		if ((v.base_pages&0x40000000u)!=0u) {
+			// Four texels per lookup. Padded invocations decode to a face
+			// outside v.surfaces and take the same bounds check below.
+			uint base=2u*uint(v.power.w), phase=v.frame&15u;
+			uint entry=floatBitsToUint(cache[base+(phase>>2u)][phase&3u])+(i>>2u);
+			uint run=floatBitsToUint(cache[base+(entry>>2u)][entry&3u]);
+			lane=(run&63u)*4u+(i&3u);
+			step_size=256u;
+			i=run>>6u;
+		} else {
+			i/=step_size;
+			if(cohort!=0u) i=i*cohort+(v.frame%cohort);
+			else if(v.mode!=0u && v.frame!=0u) i=i*4u+(v.frame&3u);
+		}
 		if (i>=v.surfaces) return;
 		Triangle s=ray_face(i);
 		uint start=uint(s.uv[1].z), side=uint(s.uv[1].w);

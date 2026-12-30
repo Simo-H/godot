@@ -35,30 +35,35 @@
 
 void NavigationMeshSourceGeometryData3D::set_vertices(const Vector<float> &p_vertices) {
 	RWLockWrite write_lock(geometry_rwlock);
+	_expand_batches();
 	vertices = p_vertices;
 	bounds_dirty = true;
 }
 
 const Vector<float> &NavigationMeshSourceGeometryData3D::get_vertices() const {
-	RWLockRead read_lock(geometry_rwlock);
+	RWLockWrite write_lock(geometry_rwlock);
+	_expand_batches();
 	return vertices;
 }
 
 void NavigationMeshSourceGeometryData3D::set_indices(const Vector<int> &p_indices) {
-	ERR_FAIL_COND(vertices.size() < p_indices.size());
 	RWLockWrite write_lock(geometry_rwlock);
+	_expand_batches();
+	ERR_FAIL_COND(vertices.size() < p_indices.size());
 	indices = p_indices;
 	bounds_dirty = true;
 }
 
 const Vector<int> &NavigationMeshSourceGeometryData3D::get_indices() const {
-	RWLockRead read_lock(geometry_rwlock);
+	RWLockWrite write_lock(geometry_rwlock);
+	_expand_batches();
 	return indices;
 }
 
 void NavigationMeshSourceGeometryData3D::append_arrays(const Vector<float> &p_vertices, const Vector<int> &p_indices) {
 	RWLockWrite write_lock(geometry_rwlock);
 
+	_expand_batches();
 	const int64_t number_of_vertices_before_merge = vertices.size();
 	const int64_t number_of_indices_before_merge = indices.size();
 
@@ -73,11 +78,13 @@ void NavigationMeshSourceGeometryData3D::append_arrays(const Vector<float> &p_ve
 
 bool NavigationMeshSourceGeometryData3D::has_data() {
 	RWLockRead read_lock(geometry_rwlock);
-	return vertices.size() && indices.size();
+	return !batches.is_empty() || (vertices.size() && indices.size());
 }
 
 void NavigationMeshSourceGeometryData3D::clear() {
 	RWLockWrite write_lock(geometry_rwlock);
+	batches.clear();
+	batch_bounds.clear();
 	vertices.clear();
 	indices.clear();
 	_projected_obstructions.clear();
@@ -159,41 +166,68 @@ void NavigationMeshSourceGeometryData3D::_add_mesh_array(const Array &p_mesh_arr
 
 	Vector<Vector3> mesh_vertices = p_mesh_array[Mesh::ARRAY_VERTEX];
 	ERR_FAIL_COND(mesh_vertices.is_empty());
-	const Vector3 *vr = mesh_vertices.ptr();
-
 	Vector<int> mesh_indices = p_mesh_array[Mesh::ARRAY_INDEX];
 	ERR_FAIL_COND(mesh_indices.is_empty());
-	const int *ir = mesh_indices.ptr();
-
-	const int face_count = mesh_indices.size() / 3;
-	const int current_vertex_count = vertices.size() / 3;
-
-	for (int j = 0; j < mesh_vertices.size(); j++) {
-		_add_vertex(p_xform.xform(vr[j]));
-	}
-
-	for (int j = 0; j < face_count; j++) {
-		// CCW
-		indices.push_back(current_vertex_count + (ir[j * 3 + 0]));
-		indices.push_back(current_vertex_count + (ir[j * 3 + 2]));
-		indices.push_back(current_vertex_count + (ir[j * 3 + 1]));
+	if (!batches.is_empty()) {
+		batches.push_back({ mesh_vertices, mesh_indices, p_xform });
+	} else {
+		_append_triangles(mesh_vertices, mesh_indices, p_xform);
 	}
 }
 
-void NavigationMeshSourceGeometryData3D::_add_faces(const PackedVector3Array &p_faces, const Transform3D &p_xform) {
-	ERR_FAIL_COND(p_faces.is_empty());
-	ERR_FAIL_COND(p_faces.size() % 3 != 0);
-	int face_count = p_faces.size() / 3;
-	int current_vertex_count = vertices.size() / 3;
+// Called with the geometry write lock. Reserve once for the full tail so
+// identical colliders at different transforms need only one shared input.
+void NavigationMeshSourceGeometryData3D::_expand_batches() const {
+	if (batches.is_empty()) {
+		return;
+	}
+	int64_t vertex_size = vertices.size();
+	int64_t index_size = indices.size();
+	for (const TriangleBatch &batch : batches) {
+		vertex_size += batch.points.size() * 3;
+		index_size += batch.triangles.is_empty() ? batch.points.size() : batch.triangles.size();
+	}
+	ERR_FAIL_COND(vertex_size / 3 > INT32_MAX);
+	ERR_FAIL_COND(vertices.reserve(vertex_size) != OK);
+	ERR_FAIL_COND(indices.reserve(index_size) != OK);
+	for (const TriangleBatch &batch : batches) {
+		_append_triangles(batch.points, batch.triangles, batch.transform);
+	}
+	batches.clear();
+	batch_bounds.clear();
+}
 
-	for (int j = 0; j < face_count; j++) {
-		_add_vertex(p_xform.xform(p_faces[j * 3 + 0]));
-		_add_vertex(p_xform.xform(p_faces[j * 3 + 1]));
-		_add_vertex(p_xform.xform(p_faces[j * 3 + 2]));
+void NavigationMeshSourceGeometryData3D::_append_triangles(const PackedVector3Array &p_points, const PackedInt32Array &p_indices, const Transform3D &p_xform) const {
+	// Preserve vertex order and the original Recast counterclockwise winding.
+	const int64_t count = p_points.size();
+	const int64_t old_size = vertices.size();
+	const int64_t first_index = indices.size();
+	const int64_t index_count = p_indices.is_empty() ? count : (p_indices.size() / 3) * 3;
+	ERR_FAIL_COND(count > INT32_MAX - old_size / 3);
+	ERR_FAIL_COND(vertices.resize_uninitialized(old_size + count * 3) != OK);
+	if (indices.resize_uninitialized(first_index + index_count) != OK) {
+		vertices.resize(old_size);
+		ERR_FAIL_MSG("Could not allocate navigation mesh indices.");
+	}
 
-		indices.push_back(current_vertex_count + (j * 3 + 0));
-		indices.push_back(current_vertex_count + (j * 3 + 2));
-		indices.push_back(current_vertex_count + (j * 3 + 1));
+	const Vector3 *src = p_points.ptr();
+	float *dst = vertices.ptrw() + old_size;
+	const int base = int(old_size / 3);
+	for (int64_t i = 0; i < count; i++) {
+		const Vector3 point = p_xform.xform(src[i]);
+		dst[3 * i] = point.x;
+		dst[3 * i + 1] = point.y;
+		dst[3 * i + 2] = point.z;
+	}
+	if (!index_count) {
+		return;
+	}
+	const int *in = p_indices.ptr();
+	int *tri = indices.ptrw() + first_index;
+	for (int64_t i = 0; i < index_count; i += 3) {
+		tri[i] = base + (in ? in[i] : int(i));
+		tri[i + 1] = base + (in ? in[i + 2] : int(i + 2));
+		tri[i + 2] = base + (in ? in[i + 1] : int(i + 1));
 	}
 }
 
@@ -208,7 +242,10 @@ void NavigationMeshSourceGeometryData3D::add_mesh(const Ref<Mesh> &p_mesh, const
 	}
 #endif
 
+	RWLockWrite write_lock(geometry_rwlock);
+	_expand_batches();
 	_add_mesh(p_mesh, root_node_transform * p_xform);
+	bounds_dirty = true;
 }
 
 void NavigationMeshSourceGeometryData3D::add_mesh_array(const Array &p_mesh_array, const Transform3D &p_xform) {
@@ -221,7 +258,15 @@ void NavigationMeshSourceGeometryData3D::add_mesh_array(const Array &p_mesh_arra
 void NavigationMeshSourceGeometryData3D::add_faces(const PackedVector3Array &p_faces, const Transform3D &p_xform) {
 	ERR_FAIL_COND(p_faces.size() % 3 != 0);
 	RWLockWrite write_lock(geometry_rwlock);
-	_add_faces(p_faces, root_node_transform * p_xform);
+	ERR_FAIL_COND(p_faces.is_empty());
+	// Keep small procedural inputs eager. After the first large collider
+	// snapshot every following batch in parse order until a consumer reads it.
+	const Transform3D transform = root_node_transform * p_xform;
+	if (!batches.is_empty() || p_faces.size() >= 12288) {
+		batches.push_back({ p_faces, {}, transform });
+	} else {
+		_append_triangles(p_faces, {}, transform);
+	}
 	bounds_dirty = true;
 }
 
@@ -235,6 +280,7 @@ void NavigationMeshSourceGeometryData3D::merge(const Ref<NavigationMeshSourceGeo
 	p_other_geometry->get_data(other_vertices, other_indices, other_projected_obstructions);
 
 	RWLockWrite write_lock(geometry_rwlock);
+	_expand_batches();
 	const int64_t number_of_vertices_before_merge = vertices.size();
 	const int64_t number_of_indices_before_merge = indices.size();
 
@@ -346,14 +392,57 @@ bool NavigationMeshSourceGeometryData3D::_get(const StringName &p_name, Variant 
 
 void NavigationMeshSourceGeometryData3D::set_data(const Vector<float> &p_vertices, const Vector<int> &p_indices, Vector<ProjectedObstruction> &p_projected_obstructions) {
 	RWLockWrite write_lock(geometry_rwlock);
+	batches.clear();
+	batch_bounds.clear();
 	vertices = p_vertices;
 	indices = p_indices;
 	_projected_obstructions = p_projected_obstructions;
 	bounds_dirty = true;
 }
 
-void NavigationMeshSourceGeometryData3D::get_data(Vector<float> &r_vertices, Vector<int> &r_indices, Vector<ProjectedObstruction> &r_projected_obstructions) {
-	RWLockRead read_lock(geometry_rwlock);
+void NavigationMeshSourceGeometryData3D::get_data(Vector<float> &r_vertices, Vector<int> &r_indices, Vector<ProjectedObstruction> &r_projected_obstructions, const AABB &p_filter) {
+	if (p_filter.has_volume()) {
+		// Preserve the eager prefix and the order of all overlapping batches.
+		// Never materialize the entire source just to bake a padded tile.
+		Ref<NavigationMeshSourceGeometryData3D> tile;
+		tile.instantiate();
+		{
+			RWLockWrite write_lock(geometry_rwlock);
+			if (batch_bounds.size() != batches.size()) {
+				HashMap<const Vector3 *, AABB> shared;
+				for (int i = batch_bounds.size(); i < batches.size(); i++) {
+					const TriangleBatch &batch = batches[i];
+					const Vector3 *points = batch.points.ptr();
+					AABB local;
+					if (const AABB *box = shared.getptr(points)) {
+						local = *box;
+					} else {
+						local.position = points[0];
+						for (int64_t j = 1; j < batch.points.size(); j++) {
+							local.expand_to(points[j]);
+						}
+						shared.insert(points, local);
+					}
+					batch_bounds.push_back(batch.transform.xform(local));
+				}
+			}
+			tile->vertices = vertices;
+			tile->indices = indices;
+			r_projected_obstructions = _projected_obstructions;
+			const AABB padded = p_filter.grow(0.001);
+			for (int i = 0; i < batches.size(); i++) {
+				if (padded.intersects_inclusive(batch_bounds[i])) {
+					tile->batches.push_back(batches[i]);
+				}
+			}
+		}
+		tile->_expand_batches();
+		r_vertices = tile->vertices;
+		r_indices = tile->indices;
+		return;
+	}
+	RWLockWrite write_lock(geometry_rwlock);
+	_expand_batches();
 	r_vertices = vertices;
 	r_indices = indices;
 	r_projected_obstructions = _projected_obstructions;
@@ -366,7 +455,8 @@ AABB NavigationMeshSourceGeometryData3D::get_bounds() {
 		geometry_rwlock.read_unlock();
 		RWLockWrite write_lock(geometry_rwlock);
 
-		bounds_dirty = false;
+		_expand_batches();
+	bounds_dirty = false;
 		bounds = AABB();
 		bool first_vertex = true;
 

@@ -30,6 +30,8 @@
 
 #include "rendering_device_graph.h"
 
+#include "core/os/os.h"
+
 #define PRINT_RENDER_GRAPH 0
 #define FORCE_FULL_ACCESS_BITS 0
 #define PRINT_RESOURCE_TRACKER_TOTAL 0
@@ -1375,11 +1377,13 @@ void RenderingDeviceGraph::_boost_priority_for_render_commands(RecordedCommandSo
 
 	const uint32_t boosted_priority_value = 0;
 	if (r_boosted_priority > 0) {
+		// Already first in this level? Equal-priority entries are in index order.
+		const bool already_first = p_sorted_commands[0].priority == r_boosted_priority;
 		bool perform_sort = false;
 		for (uint32_t j = 0; j < p_sorted_commands_count; j++) {
 			if (p_sorted_commands[j].priority == r_boosted_priority) {
 				p_sorted_commands[j].priority = boosted_priority_value;
-				perform_sort = true;
+				perform_sort = !already_first;
 			}
 		}
 
@@ -2638,64 +2642,14 @@ void RenderingDeviceGraph::end(bool p_reorder_commands, bool p_full_barriers, RD
 		return;
 	}
 
+	static const bool trace = OS::get_singleton()->get_environment("GODOT_PACING_TRACE") == "1";
+	const uint64_t start = trace ? OS::get_singleton()->get_ticks_usec() : 0;
 	thread_local LocalVector<RecordedCommandSort> commands_sorted;
+	commands_sorted.clear();
+	commands_sorted.resize(command_count);
 	if (p_reorder_commands) {
-		thread_local LocalVector<int64_t> command_stack;
-		thread_local LocalVector<int32_t> sorted_command_indices;
-		thread_local LocalVector<uint32_t> command_degrees;
-		int32_t adjacency_list_index = 0;
-		int32_t command_index;
-
-		// Count all the incoming connections to every node by traversing their adjacency list.
-		command_degrees.resize(command_count);
-		memset(command_degrees.ptr(), 0, sizeof(uint32_t) * command_degrees.size());
-		for (uint32_t i = 0; i < command_count; i++) {
-			const RecordedCommand &recorded_command = *reinterpret_cast<const RecordedCommand *>(&command_data[command_data_offsets[i]]);
-			adjacency_list_index = recorded_command.adjacent_command_list_index;
-			while (adjacency_list_index >= 0) {
-				const RecordedCommandListNode &command_list_node = command_list_nodes[adjacency_list_index];
-				DEV_ASSERT((command_list_node.command_index != int32_t(i)) && "Command can't have itself as a dependency.");
-				command_degrees[command_list_node.command_index] += 1;
-				adjacency_list_index = command_list_node.next_list_index;
-			}
-		}
-
-		// Push to the stack all nodes that have no incoming connections.
-		command_stack.clear();
-		for (uint32_t i = 0; i < command_count; i++) {
-			if (command_degrees[i] == 0) {
-				command_stack.push_back(i);
-			}
-		}
-
-		sorted_command_indices.clear();
-		while (!command_stack.is_empty()) {
-			// Pop command from the stack.
-			command_index = command_stack[command_stack.size() - 1];
-			command_stack.resize(command_stack.size() - 1);
-
-			// Add it to the sorted commands.
-			sorted_command_indices.push_back(command_index);
-
-			// Search for its adjacents and lower their degree for every visit. If the degree reaches zero, we push the command to the stack.
-			const uint32_t command_data_offset = command_data_offsets[command_index];
-			const RecordedCommand &recorded_command = *reinterpret_cast<const RecordedCommand *>(&command_data[command_data_offset]);
-			adjacency_list_index = recorded_command.adjacent_command_list_index;
-			while (adjacency_list_index >= 0) {
-				const RecordedCommandListNode &command_list_node = command_list_nodes[adjacency_list_index];
-				uint32_t &command_degree = command_degrees[command_list_node.command_index];
-				DEV_ASSERT(command_degree > 0);
-				command_degree--;
-				if (command_degree == 0) {
-					command_stack.push_back(command_list_node.command_index);
-				}
-
-				adjacency_list_index = command_list_node.next_list_index;
-			}
-		}
-
 		// Batch buffer, texture, draw lists and compute operations together.
-		const uint32_t PriorityTable[] = {
+		static constexpr uint32_t PriorityTable[] = {
 			0, // TYPE_NONE
 			6, // TYPE_BOTTOM_LEVEL_ACCELERATION_STRUCTURE_BUILD
 			6, // TYPE_TOP_LEVEL_ACCELERATION_STRUCTURE_BUILD
@@ -2717,38 +2671,109 @@ void RenderingDeviceGraph::end(bool p_reorder_commands, bool p_full_barriers, RD
 		};
 		static_assert(std_size(PriorityTable) == RecordedCommand::TYPE_MAX, "PriorityTable must have one entry per RecordedCommand::Type");
 
-		commands_sorted.clear();
-		commands_sorted.resize(command_count);
+		thread_local LocalVector<int32_t> command_stack;
+		thread_local LocalVector<uint32_t> command_degrees;
+		thread_local LocalVector<uint32_t> levels;
+		levels.resize(command_count);
+		memset(levels.ptr(), 0, sizeof(uint32_t) * command_count);
+		int32_t adjacency_list_index = 0;
 
+		// Count all the incoming connections to every node by traversing their adjacency list.
+		command_degrees.resize(command_count);
+		memset(command_degrees.ptr(), 0, sizeof(uint32_t) * command_degrees.size());
 		for (uint32_t i = 0; i < command_count; i++) {
-			const int32_t sorted_command_index = sorted_command_indices[i];
-			const uint32_t command_data_offset = command_data_offsets[sorted_command_index];
-			const RecordedCommand recorded_command = *reinterpret_cast<const RecordedCommand *>(&command_data[command_data_offset]);
-			const uint32_t next_command_level = commands_sorted[sorted_command_index].level + 1;
+			const RecordedCommand &recorded_command = *reinterpret_cast<const RecordedCommand *>(&command_data[command_data_offsets[i]]);
 			adjacency_list_index = recorded_command.adjacent_command_list_index;
 			while (adjacency_list_index >= 0) {
 				const RecordedCommandListNode &command_list_node = command_list_nodes[adjacency_list_index];
-				uint32_t &adjacent_command_level = commands_sorted[command_list_node.command_index].level;
-				if (adjacent_command_level < next_command_level) {
-					adjacent_command_level = next_command_level;
-				}
-
+				DEV_ASSERT((command_list_node.command_index != int32_t(i)) && "Command can't have itself as a dependency.");
+				command_degrees[command_list_node.command_index] += 1;
 				adjacency_list_index = command_list_node.next_list_index;
 			}
+		}
 
-			commands_sorted[sorted_command_index].index = sorted_command_index;
-			commands_sorted[sorted_command_index].priority = PriorityTable[recorded_command.type];
+		// Push to the stack all nodes that have no incoming connections.
+		command_stack.resize(command_count);
+		uint32_t ready = 0;
+		uint32_t max_level = 0;
+		for (uint32_t i = 0; i < command_count; i++) {
+			if (command_degrees[i] == 0) {
+				command_stack[ready++] = i;
+			}
+		}
+
+		// A command's longest incoming path is final when its last
+		// dependency is consumed. Assign levels in this traversal instead
+		// of keeping a topological copy and walking every edge again.
+		while (ready > 0) {
+			const int32_t command_index = command_stack[--ready];
+			const RecordedCommand &command = *reinterpret_cast<const RecordedCommand *>(&command_data[command_data_offsets[command_index]]);
+			const uint32_t level = levels[command_index];
+			max_level = MAX(max_level, level);
+			for (int32_t edge = command.adjacent_command_list_index; edge >= 0;) {
+				const RecordedCommandListNode &node = command_list_nodes[edge];
+				uint32_t &next = levels[node.command_index];
+				next = MAX(next, level + 1);
+				uint32_t &degree = command_degrees[node.command_index];
+				DEV_ASSERT(degree > 0);
+				if (--degree == 0) {
+					command_stack[ready++] = node.command_index;
+				}
+				edge = node.next_list_index;
+			}
+		}
+
+		// Reuse the degree array for stable counting sort by (level, priority).
+		// Walking input indices in order preserves the comparator's final key.
+		// Use comparison sort for small or extremely deep graphs.
+		constexpr uint32_t priorities = []() constexpr {
+			uint32_t highest = 0;
+			for (uint32_t priority : PriorityTable) {
+				highest = MAX(highest, priority);
+			}
+			return highest + 1;
+		}();
+		const bool use_bins = command_count >= 64 && max_level < 4096 && max_level <= command_count / 2;
+		if (use_bins) {
+			command_degrees.resize((max_level + 1) * priorities);
+			memset(command_degrees.ptr(), 0, sizeof(uint32_t) * command_degrees.size());
+			for (uint32_t i = 0; i < command_count; i++) {
+				const RecordedCommand &command = *reinterpret_cast<const RecordedCommand *>(&command_data[command_data_offsets[i]]);
+				const uint32_t key = levels[i] * priorities + PriorityTable[command.type];
+				command_stack[i] = key;
+				command_degrees[key]++;
+			}
+			uint32_t offset = 0;
+			for (uint32_t &count : command_degrees) {
+				const uint32_t size = count;
+				count = offset;
+				offset += size;
+			}
+		}
+		for (uint32_t i = 0; i < command_count; i++) {
+			const uint32_t slot = use_bins ? command_degrees[command_stack[i]]++ : i;
+			RecordedCommandSort &entry = commands_sorted[slot];
+			entry.level = levels[i];
+			entry.index = i;
+			if (use_bins) {
+				entry.priority = command_stack[i] % priorities;
+			} else {
+				const RecordedCommand &command = *reinterpret_cast<const RecordedCommand *>(&command_data[command_data_offsets[i]]);
+				entry.priority = PriorityTable[command.type];
+			}
+		}
+		if (!use_bins) {
+			commands_sorted.sort();
 		}
 	} else {
-		commands_sorted.clear();
-		commands_sorted.resize(command_count);
-
 		for (uint32_t i = 0; i < command_count; i++) {
 			commands_sorted[i].index = i;
 		}
 	}
 
+	const uint64_t ordered = trace ? OS::get_singleton()->get_ticks_usec() : 0;
 	_wait_for_secondary_command_buffer_tasks();
+	const uint64_t waited = trace ? OS::get_singleton()->get_ticks_usec() : 0;
 
 	if (command_count > 0) {
 		int32_t current_label_index = -1;
@@ -2765,13 +2790,6 @@ void RenderingDeviceGraph::end(bool p_reorder_commands, bool p_full_barriers, RD
 #endif
 
 		if (p_reorder_commands) {
-#if PRINT_RENDER_GRAPH
-			print_line("BEFORE SORT");
-			_print_render_commands(commands_sorted.ptr(), command_count);
-#endif
-
-			commands_sorted.sort();
-
 #if PRINT_RENDER_GRAPH
 			print_line("AFTER SORT");
 			_print_render_commands(commands_sorted.ptr(), command_count);
@@ -2820,6 +2838,19 @@ void RenderingDeviceGraph::end(bool p_reorder_commands, bool p_full_barriers, RD
 #if PRINT_COMMAND_RECORDING
 		print_line(vformat("Recorded %d commands", command_count));
 #endif
+	}
+
+	if (trace) {
+		const uint64_t end = OS::get_singleton()->get_ticks_usec();
+		static thread_local uint64_t peak = 0, peak_order = 0, peak_wait = 0, peak_emit = 0, count = 0;
+		peak = MAX(peak, end - start);
+		peak_order = MAX(peak_order, ordered - start);
+		peak_wait = MAX(peak_wait, waited - ordered);
+		peak_emit = MAX(peak_emit, end - waited);
+		if (++count == 120 || end - start >= 4000) {
+			print_line(vformat("Graph record frames=%d commands=%d total_us=%d order_us=%d secondary_us=%d emit_us=%d", count, command_count, peak, peak_order, peak_wait, peak_emit));
+			peak = peak_order = peak_wait = peak_emit = count = 0;
+		}
 	}
 
 	// Advance the frame counter. It's not necessary to do this if no commands are recorded because that means no secondary command buffers were used.

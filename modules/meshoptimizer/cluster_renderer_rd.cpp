@@ -1619,7 +1619,35 @@ bool ClusterRendererRD::allocate_scene(Vector2i p_resolution) {
 	material_buffer = keep(rd->storage_buffer_create(materials.size() * sizeof(MaterialData), materials.span().reinterpret<uint8_t>()));
 	commands = keep(rd->storage_buffer_create(224, {}, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT));
 	visible = keep(rd->storage_buffer_create(live_draw_base() * sizeof(uint32_t)));
-	cache = keep(rd->storage_buffer_create(MAX(1u, card_texels) * 2 * sizeof(F4)));
+	// A chart ranges from four to 256 texels. Give each lane one texel,
+	// keeping exactly the original 16 phases and both radiance banks. Each
+	// four-texel run needs one immutable lookup word after those banks.
+	const uint32_t banks = MAX(1u, card_texels) * 2 * sizeof(F4);
+	LocalVector<uint32_t> runs;
+	memset(card_work, 0, sizeof(card_work));
+	if (primary_count && patches.is_empty() && floor_side == 2 && fixed_faces &&
+			banks + card_texels + 1024 <= (128u << 20) &&
+			OS::get_singleton()->get_environment("GODOT_CLUSTER_CARD_RUNS") != "0") {
+		runs.reserve(card_texels / 4 + 256);
+		runs.resize(16);
+		for (uint32_t phase = 0; phase < 16; phase++) {
+			runs[phase] = runs.size();
+			for (uint32_t i = phase; i < fixed_faces; i += 16) {
+				const uint32_t side = uint32_t(fixed[i].uv[1].w);
+				for (uint32_t j = 0; j < side * side; j += 4) {
+					runs.push_back((i << 6) | (j >> 2));
+				}
+			}
+			card_work[phase] = (runs.size() - runs[phase]) * 4;
+			while (runs.size() % 16) {
+				runs.push_back(UINT32_MAX);
+			}
+		}
+	}
+	cache = keep(rd->storage_buffer_create(banks + runs.size() * sizeof(uint32_t)));
+	if (!runs.is_empty()) {
+		ERR_FAIL_COND_V(cache.is_null() || rd->buffer_update(cache, banks, runs.size() * sizeof(uint32_t), runs.ptr()) != OK, false);
+	}
 	raster_pages = keep(rd->storage_buffer_create(capacity * sizeof(Triangle)));
 	requests = keep(rd->storage_buffer_create(MAX(1, int(wanted.size())) * 4));
 	pyramid = keep(rd->storage_buffer_create(((width + 3) / 4 * ((height + 3) / 4) * 5 + 64) * 4));
@@ -2457,6 +2485,27 @@ void ClusterRendererRD::stream_rays(Vector<uint8_t> &r_keep) {
 	}
 }
 
+// Predict only immutable archive reads. The GPU visibility feedback still
+// owns the cut and wins every slot over speculative pages.
+void ClusterRendererRD::forecast_pages(Vector3 p_eye) {
+	if (!primary_count || !disk || wanted.is_empty()) {
+		return;
+	}
+	if (!eye_valid) {
+		last_eye = predicted_eye = p_eye;
+		eye_valid = true;
+	}
+	Vector3 delta = p_eye - last_eye;
+	// Ignore short tactical pans. They tend to revisit the same resident
+	// geometry and churn the archive. Demand feedback remains per frame.
+	if (delta.length_squared() >= 24.0f * 24.0f) {
+		predicted_eye = p_eye + delta.normalized() * 36.0f;
+		last_eye = p_eye;
+		forecast_pending = true;
+		stream_dirty = true;
+	}
+}
+
 void ClusterRendererRD::stream() {
 	// While reprojecting, feedback may arrive without changing residency.
 	// Skip repacking the same page tree, but never strand a read or a BLAS.
@@ -2537,6 +2586,124 @@ void ClusterRendererRD::stream() {
 	}
 	uint32_t prior_builds = ray_builds;
 	stream_rays(keep_page);
+	if (forecast_pending && !pressure && task < 0 && reads.is_empty()) {
+		// Spend a single batch per camera advance. A stationary view must
+		// not churn the cold cache by repeatedly visiting speculative pages.
+		forecast_pending = false;
+		// Read up to 32 child pages on an idle I/O pass. Child pairs are
+		// fetched in tree order. They stay in the bounded CPU cache until
+		// real demand can admit both children without displacing a parent.
+		for (int i = 0; i < table.size() && reads.size() < 32; i++) {
+			const Cluster &c = table[i];
+			if (c.material >= uint32_t(primary_count) || c.parent < 0 || keep_page[i] || !archive[i].raw.is_empty() ||
+					!instances[c.material].mask) {
+				continue;
+			}
+			const Vector3 center = transforms[c.material].xform(Vector3(c.sphere.x, c.sphere.y, c.sphere.z));
+			const float reach = 82.0f + c.sphere.w;
+			if (center.distance_squared_to(predicted_eye) > reach * reach) {
+				continue;
+			}
+			DiskPage &entry = archive.write[i];
+			if (entry.last_used && frame - entry.last_used < 60) {
+				continue;
+			}
+			entry.last_used = frame;
+			entry.prefetched = true;
+			reads.push_back({ i, entry.offset, entry.length, uint32_t(c.count * sizeof(Triangle)), {} });
+			predicted_reads++;
+		}
+	}
+	// Reuse physical addresses of retained pages. A dense breadth-first
+	// repack is only needed if fragmentation prevents a complete cut.
+	if (ready && primary_count && disk && bones.is_empty() && !queue.is_empty()) {
+		Vector<uint64_t> occupied;
+		for (int id : queue) {
+			const Cluster &p = table[id];
+			if (p.first != UINT32_MAX) {
+				occupied.push_back((uint64_t(p.first) << 32) | p.count);
+			}
+		}
+		occupied.sort();
+		uint32_t cursor = 0;
+		Vector<Pair<uint32_t, uint32_t>> free_ranges;
+		for (uint64_t range : occupied) {
+			const uint32_t begin = range >> 32;
+			if (cursor < begin) {
+				free_ranges.push_back({ cursor, begin - cursor });
+			}
+			cursor = begin + uint32_t(range);
+		}
+		if (cursor < capacity) {
+			free_ranges.push_back({ cursor, capacity - cursor });
+		}
+		Vector<uint32_t> stable;
+		stable.resize(table.size());
+		stable.fill(UINT32_MAX);
+		Vector<uint64_t> incoming;
+		for (int id : queue) {
+			const Cluster &p = table[id];
+			if (p.first != UINT32_MAX) {
+				stable.write[id] = p.first;
+			} else {
+				incoming.push_back((uint64_t(p.count) << 32) | uint32_t(id));
+			}
+		}
+		// Place the largest additions first in the smallest usable hole.
+		// On fragmentation, compact only the suffix that needs to move.
+		incoming.sort();
+		bool fits = true;
+		for (int i = incoming.size() - 1; i >= 0; --i) {
+			const uint32_t count = incoming[i] >> 32;
+			int best = -1;
+			for (int r = 0; r < free_ranges.size(); ++r) {
+				if (free_ranges[r].second >= count && (best < 0 || free_ranges[r].second < free_ranges[best].second)) {
+					best = r;
+					if (free_ranges[r].second == count) {
+						break;
+					}
+				}
+			}
+			if (best < 0) {
+				fits = false;
+				break;
+			}
+			auto &hole = free_ranges.write[best];
+			stable.write[uint32_t(incoming[i])] = hole.first;
+			hole.first += count;
+			hole.second -= count;
+		}
+		if (!fits) {
+			// Retain the longest old prefix whose gaps fit in the unused
+			// capacity. Everything else can always fit contiguously after it.
+			uint32_t end = 0;
+			uint32_t remaining = used;
+			for (uint64_t range : occupied) {
+				const uint32_t begin = range >> 32;
+				if (begin > capacity - remaining) {
+					break;
+				}
+				end = begin + uint32_t(range);
+				remaining -= uint32_t(range);
+			}
+			uint32_t next = end;
+			for (int id : queue) {
+				const Cluster &p = table[id];
+				if (p.first < end) {
+					stable.write[id] = p.first;
+				} else {
+					stable.write[id] = next;
+					next += p.count;
+				}
+			}
+			DEV_ASSERT(next <= capacity);
+			repacks++;
+		}
+		for (int id : queue) {
+			preserved_pages += table[id].first == stable[id] ? 1 : 0;
+		}
+		offsets = stable;
+	}
 	// Revisit the CPU archive once a promoted cut no longer pins its pages.
 	stream_dirty = prior_builds != ray_builds;
 	// Keep a second, CPU-only working set of recently evicted immutable pages.
@@ -2553,6 +2720,10 @@ void ClusterRendererRD::stream() {
 		if (disk && page.parent >= 0 && !archive[i].raw.is_empty()) {
 			DiskPage &entry = archive.write[i];
 			if (keep_page[i]) {
+				if (entry.prefetched) {
+					prediction_hits++;
+					entry.prefetched = false;
+				}
 				cache_hits += entry.cold ? 1 : 0;
 				entry.cold = false;
 				entry.last_used = frame;
@@ -2575,7 +2746,7 @@ void ClusterRendererRD::stream() {
 		}
 		uploads++;
 	}
-	// Queue order is physical address order. Merge adjacent replacements
+	// Merge adjacent replacements in the new cut
 	// without reuploading unchanged pages or staging the whole pool.
 	Vector<Triangle> batch;
 	uint32_t start = 0;
@@ -2604,12 +2775,14 @@ void ClusterRendererRD::stream() {
 		memcpy(batch.ptrw() + offset, source, page.count * sizeof(Triangle));
 	}
 	flush();
-	if (cached_faces > capacity) {
+	const uint32_t cold_limit = pressure ? capacity / 4 : capacity;
+	if (cached_faces > cold_limit) {
 		cold_pages.sort();
-		for (int i = cold_pages.size() - 1; cached_faces > capacity && i >= 0; --i) {
+		for (int i = cold_pages.size() - 1; cached_faces > cold_limit && i >= 0; --i) {
 			int index = int(uint32_t(cold_pages[i]));
 			cached_faces -= table[index].count;
 			archive.write[index].raw.clear();
+			archive.write[index].prefetched = false;
 			archive.write[index].cold = false;
 		}
 	}
@@ -2749,7 +2922,13 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 	}
 	const bool rigid_geometry = !moved && history_valid;
 	const uint32_t old_uploads = uploads, old_evictions = evictions;
+	forecast_pages(p_camera.origin);
 	stream();
+	static const bool trace_stream = OS::get_singleton()->get_environment("GODOT_STREAM_TRACE") == "1";
+	if (trace_stream && render_calls % 60 == 0) {
+		print_line(vformat("Stream frame=%d eye=%s resident=%d capacity=%d uploads=%d evictions=%d reads=%d predicted=%d hits=%d retained=%d repacks=%d pressure=%d",
+				render_calls, p_camera.origin, resident, capacity, uploads, evictions, disk_reads, predicted_reads, prediction_hits, preserved_pages, repacks, int(pressure)));
+	}
 	uint32_t args[56] = {};
 	args[55] = animated_copies;
 	args[24] = disk_reads;
@@ -3313,6 +3492,10 @@ RID ClusterRendererRD::render(Transform3D p_camera, float p_fov, float p_error, 
 				view.base_pages |= 0x80000000u;
 			}
 			work = ((view.surfaces + cohort - 1) / cohort) * lanes;
+			if (cohort == 16 && card_work[view.frame & 15]) {
+				view.base_pages |= 0x40000000u;
+				work = card_work[view.frame & 15];
+			}
 		}
 		// During convergence, parallelize long chart loops on rigid layers.
 		// Bound the dispatch to the single-row limit used by this shader.
@@ -3679,6 +3862,8 @@ void ClusterRendererRD::release() {
 	generation++;
 	tile_epoch++;
 	uploads = evictions = 0;
+	eye_valid = forecast_pending = false;
+	predicted_reads = prediction_hits = preserved_pages = repacks = 0;
 	instances.clear();
 	caster_bounds.clear();
 	world_valid = false;

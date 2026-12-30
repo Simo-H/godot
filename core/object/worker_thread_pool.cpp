@@ -321,7 +321,9 @@ void WorkerThreadPool::_notify_threads(const ThreadData *p_current_thread_data, 
 		if (th.signaled) {
 			continue;
 		}
-		if (th.awaited_task) {
+		// Idle server pumps are woken by their command queues. Don't count
+		// them as available workers when distributing ordinary tasks.
+		if (th.awaited_task && !(th.awaited_task == ThreadData::YIELDING && th.current_task->is_pump_task)) {
 			if (likely(&th != p_current_thread_data)) {
 				th.cond_var.notify_one();
 			}
@@ -539,7 +541,12 @@ void WorkerThreadPool::_wait_collaboratively(ThreadData *p_caller_pool_thread, T
 				}
 			}
 
-			if (p_caller_pool_thread->pool->task_queue.first()) {
+			// A long bake stolen here delays the next render or physics sync
+			// for the entire bake. Reserve a yielding pump for its queue.
+			// Explicit dependency waits must still collaborate, even on a
+			// small pool. _add_task keeps at least one non-pump worker.
+			const bool idle_pump = p_task == ThreadData::YIELDING && p_caller_pool_thread->current_task->is_pump_task;
+			if (!idle_pump && p_caller_pool_thread->pool->task_queue.first()) {
 				task_to_process = task_queue.first()->self();
 				if ((p_task == ThreadData::YIELDING || p_caller_pool_thread->has_pump_task == true) && task_to_process->is_pump_task) {
 					task_to_process = nullptr;
