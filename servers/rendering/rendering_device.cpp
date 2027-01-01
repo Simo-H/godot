@@ -8359,7 +8359,7 @@ uint64_t RenderingDevice::get_memory_usage(MemoryType p_type) const {
 }
 
 static uint64_t recycle_thread_cycles() {
-#ifdef WINDOWS_ENABLED
+#if defined(WINDOWS_ENABLED) && !defined(TOOLS_ENABLED)
 	ULONG64 cycles = 0;
 	return QueryThreadCycleTime(GetCurrentThread(), &cycles) ? cycles : 0;
 #else
