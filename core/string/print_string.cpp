@@ -29,6 +29,10 @@
 /**************************************************************************/
 
 #include "print_string.h"
+#include "trace_print_buffer.h"
+#include "core/os/mutex.h"
+#include "core/templates/local_vector.h"
+#include "core/templates/safe_refcount.h"
 
 #include "core/core_globals.h"
 #include "core/os/os.h"
@@ -77,6 +81,55 @@ void remove_print_handler(const PrintHandlerList *p_handler) {
 	ERR_FAIL_NULL(l);
 }
 
+// Synchronous console pipes and the log file can block a queue worker.
+// This explicitly requested, bounded capture retains ordinary lines until
+// shutdown. Errors and print handlers keep their normal delivery semantics.
+static SafeFlag trace_print_active;
+static Mutex trace_print_mutex;
+static LocalVector<String> trace_print_lines;
+static uint64_t trace_print_chars = 0;
+
+void begin_trace_print_buffer() {
+	if (OS::get_singleton()->get_environment("GODOT_PACING_TRACE") == "1" &&
+			OS::get_singleton()->get_environment("GODOT_BUFFER_TRACE_LOG") == "1") {
+		trace_print_active.set();
+	}
+}
+
+void flush_trace_print_buffer() {
+	if (!trace_print_active.is_set()) {
+		return;
+	}
+	LocalVector<String> lines;
+	{
+		MutexLock lock(trace_print_mutex);
+		trace_print_active.clear();
+		lines = std::move(trace_print_lines);
+		trace_print_chars = 0;
+	}
+	for (const String &line : lines) {
+		OS::get_singleton()->print("%s\n", line.utf8().get_data());
+	}
+}
+
+static bool buffer_trace_line(const String &p_line) {
+	{
+		MutexLock lock(trace_print_mutex);
+		if (!trace_print_active.is_set()) {
+			return false;
+		}
+		if (trace_print_chars + p_line.length() <= 2 * 1024 * 1024 && trace_print_lines.size() < 32768) {
+			trace_print_lines.push_back(p_line);
+			trace_print_chars += p_line.length();
+			return true;
+		}
+	}
+	// Revert to normal output on a runaway capture. Never drop messages
+	// or hold the buffer lock while running a user-provided logger.
+	flush_trace_print_buffer();
+	return false;
+}
+
 void __print_line(const String &p_string) {
 	if (!CoreGlobals::print_line_enabled) {
 		return;
@@ -94,7 +147,9 @@ void __print_line(const String &p_string) {
 
 	is_printing = true;
 
-	OS::get_singleton()->print("%s\n", p_string.utf8().get_data());
+	if (!trace_print_active.is_set() || !buffer_trace_line(p_string)) {
+		OS::get_singleton()->print("%s\n", p_string.utf8().get_data());
+	}
 
 	_global_lock();
 	PrintHandlerList *l = print_handler_list;

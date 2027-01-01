@@ -32,6 +32,7 @@
 
 #include "core/config/engine.h"
 #include "core/config/project_settings.h"
+#include "core/io/file_access.h"
 #include "core/os/os.h"
 #include "core/templates/fixed_vector.h"
 #include "drivers/vulkan/vulkan_hooks.h"
@@ -577,6 +578,11 @@ Error RenderingDeviceDriverVulkan::_initialize_device_extensions() {
 	enabled_device_extension_names.clear();
 
 	_register_requested_device_extension(VK_KHR_SWAPCHAIN_EXTENSION_NAME, true);
+#ifdef WINDOWS_ENABLED
+	if (OS::get_singleton()->get_environment("GODOT_TIMELINE_TRACE") == "1") {
+		_register_requested_device_extension(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME, false);
+	}
+#endif
 	_register_requested_device_extension(VK_KHR_MULTIVIEW_EXTENSION_NAME, false);
 	_register_requested_device_extension(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME, false);
 	_register_requested_device_extension(VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME, false);
@@ -1356,6 +1362,16 @@ Error RenderingDeviceDriverVulkan::_add_queue_create_info(LocalVector<VkDeviceQu
 		create_info.queueFamilyIndex = i;
 		create_info.queueCount = MIN(queue_family_properties[i].queueCount, max_queue_count_per_family);
 		create_info.pQueuePriorities = queue_priorities;
+#ifdef WINDOWS_ENABLED
+		// Relative device priority only. Prefer display work over bulk
+		// transfers when the device has separate queue families.
+		static constexpr float graphics_priority[] = { 1.0f };
+		if ((queue_family_properties[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) &&
+				physical_device_properties.vendorID == RenderingContextDriver::Vendor::VENDOR_NVIDIA &&
+				OS::get_singleton()->get_environment("GODOT_VULKAN_GRAPHICS_PRIORITY") != "0") {
+			create_info.pQueuePriorities = graphics_priority;
+		}
+#endif
 		r_queue_create_info.push_back(create_info);
 
 		// Prepare the vectors where the queues will be filled out.
@@ -1560,6 +1576,48 @@ Error RenderingDeviceDriverVulkan::_initialize_device(const LocalVector<VkDevice
 
 	const RenderingContextDriverVulkan::Functions &functions = context_driver->functions_get();
 	if (functions.GetDeviceProcAddr != nullptr) {
+		// Resolve hot core commands once per device through the active layer
+		// chain. Keep the loader entry points if a hook omits a core function.
+		auto load_core = [&](auto &r_entry, const char *p_name) {
+			if (auto entry = functions.GetDeviceProcAddr(vk_device, p_name)) {
+				r_entry = reinterpret_cast<std::remove_reference_t<decltype(r_entry)>>(entry);
+			}
+		};
+		load_core(device_functions.QueueSubmit, "vkQueueSubmit");
+		load_core(device_functions.BeginCommandBuffer, "vkBeginCommandBuffer");
+		load_core(device_functions.EndCommandBuffer, "vkEndCommandBuffer");
+		load_core(device_functions.ResetCommandPool, "vkResetCommandPool");
+		load_core(device_functions.CmdDispatchIndirect, "vkCmdDispatchIndirect");
+		load_core(device_functions.CmdDrawIndirect, "vkCmdDrawIndirect");
+		load_core(device_functions.CmdDrawIndexedIndirect, "vkCmdDrawIndexedIndirect");
+		load_core(device_functions.CmdBeginRenderPass, "vkCmdBeginRenderPass");
+		load_core(device_functions.CmdEndRenderPass, "vkCmdEndRenderPass");
+		load_core(device_functions.CmdFillBuffer, "vkCmdFillBuffer");
+		load_core(device_functions.CmdCopyBuffer, "vkCmdCopyBuffer");
+		load_core(device_functions.CmdCopyBufferToImage, "vkCmdCopyBufferToImage");
+		load_core(device_functions.CmdCopyImageToBuffer, "vkCmdCopyImageToBuffer");
+		load_core(device_functions.CmdBindPipeline, "vkCmdBindPipeline");
+		load_core(device_functions.CmdBindDescriptorSets, "vkCmdBindDescriptorSets");
+		load_core(device_functions.CmdBindIndexBuffer, "vkCmdBindIndexBuffer");
+		load_core(device_functions.CmdBindVertexBuffers, "vkCmdBindVertexBuffers");
+		load_core(device_functions.CmdPushConstants, "vkCmdPushConstants");
+		load_core(device_functions.CmdDraw, "vkCmdDraw");
+		load_core(device_functions.CmdDrawIndexed, "vkCmdDrawIndexed");
+		load_core(device_functions.CmdDispatch, "vkCmdDispatch");
+		load_core(device_functions.CmdPipelineBarrier, "vkCmdPipelineBarrier");
+		load_core(device_functions.CmdSetViewport, "vkCmdSetViewport");
+		load_core(device_functions.CmdSetScissor, "vkCmdSetScissor");
+		load_core(device_functions.CmdExecuteCommands, "vkCmdExecuteCommands");
+		load_core(device_functions.CmdCopyImage, "vkCmdCopyImage");
+		load_core(device_functions.CmdResolveImage, "vkCmdResolveImage");
+		load_core(device_functions.CmdClearColorImage, "vkCmdClearColorImage");
+		load_core(device_functions.CmdClearDepthStencilImage, "vkCmdClearDepthStencilImage");
+		load_core(device_functions.CmdNextSubpass, "vkCmdNextSubpass");
+		load_core(device_functions.CmdClearAttachments, "vkCmdClearAttachments");
+		load_core(device_functions.CmdSetBlendConstants, "vkCmdSetBlendConstants");
+		load_core(device_functions.CmdSetLineWidth, "vkCmdSetLineWidth");
+		load_core(device_functions.CmdResetQueryPool, "vkCmdResetQueryPool");
+		load_core(device_functions.CmdWriteTimestamp, "vkCmdWriteTimestamp");
 		device_functions.CreateSwapchainKHR = PFN_vkCreateSwapchainKHR(functions.GetDeviceProcAddr(vk_device, "vkCreateSwapchainKHR"));
 		device_functions.DestroySwapchainKHR = PFN_vkDestroySwapchainKHR(functions.GetDeviceProcAddr(vk_device, "vkDestroySwapchainKHR"));
 		device_functions.GetSwapchainImagesKHR = PFN_vkGetSwapchainImagesKHR(functions.GetDeviceProcAddr(vk_device, "vkGetSwapchainImagesKHR"));
@@ -3098,7 +3156,7 @@ void RenderingDeviceDriverVulkan::command_pipeline_barrier(
 #endif
 
 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
-	vkCmdPipelineBarrier(
+	device_functions.CmdPipelineBarrier(
 			command_buffer->vk_command_buffer,
 			src_stage_flags,
 			dst_stage_flags,
@@ -3108,7 +3166,7 @@ void RenderingDeviceDriverVulkan::command_pipeline_barrier(
 			p_texture_barriers.size(), vk_image_barriers);
 
 	if (p_acceleration_structure_barriers.size() > 0) {
-		vkCmdPipelineBarrier(
+		device_functions.CmdPipelineBarrier(
 				command_buffer->vk_command_buffer,
 				accel_src_stages,
 				accel_dst_stages,
@@ -3136,6 +3194,13 @@ RDD::FenceID RenderingDeviceDriverVulkan::fence_create() {
 	return FenceID(fence);
 }
 
+// Only the frame owner can advance a reserved submission. A transfer
+// worker waiting on its own fence must never access the pending job.
+static thread_local RenderingDeviceDriverVulkan *submit_on_wait = nullptr;
+static thread_local uint32_t early_present_count = 0;
+static thread_local uint32_t ordered_submit_count = 0;
+static thread_local uint64_t ordered_submit_peak = 0;
+
 Error RenderingDeviceDriverVulkan::fence_wait(FenceID p_fence) {
 	Fence *fence = (Fence *)(p_fence.id);
 	if (fence->pending_present) {
@@ -3145,7 +3210,57 @@ Error RenderingDeviceDriverVulkan::fence_wait(FenceID p_fence) {
 	ERR_FAIL_COND_V(fence->submit_failed, FAILED);
 	VkResult fence_status = vkGetFenceStatus(vk_device, fence->vk_fence);
 	if (fence_status == VK_NOT_READY) {
+		// Waiting on an older frame gives us a safe window to submit. Join
+		// just that call before resetting any pools. A wait on the pending
+		// job itself already drained both stages above.
+		const bool overlap = submit_on_wait == this && present_job.submit_after_recycle && present_job.fence != fence;
+		if (overlap) {
+			submit_on_wait = nullptr;
+			present_job.overlap_fence = true;
+			present_job.submit_after_recycle = false;
+			present_job.start.post();
+#ifdef WINDOWS_ENABLED
+			// Opt-in timing experiment. Immediate mode has the next
+			// image reserved and the worker owns both queue calls.
+			// Let it start WSI while this
+			// thread waits for the older fence. Waiting until the next
+			// primary begins can overlap WSI with its command-buffer close.
+			// The worker still signals submitted before it enters present.
+			static const bool early_present = OS::get_singleton()->get_environment("GODOT_VULKAN_PRESENT_ON_WAIT") == "1";
+			if (early_present && physical_device_properties.vendorID == RenderingContextDriver::Vendor::VENDOR_NVIDIA) {
+				_release_present();
+				if (present_job.posted_us) {
+					early_present_count++;
+				}
+			}
+#endif
+		}
+		// On the reserved-image path the worker submits independently of
+		// this older fence. Join the host submit first on Windows/NVIDIA so
+		// the two threads do not concurrently enter the driver's queue and
+		// fence paths. GPU work on the previous frame continues throughout.
+		bool joined = false;
+#ifdef WINDOWS_ENABLED
+		if (overlap && physical_device_properties.vendorID == RenderingContextDriver::Vendor::VENDOR_NVIDIA) {
+			static const bool ordered = OS::get_singleton()->get_environment("GODOT_VULKAN_SUBMIT_BEFORE_WAIT") != "0";
+			if (ordered) {
+				const uint64_t start = present_job.posted_us ? OS::get_singleton()->get_ticks_usec() : 0;
+				present_job.submitted.wait();
+				joined = true;
+				if (start) {
+					const uint64_t elapsed = OS::get_singleton()->get_ticks_usec() - start;
+					ordered_submit_count++;
+					ordered_submit_peak = MAX(ordered_submit_peak, elapsed);
+				}
+			}
+		}
+#endif
 		VkResult err = vkWaitForFences(vk_device, 1, &fence->vk_fence, VK_TRUE, UINT64_MAX);
+		if (overlap && !joined) {
+			const uint64_t start = present_job.posted_us ? OS::get_singleton()->get_ticks_usec() : 0;
+			present_job.submitted.wait();
+			present_job.submit_tail_us = start ? OS::get_singleton()->get_ticks_usec() - start : 0;
+		}
 		ERR_FAIL_COND_V_MSG(err != VK_SUCCESS, FAILED, vformat("Couldn't wait for Vulkan fence (VkResult error %d).", err));
 	}
 
@@ -3272,6 +3387,43 @@ RDD::CommandQueueID RenderingDeviceDriverVulkan::command_queue_create(CommandQue
 	// Create the virtual queue.
 	CommandQueue *command_queue = memnew(CommandQueue);
 	command_queue->main = p_identify_as_main_queue;
+#ifdef WINDOWS_ENABLED
+	if (p_identify_as_main_queue && OS::get_singleton()->get_environment("GODOT_TIMELINE_TRACE") == "1") {
+		timeline.output = FileAccess::open("user://device-timeline.bin", FileAccess::WRITE);
+#if defined(_MSC_VER) && __has_include(<d3dkmthk.h>)
+		if (timeline.output.is_valid() && OS::get_singleton()->get_environment("GODOT_WDDM_TRACE") == "1") {
+			auto properties2 = PFN_vkGetPhysicalDeviceProperties2(vkGetInstanceProcAddr(context_driver->instance_get(), "vkGetPhysicalDeviceProperties2"));
+			if (properties2) {
+				VkPhysicalDeviceIDProperties ids = {};
+				ids.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+				VkPhysicalDeviceProperties2 props = {};
+				props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+				props.pNext = &ids;
+				properties2(physical_device, &props);
+				if (ids.deviceLUIDValid) {
+					memcpy(&timeline.adapter_luid, ids.deviceLUID, sizeof(timeline.adapter_luid));
+					timeline.sampler.start(_sample_windows_gpu, &timeline);
+				}
+			}
+		}
+#endif
+		if (timeline.output.is_valid() && enabled_device_extension_names.has(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) && queue_family_properties[family_index].timestampValidBits == 64) {
+			auto enumerate = PFN_vkGetPhysicalDeviceCalibrateableTimeDomainsEXT(vkGetInstanceProcAddr(context_driver->instance_get(), "vkGetPhysicalDeviceCalibrateableTimeDomainsEXT"));
+			uint32_t count = 0;
+			if (enumerate && enumerate(physical_device, &count, nullptr) == VK_SUCCESS && count) {
+				LocalVector<VkTimeDomainKHR> domains;
+				domains.resize(count);
+				if (enumerate(physical_device, &count, domains.ptr()) == VK_SUCCESS &&
+						domains.has(VK_TIME_DOMAIN_DEVICE_EXT) && domains.has(VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_EXT)) {
+					timeline.calibrate = PFN_vkGetCalibratedTimestampsEXT(vkGetDeviceProcAddr(vk_device, "vkGetCalibratedTimestampsEXT"));
+				}
+			}
+		}
+		if (!timeline.calibrate) {
+			WARN_PRINT("No usable device/QPC clock pair. GPU timeline disabled.");
+		}
+	}
+#endif
 	command_queue->queue_family = family_index;
 	command_queue->queue_index = picked_queue_index;
 	queue_family[picked_queue_index].virtual_count++;
@@ -3284,13 +3436,38 @@ RDD::CommandQueueID RenderingDeviceDriverVulkan::command_queue_create(CommandQue
 	return CommandQueueID(command_queue);
 }
 
-VkResult RenderingDeviceDriverVulkan::_submit(CommandQueue *p_queue, const VkSubmitInfo &p_info, VkFence p_fence, uint32_t p_presents) {
+thread_local RenderingDeviceDriverVulkan::ApiTiming RenderingDeviceDriverVulkan::last_close;
+// begin_segment and the following primary begin run on the frame owner.
+// Transfer workers must not signal a pending presentation.
+static thread_local RenderingDeviceDriverVulkan *present_after_begin = nullptr;
+// The timeline belongs to the frame owner. Transfer workers also call begin.
+static thread_local RenderingDeviceDriverVulkan *trace_primary_begin = nullptr;
+
+static uint64_t vulkan_thread_cycles() {
+#ifdef WINDOWS_ENABLED
+	ULONG64 cycles = 0;
+	return QueryThreadCycleTime(GetCurrentThread(), &cycles) ? cycles : 0;
+#else
+	return 0;
+#endif
+}
+
+VkResult RenderingDeviceDriverVulkan::_submit(CommandQueue *p_queue, const VkSubmitInfo &p_info, VkFence p_fence, uint32_t p_presents, ApiTiming *r_api) {
 	static const bool trace_pacing = OS::get_singleton()->get_environment("GODOT_PACING_TRACE") == "1";
 	Queue &device_queue = queue_families[p_queue->queue_family][p_queue->queue_index];
 	const uint64_t before_lock = trace_pacing ? OS::get_singleton()->get_ticks_usec() : 0;
 	device_queue.submit_mutex.lock();
 	const uint64_t before_submit = trace_pacing ? OS::get_singleton()->get_ticks_usec() : 0;
-	const VkResult err = vkQueueSubmit(device_queue.queue, 1, &p_info, p_fence);
+	const uint64_t cycles = (r_api || trace_pacing) ? vulkan_thread_cycles() : 0;
+	if (r_api) {
+		r_api->start = OS::get_singleton()->get_ticks_usec();
+	}
+	const VkResult err = device_functions.QueueSubmit(device_queue.queue, 1, &p_info, p_fence);
+	if (r_api) {
+		r_api->end = OS::get_singleton()->get_ticks_usec();
+		const uint64_t after = vulkan_thread_cycles();
+		r_api->cycles = cycles && after >= cycles ? after - cycles : 0;
+	}
 	device_queue.submit_mutex.unlock();
 	if (trace_pacing) {
 		const uint64_t finish = OS::get_singleton()->get_ticks_usec();
@@ -3305,7 +3482,8 @@ VkResult RenderingDeviceDriverVulkan::_submit(CommandQueue *p_queue, const VkSub
 			calls = presents = max_wait = max_call = sum_call = 0;
 		}
 		if (finish - before_lock >= 4000) {
-			print_line(vformat("Vulkan slow end_us=%d lock_us=%d call_us=%d family=%d present=%d waits=%d", finish, before_submit - before_lock, finish - before_submit, p_queue->queue_family, p_presents, p_info.waitSemaphoreCount));
+			const uint64_t after = vulkan_thread_cycles();
+			print_line(vformat("Vulkan slow end_us=%d lock_us=%d call_us=%d family=%d present=%d waits=%d thread_cycles=%d", finish, before_submit - before_lock, finish - before_submit, p_queue->queue_family, p_presents, p_info.waitSemaphoreCount, cycles && after >= cycles ? after - cycles : 0));
 		}
 		if (finish - before_lock >= 25000) {
 			print_line(vformat("Vulkan submit spike end_us=%d lock_us=%d call_us=%d family=%d index=%d", finish, before_submit - before_lock, finish - before_submit, p_queue->queue_family, p_queue->queue_index));
@@ -3343,9 +3521,13 @@ void RenderingDeviceDriverVulkan::_present_loop(void *p_driver) {
 		submit.pSignalSemaphores = &job.rendered;
 		job.present_result = VK_SUCCESS;
 		job.present_us = 0;
+		job.present_start_us = 0;
 		job.present_lock_us = 0;
-		job.submit_result = driver->_submit(job.queue, submit, job.fence->vk_fence, 1);
+		job.submit_result = driver->_submit(job.queue, submit, job.fence->vk_fence, 1, job.capture ? &job.submit_call : nullptr);
 		job.submit_us = dispatched ? OS::get_singleton()->get_ticks_usec() - dispatched : 0;
+		if (job.overlap_fence) {
+			job.submitted.post(); // Also release the owner on a failed submit.
+		}
 		// Immediate mode can start presentation as soon as the render
 		// semaphore is submitted. Keep the two-stage handoff for drivers
 		// showing backpressure, or when explicitly requested.
@@ -3362,9 +3544,19 @@ void RenderingDeviceDriverVulkan::_present_loop(void *p_driver) {
 			present.pImageIndices = &job.index;
 			Queue &queue = driver->queue_families[job.queue->queue_family][job.queue->queue_index];
 			const uint64_t start = OS::get_singleton()->get_ticks_usec();
+			job.present_start_us = start;
 			queue.submit_mutex.lock();
 			job.present_lock_us = job.posted_us ? OS::get_singleton()->get_ticks_usec() - start : 0;
+			const uint64_t cycles = job.posted_us ? vulkan_thread_cycles() : 0;
+			if (job.posted_us) {
+				job.present_call.start = OS::get_singleton()->get_ticks_usec();
+			}
 			job.present_result = driver->device_functions.QueuePresentKHR(queue.queue, &present);
+			if (job.posted_us) {
+				job.present_call.end = OS::get_singleton()->get_ticks_usec();
+				const uint64_t after = vulkan_thread_cycles();
+				job.present_call.cycles = cycles && after >= cycles ? after - cycles : 0;
+			}
 			queue.submit_mutex.unlock();
 			job.present_us = OS::get_singleton()->get_ticks_usec() - start;
 		}
@@ -3373,6 +3565,18 @@ void RenderingDeviceDriverVulkan::_present_loop(void *p_driver) {
 }
 
 void RenderingDeviceDriverVulkan::_release_present() {
+	if (submit_on_wait == this) {
+		submit_on_wait = nullptr;
+	}
+	if (present_after_begin == this) {
+		present_after_begin = nullptr;
+	}
+	// Release both stages on an early drain as well (resize, teardown,
+	// or a fence dependency before the next frame begins).
+	if (present_job.submit_after_recycle) {
+		present_job.submit_after_recycle = false;
+		present_job.start.post();
+	}
 	if (present_job.deferred) {
 		present_job.deferred = false;
 		present_job.present_ready.post();
@@ -3386,19 +3590,54 @@ void RenderingDeviceDriverVulkan::_drain_present() {
 		return;
 	}
 	static const bool trace = OS::get_singleton()->get_environment("GODOT_PACING_TRACE") == "1";
-	const uint64_t start = trace ? OS::get_singleton()->get_ticks_usec() : 0;
+	const bool measure_wait = trace || timeline.output.is_valid();
+	const uint64_t start = measure_wait ? OS::get_singleton()->get_ticks_usec() : 0;
 	job.done.wait();
+	const uint64_t finish = measure_wait ? OS::get_singleton()->get_ticks_usec() : 0;
+	const uint64_t wait = finish - start;
+	if (timeline.output.is_valid()) {
+		const uint64_t submitted = job.posted_us + job.dispatch_us;
+		const uint64_t id = job.trace_frame;
+		timeline.add(1, id, job.record.start, job.record.graph);
+		timeline.add(2, id, job.record.graph, job.record.close);
+		timeline.add(3, id, job.record.close, job.record.end);
+		timeline.add(4, id, job.posted_us, submitted);
+		timeline.add(5, id, submitted, submitted + job.submit_us, job.wait_count);
+		if (job.present_start_us) {
+			timeline.add(6, id, job.present_start_us, job.present_start_us + job.present_us, job.present_lock_us);
+		}
+		timeline.add(7, id, start, finish);
+		// The record thread owns the event buffer. Read only after done.wait().
+		timeline.add(10, id, job.submit_call.start, job.submit_call.end, job.submit_call.cycles);
+		if (job.present_start_us) {
+			timeline.add(11, id, job.present_call.start, job.present_call.end, job.present_call.cycles);
+		}
+		if (job.close_call.start >= job.record.close && job.close_call.end <= job.record.end) {
+			timeline.add(12, id, job.close_call.start, job.close_call.end, job.close_call.cycles);
+		}
+	}
 	job.fence->submit_failed = job.submit_result != VK_SUCCESS;
 	job.fence->pending_present = false;
 	job.fence = nullptr;
-	// Some drivers serialize command pool recycling against presentation.
-	// Stop overlapping those calls temporarily after a long present.
+	// A slow present alone says nothing about image availability.
+	// Only the zero-time acquire in _reserve_image can trigger backoff.
+	// Keep the two-stage recycle gate active after transient WSI stalls.
 	if (job.paired && job.present_us >= 4000) {
 		job.defer_frames = 120;
 	}
 	if (trace) {
-		const uint64_t wait = OS::get_singleton()->get_ticks_usec() - start;
 		static thread_local uint64_t count = 0, total = 0, peak = 0, present_peak = 0, upload_frames = 0, paired_frames = 0;
+		static thread_local uint64_t overlaps = 0, peak_tail = 0, peak_dispatch = 0, sum_dispatch = 0;
+		overlaps += job.overlap_fence;
+		peak_tail = MAX(peak_tail, job.submit_tail_us);
+		peak_dispatch = MAX(peak_dispatch, job.dispatch_us);
+		sum_dispatch += job.dispatch_us;
+		if (job.present_us >= 4000 && job.submit_result == VK_SUCCESS) {
+			print_line(vformat("Vulkan WSI end_us=%d api_us=%d cycles=%d blocked_us=%d reserved=%d", job.present_call.end, job.present_call.end - job.present_call.start, job.present_call.cycles, wait, int(job.chain->reserved_image != UINT_MAX)));
+		}
+		if (job.submit_tail_us >= 1000) {
+			print_line(vformat("Vulkan submit tail end_us=%d wait_us=%d", finish, job.submit_tail_us));
+		}
 		upload_frames += job.wait_count > 1;
 		paired_frames += job.paired;
 		if (wait >= 1000 || job.present_us >= 4000 || job.dispatch_us >= 1000 || job.submit_us >= 4000) {
@@ -3409,6 +3648,11 @@ void RenderingDeviceDriverVulkan::_drain_present() {
 		present_peak = MAX(present_peak, job.present_us);
 		if (++count == 120) {
 			print_line(vformat("Vulkan worker frames=120 wait_us=%d max_wait_us=%d max_present_us=%d uploads=%d paired_frames=%d", total, peak, present_peak, upload_frames, paired_frames));
+			print_line(vformat("Vulkan handoff frames=120 overlap=%d dispatch_avg_us=%d dispatch_max_us=%d submit_tail_max_us=%d early_present=%d ordered=%d pre_wait_peak_us=%d", overlaps, sum_dispatch / 120, peak_dispatch, peak_tail, early_present_count, ordered_submit_count, ordered_submit_peak));
+			ordered_submit_count = 0;
+			ordered_submit_peak = 0;
+			early_present_count = 0;
+			overlaps = peak_tail = peak_dispatch = sum_dispatch = 0;
 			count = total = peak = present_peak = upload_frames = paired_frames = 0;
 		}
 	}
@@ -3528,7 +3772,6 @@ Error RenderingDeviceDriverVulkan::command_queue_execute_and_present(CommandQueu
 				job.rendered = signal_semaphores[0];
 				job.swapchain = single->vk_swapchain;
 				job.index = single->image_index;
-				_reserve_image(command_queue, single);
 				fence->pending_present = true;
 				single->image_index = UINT_MAX;
 				// Let the render thread recycle its command pool before WSI.
@@ -3539,8 +3782,33 @@ Error RenderingDeviceDriverVulkan::command_queue_execute_and_present(CommandQueu
 					job.defer_frames--;
 				}
 				job.deferred = !job.paired;
-				job.posted_us = trace_pacing ? OS::get_singleton()->get_ticks_usec() : 0;
-				job.start.post();
+				if (timeline.output.is_valid()) {
+					job.capture = true;
+					job.close_call = last_close;
+					job.record = current_record_timing;
+					job.trace_frame = timeline.frame;
+				}
+				// Keep acquisition off the queue submission's driver path. Even
+				// timeout-zero WSI calls may take an internal device lock. Finish
+				// reserving first and leave present behind the pool-recycle gate.
+				if (job.deferred) {
+					_reserve_image(command_queue, single);
+				}
+				// A reserved image lets the render thread recycle the next pool
+				// without calling WSI. Avoid simultaneous vkQueueSubmit and
+				// vkResetCommandPool here. Account for this interval in dispatch.
+				static const bool gate_reserved = OS::get_singleton()->get_environment("GODOT_VULKAN_RECYCLE_GATE") != "0";
+				job.submit_after_recycle = gate_reserved && job.deferred && single->reserved_image != UINT_MAX && single->reserved_queue == command_queue;
+				static const bool early_submit = OS::get_singleton()->get_environment("GODOT_VULKAN_FENCE_OVERLAP") != "0";
+				job.overlap_fence = false;
+				job.submit_tail_us = 0;
+				if (early_submit && job.submit_after_recycle) {
+					submit_on_wait = this;
+				}
+				job.posted_us = (trace_pacing || timeline.output.is_valid()) ? OS::get_singleton()->get_ticks_usec() : 0;
+				if (!job.submit_after_recycle) {
+					job.start.post();
+				}
 			}
 		}
 		err = fence && fence->pending_present ? VK_SUCCESS : _submit(command_queue, submit_info, vk_fence, p_swap_chains.size());
@@ -3691,7 +3959,16 @@ RDD::CommandPoolID RenderingDeviceDriverVulkan::command_pool_create(CommandQueue
 	cmd_pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
 	cmd_pool_info.queueFamilyIndex = family_index;
 
-	if (!command_pool_reset_enabled) {
+	// Optional comparison for diagnosing command pool stalls. Individual
+	// reset can shift driver work into begin. Keep whole-pool reset by default.
+	bool reset_on_begin = false;
+#ifdef WINDOWS_ENABLED
+	static const bool individual = OS::get_singleton()->get_environment("GODOT_VULKAN_RESET_ON_BEGIN") == "1";
+	reset_on_begin = individual && p_cmd_buffer_type == COMMAND_BUFFER_TYPE_PRIMARY &&
+			physical_device_properties.vendorID == RenderingContextDriver::Vendor::VENDOR_NVIDIA &&
+			(queue_family_properties[family_index].queueFlags & VK_QUEUE_GRAPHICS_BIT) != 0;
+#endif
+	if (!command_pool_reset_enabled || reset_on_begin) {
 		cmd_pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
 	}
 
@@ -3702,6 +3979,11 @@ RDD::CommandPoolID RenderingDeviceDriverVulkan::command_pool_create(CommandQueue
 	CommandPool *command_pool = memnew(CommandPool);
 	command_pool->vk_command_pool = vk_command_pool;
 	command_pool->buffer_type = p_cmd_buffer_type;
+	command_pool->reset_on_begin = reset_on_begin;
+	static const bool trace = OS::get_singleton()->get_environment("GODOT_PACING_TRACE") == "1";
+	if (trace) {
+		print_line(vformat("Vulkan pool family=%d primary=%d reset_on_begin=%d", family_index, int(p_cmd_buffer_type == COMMAND_BUFFER_TYPE_PRIMARY), int(reset_on_begin)));
+	}
 	return CommandPoolID(command_pool);
 }
 
@@ -3709,7 +3991,12 @@ bool RenderingDeviceDriverVulkan::command_pool_reset(CommandPoolID p_cmd_pool) {
 	DEV_ASSERT(p_cmd_pool);
 
 	CommandPool *command_pool = (CommandPool *)(p_cmd_pool.id);
-	VkResult err = vkResetCommandPool(vk_device, command_pool->vk_command_pool, 0);
+	if (command_pool->reset_on_begin) {
+		// Only pools created with RESET_COMMAND_BUFFER_BIT take this path.
+		// vkBeginCommandBuffer implicitly resets the buffer before recording.
+		return true;
+	}
+	VkResult err = device_functions.ResetCommandPool(vk_device, command_pool->vk_command_pool, 0);
 	ERR_FAIL_COND_V_MSG(err, false, vformat("Couldn't reset Vulkan command pool (VkResult error %d).", err));
 
 	return true;
@@ -3761,7 +4048,25 @@ bool RenderingDeviceDriverVulkan::command_buffer_begin(CommandBufferID p_cmd_buf
 	cmd_buf_begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
 	cmd_buf_begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 
-	VkResult err = vkBeginCommandBuffer(command_buffer->vk_command_buffer, &cmd_buf_begin_info);
+	const bool capture = trace_primary_begin == this;
+	const uint64_t cycles = capture ? vulkan_thread_cycles() : 0;
+	const uint64_t start = capture ? OS::get_singleton()->get_ticks_usec() : 0;
+	VkResult err = device_functions.BeginCommandBuffer(command_buffer->vk_command_buffer, &cmd_buf_begin_info);
+	if (capture) {
+		trace_primary_begin = nullptr;
+		const uint64_t end = OS::get_singleton()->get_ticks_usec();
+		const uint64_t after = vulkan_thread_cycles();
+		const uint64_t elapsed = cycles && after >= cycles ? after - cycles : 0;
+		if (timeline.output.is_valid()) {
+			timeline.add(17, timeline.frame, start, end, elapsed);
+		}
+		if (end - start >= 1000) {
+			print_line(vformat("Vulkan begin spike end_us=%d call_us=%d thread_cycles=%d", end, end - start, elapsed));
+		}
+	}
+	if (present_after_begin == this) {
+		_release_present();
+	}
 	ERR_FAIL_COND_V_MSG(err, false, vformat("Couldn't begin Vulkan command buffer (VkResult error %d).", err));
 
 	return true;
@@ -3783,7 +4088,7 @@ bool RenderingDeviceDriverVulkan::command_buffer_begin_secondary(CommandBufferID
 	cmd_buf_begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT | VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
 	cmd_buf_begin_info.pInheritanceInfo = &inheritance_info;
 
-	VkResult err = vkBeginCommandBuffer(command_buffer->vk_command_buffer, &cmd_buf_begin_info);
+	VkResult err = device_functions.BeginCommandBuffer(command_buffer->vk_command_buffer, &cmd_buf_begin_info);
 	ERR_FAIL_COND_V_MSG(err, false, vformat("Couldn't begin Vulkan command buffer (VkResult error %d).", err));
 
 	return true;
@@ -3791,7 +4096,21 @@ bool RenderingDeviceDriverVulkan::command_buffer_begin_secondary(CommandBufferID
 
 void RenderingDeviceDriverVulkan::command_buffer_end(CommandBufferID p_cmd_buffer) {
 	CommandBufferInfo *command_buffer = (CommandBufferInfo *)(p_cmd_buffer.id);
-	vkEndCommandBuffer(command_buffer->vk_command_buffer);
+	static const bool trace_close = OS::get_singleton()->get_environment("GODOT_PACING_TRACE") == "1";
+	const bool capture = timeline.output.is_valid() || trace_close;
+	const uint64_t cycles = capture ? vulkan_thread_cycles() : 0;
+	if (capture) {
+		last_close.start = OS::get_singleton()->get_ticks_usec();
+	}
+	device_functions.EndCommandBuffer(command_buffer->vk_command_buffer);
+	if (capture) {
+		last_close.end = OS::get_singleton()->get_ticks_usec();
+		const uint64_t after = vulkan_thread_cycles();
+		last_close.cycles = cycles && after >= cycles ? after - cycles : 0;
+		if (trace_close && last_close.end - last_close.start >= 2000) {
+			print_line(vformat("Vulkan close spike end_us=%d call_us=%d thread_cycles=%d", last_close.end, last_close.end - last_close.start, last_close.cycles));
+		}
+	}
 }
 
 void RenderingDeviceDriverVulkan::command_buffer_execute_secondary(CommandBufferID p_cmd_buffer, VectorView<CommandBufferID> p_secondary_cmd_buffers) {
@@ -3803,7 +4122,7 @@ void RenderingDeviceDriverVulkan::command_buffer_execute_secondary(CommandBuffer
 		secondary_command_buffers[i] = secondary_command_buffer->vk_command_buffer;
 	}
 
-	vkCmdExecuteCommands(command_buffer->vk_command_buffer, p_secondary_cmd_buffers.size(), secondary_command_buffers.ptr());
+	device_functions.CmdExecuteCommands(command_buffer->vk_command_buffer, p_secondary_cmd_buffers.size(), secondary_command_buffers.ptr());
 }
 
 /********************/
@@ -4093,7 +4412,11 @@ Error RenderingDeviceDriverVulkan::swap_chain_resize(CommandQueueID p_cmd_queue,
 		// is pending. Leave room for both without queuing another CPU frame
 		// or reserving an image before presentation has been submitted.
 		if (OS::get_singleton()->get_environment("GODOT_VULKAN_PRESENT_SPARE") != "0") {
-			desired_swapchain_images = MAX(desired_swapchain_images, 4u);
+			// Keep a free image while the compositor holds a flip, the worker
+			// presents and the renderer has reserved its next target. The
+			// existing fence ring still bounds CPU frames in flight.
+			const bool extra = OS::get_singleton()->get_environment("GODOT_VULKAN_EXTRA_IMAGE") != "0";
+			desired_swapchain_images = MAX(desired_swapchain_images, extra ? 5u : 4u);
 		}
 	}
 	if (surface_capabilities.maxImageCount > 0) {
@@ -4209,10 +4532,12 @@ Error RenderingDeviceDriverVulkan::swap_chain_resize(CommandQueueID p_cmd_queue,
 	if (swap_chain->async_present && OS::get_singleton()->get_environment("GODOT_PACING_TRACE") == "1") {
 		print_line(vformat("Vulkan surface images=%d frames_in_flight=%d min=%d max=%d", image_count, frame_count, surface_capabilities.minImageCount, surface_capabilities.maxImageCount));
 	}
-	// Keep early acquisition experimental. Reserving reduces the host wait
-	// in some captures but can put additional pressure on presentation.
-	swap_chain->reserve_enabled = swap_chain->async_present && swap_chain->images.size() > surface_capabilities.minImageCount &&
-			OS::get_singleton()->get_environment("GODOT_VULKAN_RESERVE_IMAGE") == "1";
+	// Only overlap acquisition with the previous handoff when there is a
+	// spare image beyond both the in-flight frames and the compositor.
+	const String reserve_mode = OS::get_singleton()->get_environment("GODOT_VULKAN_RESERVE_IMAGE");
+	swap_chain->reserve_enabled = swap_chain->async_present && image_count > surface_capabilities.minImageCount &&
+			(reserve_mode == "1" || (reserve_mode.is_empty() && image_count >= frame_count + 2 && image_count >= surface_capabilities.minImageCount + 2));
+	swap_chain->reserve_cooldown = 0;
 	err = device_functions.GetSwapchainImagesKHR(vk_device, swap_chain->vk_swapchain, &image_count, swap_chain->images.ptr());
 	ERR_FAIL_COND_V_MSG(err != VK_SUCCESS, ERR_CANT_CREATE, vformat("Couldn't get Vulkan swapchain images (VkResult error %d).", err));
 
@@ -4347,12 +4672,20 @@ VkResult RenderingDeviceDriverVulkan::_acquire_image(CommandQueue *command_queue
 
 	r_semaphore = semaphore_index;
 	static const bool trace = OS::get_singleton()->get_environment("GODOT_PACING_TRACE") == "1";
-	const uint64_t begin = trace ? OS::get_singleton()->get_ticks_usec() : 0;
+	const uint64_t begin = (trace || p_reserve || timeline.output.is_valid()) ? OS::get_singleton()->get_ticks_usec() : 0;
 	err = device_functions.AcquireNextImageKHR(vk_device, swap_chain->vk_swapchain, p_reserve ? 0 : UINT64_MAX,
 			semaphore, p_reserve ? swap_chain->reserve_fence : VK_NULL_HANDLE, &r_index);
-	if (trace) {
+	if (begin) {
 		const uint64_t end = OS::get_singleton()->get_ticks_usec();
-		if (end - begin >= 2000) {
+		if (timeline.output.is_valid()) {
+			timeline.add(9, timeline.frame, begin, end, uint64_t(p_reserve));
+		}
+		// Timeout zero does not bound time spent in the driver's host code.
+		// Consume a successful acquisition but don't repeat it immediately.
+		if (p_reserve && end - begin >= 2000) {
+			swap_chain->reserve_cooldown = 120;
+		}
+		if (trace && end - begin >= 2000) {
 			print_line(vformat("Vulkan acquire end_us=%d reserve=%d call_us=%d", end, int(p_reserve), end - begin));
 		}
 	}
@@ -4365,12 +4698,16 @@ VkResult RenderingDeviceDriverVulkan::_acquire_image(CommandQueue *command_queue
 	return err;
 }
 
-// Reserve at most one spare image before handing the current image to the
-// worker. Timeout zero never waits for a compositor-owned image to return.
+// Reserve at most one spare while the worker submits the current image.
+// Timeout zero never waits for a compositor-owned image to return.
 // No host swapchain operations race QueuePresentKHR. The render thread can
 // now build the next frame up to its first queue dependency.
 void RenderingDeviceDriverVulkan::_reserve_image(CommandQueue *p_queue, SwapChain *p_chain) {
 	if (!p_chain->reserve_enabled || p_chain->reserved_image != UINT_MAX) {
+		return;
+	}
+	if (p_chain->reserve_cooldown) {
+		p_chain->reserve_cooldown--;
 		return;
 	}
 	if (!p_chain->reserve_fence) {
@@ -4396,6 +4733,9 @@ void RenderingDeviceDriverVulkan::_reserve_image(CommandQueue *p_queue, SwapChai
 		p_chain->reserve_hits++;
 	} else {
 		p_chain->reserve_misses++;
+		// Timeout zero can still incur a driver round trip. Do not issue
+		// two acquires per frame while the image pool is exhausted.
+		p_chain->reserve_cooldown = MAX(30u, p_chain->reserve_cooldown);
 		if (result == VK_ERROR_OUT_OF_DATE_KHR) {
 			context_driver->surface_set_needs_resize(p_chain->surface, true);
 		} else if (result != VK_NOT_READY && result != VK_TIMEOUT) {
@@ -5508,14 +5848,14 @@ static void _texture_copy_region_to_vk(const RDD::TextureCopyRegion &p_copy_regi
 void RenderingDeviceDriverVulkan::command_clear_buffer(CommandBufferID p_cmd_buffer, BufferID p_buffer, uint64_t p_offset, uint64_t p_size) {
 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
 	const BufferInfo *buf_info = (const BufferInfo *)p_buffer.id;
-	vkCmdFillBuffer(command_buffer->vk_command_buffer, buf_info->vk_buffer, p_offset, p_size, 0);
+	device_functions.CmdFillBuffer(command_buffer->vk_command_buffer, buf_info->vk_buffer, p_offset, p_size, 0);
 }
 
 void RenderingDeviceDriverVulkan::command_copy_buffer(CommandBufferID p_cmd_buffer, BufferID p_src_buffer, BufferID p_dst_buffer, VectorView<BufferCopyRegion> p_regions) {
 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
 	const BufferInfo *src_buf_info = (const BufferInfo *)p_src_buffer.id;
 	const BufferInfo *dst_buf_info = (const BufferInfo *)p_dst_buffer.id;
-	vkCmdCopyBuffer(command_buffer->vk_command_buffer, src_buf_info->vk_buffer, dst_buf_info->vk_buffer, p_regions.size(), (const VkBufferCopy *)p_regions.ptr());
+	device_functions.CmdCopyBuffer(command_buffer->vk_command_buffer, src_buf_info->vk_buffer, dst_buf_info->vk_buffer, p_regions.size(), (const VkBufferCopy *)p_regions.ptr());
 }
 
 void RenderingDeviceDriverVulkan::command_copy_texture(CommandBufferID p_cmd_buffer, TextureID p_src_texture, TextureLayout p_src_texture_layout, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, VectorView<TextureCopyRegion> p_regions) {
@@ -5537,7 +5877,7 @@ void RenderingDeviceDriverVulkan::command_copy_texture(CommandBufferID p_cmd_buf
 	}
 #endif
 
-	vkCmdCopyImage(command_buffer->vk_command_buffer, src_tex_info->vk_view_create_info.image, RD_TO_VK_LAYOUT[p_src_texture_layout], dst_tex_info->vk_view_create_info.image, RD_TO_VK_LAYOUT[p_dst_texture_layout], p_regions.size(), vk_copy_regions);
+	device_functions.CmdCopyImage(command_buffer->vk_command_buffer, src_tex_info->vk_view_create_info.image, RD_TO_VK_LAYOUT[p_src_texture_layout], dst_tex_info->vk_view_create_info.image, RD_TO_VK_LAYOUT[p_dst_texture_layout], p_regions.size(), vk_copy_regions);
 }
 
 void RenderingDeviceDriverVulkan::command_resolve_texture(CommandBufferID p_cmd_buffer, TextureID p_src_texture, TextureLayout p_src_texture_layout, uint32_t p_src_layer, uint32_t p_src_mipmap, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, uint32_t p_dst_layer, uint32_t p_dst_mipmap) {
@@ -5567,7 +5907,7 @@ void RenderingDeviceDriverVulkan::command_resolve_texture(CommandBufferID p_cmd_
 	}
 #endif
 
-	vkCmdResolveImage(command_buffer->vk_command_buffer, src_tex_info->vk_view_create_info.image, RD_TO_VK_LAYOUT[p_src_texture_layout], dst_tex_info->vk_view_create_info.image, RD_TO_VK_LAYOUT[p_dst_texture_layout], 1, &vk_resolve);
+	device_functions.CmdResolveImage(command_buffer->vk_command_buffer, src_tex_info->vk_view_create_info.image, RD_TO_VK_LAYOUT[p_src_texture_layout], dst_tex_info->vk_view_create_info.image, RD_TO_VK_LAYOUT[p_dst_texture_layout], 1, &vk_resolve);
 }
 
 void RenderingDeviceDriverVulkan::command_clear_color_texture(CommandBufferID p_cmd_buffer, TextureID p_texture, TextureLayout p_texture_layout, const Color &p_color, const TextureSubresourceRange &p_subresources) {
@@ -5584,7 +5924,7 @@ void RenderingDeviceDriverVulkan::command_clear_color_texture(CommandBufferID p_
 		ERR_PRINT("TEXTURE_USAGE_TRANSIENT_BIT p_texture must not be used in command_clear_color_texture. Use a clear store action pass instead.");
 	}
 #endif
-	vkCmdClearColorImage(command_buffer->vk_command_buffer, tex_info->vk_view_create_info.image, RD_TO_VK_LAYOUT[p_texture_layout], &vk_color, 1, &vk_subresources);
+	device_functions.CmdClearColorImage(command_buffer->vk_command_buffer, tex_info->vk_view_create_info.image, RD_TO_VK_LAYOUT[p_texture_layout], &vk_color, 1, &vk_subresources);
 }
 
 void RenderingDeviceDriverVulkan::command_clear_depth_stencil_texture(CommandBufferID p_cmd_buffer, TextureID p_texture, TextureLayout p_texture_layout, float p_depth, uint8_t p_stencil, const TextureSubresourceRange &p_subresources) {
@@ -5602,7 +5942,7 @@ void RenderingDeviceDriverVulkan::command_clear_depth_stencil_texture(CommandBuf
 		ERR_PRINT("TEXTURE_USAGE_TRANSIENT_BIT p_texture must not be used in command_clear_depth_stencil_texture. Use a clear store action pass instead.");
 	}
 #endif
-	vkCmdClearDepthStencilImage(command_buffer->vk_command_buffer, tex_info->vk_view_create_info.image, RD_TO_VK_LAYOUT[p_texture_layout], &vk_depth_stencil, 1, &vk_subresources);
+	device_functions.CmdClearDepthStencilImage(command_buffer->vk_command_buffer, tex_info->vk_view_create_info.image, RD_TO_VK_LAYOUT[p_texture_layout], &vk_depth_stencil, 1, &vk_subresources);
 }
 
 void RenderingDeviceDriverVulkan::command_copy_buffer_to_texture(CommandBufferID p_cmd_buffer, BufferID p_src_buffer, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, VectorView<BufferTextureCopyRegion> p_regions) {
@@ -5630,7 +5970,7 @@ void RenderingDeviceDriverVulkan::command_copy_buffer_to_texture(CommandBufferID
 		ERR_PRINT("TEXTURE_USAGE_TRANSIENT_BIT p_dst_texture must not be used in command_copy_buffer_to_texture.");
 	}
 #endif
-	vkCmdCopyBufferToImage(command_buffer->vk_command_buffer, buf_info->vk_buffer, tex_info->vk_view_create_info.image, RD_TO_VK_LAYOUT[p_dst_texture_layout], p_regions.size(), vk_copy_regions);
+	device_functions.CmdCopyBufferToImage(command_buffer->vk_command_buffer, buf_info->vk_buffer, tex_info->vk_view_create_info.image, RD_TO_VK_LAYOUT[p_dst_texture_layout], p_regions.size(), vk_copy_regions);
 }
 
 void RenderingDeviceDriverVulkan::command_copy_texture_to_buffer(CommandBufferID p_cmd_buffer, TextureID p_src_texture, TextureLayout p_src_texture_layout, BufferID p_dst_buffer, VectorView<BufferTextureCopyRegion> p_regions) {
@@ -5653,7 +5993,7 @@ void RenderingDeviceDriverVulkan::command_copy_texture_to_buffer(CommandBufferID
 		ERR_PRINT("TEXTURE_USAGE_TRANSIENT_BIT p_src_texture must not be used in command_copy_texture_to_buffer.");
 	}
 #endif
-	vkCmdCopyImageToBuffer(command_buffer->vk_command_buffer, tex_info->vk_view_create_info.image, RD_TO_VK_LAYOUT[p_src_texture_layout], buf_info->vk_buffer, p_regions.size(), vk_copy_regions);
+	device_functions.CmdCopyImageToBuffer(command_buffer->vk_command_buffer, tex_info->vk_view_create_info.image, RD_TO_VK_LAYOUT[p_src_texture_layout], buf_info->vk_buffer, p_regions.size(), vk_copy_regions);
 }
 
 /******************/
@@ -5669,7 +6009,7 @@ void RenderingDeviceDriverVulkan::pipeline_free(PipelineID p_pipeline) {
 void RenderingDeviceDriverVulkan::command_bind_push_constants(CommandBufferID p_cmd_buffer, ShaderID p_shader, uint32_t p_dst_first_index, VectorView<uint32_t> p_data) {
 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
 	const ShaderInfo *shader_info = (const ShaderInfo *)p_shader.id;
-	vkCmdPushConstants(command_buffer->vk_command_buffer, shader_info->vk_pipeline_layout, shader_info->vk_push_constant_stages, p_dst_first_index * sizeof(uint32_t), p_data.size() * sizeof(uint32_t), p_data.ptr());
+	device_functions.CmdPushConstants(command_buffer->vk_command_buffer, shader_info->vk_pipeline_layout, shader_info->vk_push_constant_stages, p_dst_first_index * sizeof(uint32_t), p_data.size() * sizeof(uint32_t), p_data.ptr());
 }
 
 // ----- CACHE -----
@@ -5986,7 +6326,7 @@ void RenderingDeviceDriverVulkan::command_begin_render_pass(CommandBufferID p_cm
 		image_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 		image_barrier.image = framebuffer->swap_chain_image;
 		image_barrier.subresourceRange = framebuffer->swap_chain_image_subresource_range;
-		vkCmdPipelineBarrier(command_buffer->vk_command_buffer, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1, &image_barrier);
+		device_functions.CmdPipelineBarrier(command_buffer->vk_command_buffer, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1, &image_barrier);
 		framebuffer->swap_chain_acquired = false;
 	}
 
@@ -6004,7 +6344,7 @@ void RenderingDeviceDriverVulkan::command_begin_render_pass(CommandBufferID p_cm
 	render_pass_begin.pClearValues = (const VkClearValue *)p_clear_values.ptr();
 
 	VkSubpassContents vk_subpass_contents = p_cmd_buffer_type == COMMAND_BUFFER_TYPE_PRIMARY ? VK_SUBPASS_CONTENTS_INLINE : VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS;
-	vkCmdBeginRenderPass(command_buffer->vk_command_buffer, &render_pass_begin, vk_subpass_contents);
+	device_functions.CmdBeginRenderPass(command_buffer->vk_command_buffer, &render_pass_begin, vk_subpass_contents);
 
 	command_buffer->active_framebuffer = framebuffer;
 	command_buffer->active_render_pass = render_pass;
@@ -6036,10 +6376,10 @@ void RenderingDeviceDriverVulkan::command_end_render_pass(CommandBufferID p_cmd_
 
 			device_functions.EndRenderPass2KHR(command_buffer->vk_command_buffer, &subpass_end_info);
 		} else {
-			vkCmdEndRenderPass(command_buffer->vk_command_buffer);
+			device_functions.CmdEndRenderPass(command_buffer->vk_command_buffer);
 		}
 	} else {
-		vkCmdEndRenderPass(command_buffer->vk_command_buffer);
+		device_functions.CmdEndRenderPass(command_buffer->vk_command_buffer);
 	}
 
 	command_buffer->active_render_pass = nullptr;
@@ -6053,7 +6393,7 @@ void RenderingDeviceDriverVulkan::command_end_render_pass(CommandBufferID p_cmd_
 void RenderingDeviceDriverVulkan::command_next_render_subpass(CommandBufferID p_cmd_buffer, CommandBufferType p_cmd_buffer_type) {
 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
 	VkSubpassContents vk_subpass_contents = p_cmd_buffer_type == COMMAND_BUFFER_TYPE_PRIMARY ? VK_SUBPASS_CONTENTS_INLINE : VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS;
-	vkCmdNextSubpass(command_buffer->vk_command_buffer, vk_subpass_contents);
+	device_functions.CmdNextSubpass(command_buffer->vk_command_buffer, vk_subpass_contents);
 }
 
 void RenderingDeviceDriverVulkan::command_render_set_viewport(CommandBufferID p_cmd_buffer, VectorView<Rect2i> p_viewports) {
@@ -6068,12 +6408,12 @@ void RenderingDeviceDriverVulkan::command_render_set_viewport(CommandBufferID p_
 		vk_viewports[i].minDepth = 0.0f;
 		vk_viewports[i].maxDepth = 1.0f;
 	}
-	vkCmdSetViewport(command_buffer->vk_command_buffer, 0, p_viewports.size(), vk_viewports);
+	device_functions.CmdSetViewport(command_buffer->vk_command_buffer, 0, p_viewports.size(), vk_viewports);
 }
 
 void RenderingDeviceDriverVulkan::command_render_set_scissor(CommandBufferID p_cmd_buffer, VectorView<Rect2i> p_scissors) {
 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
-	vkCmdSetScissor(command_buffer->vk_command_buffer, 0, p_scissors.size(), (VkRect2D *)p_scissors.ptr());
+	device_functions.CmdSetScissor(command_buffer->vk_command_buffer, 0, p_scissors.size(), (VkRect2D *)p_scissors.ptr());
 }
 
 void RenderingDeviceDriverVulkan::command_render_clear_attachments(CommandBufferID p_cmd_buffer, VectorView<AttachmentClear> p_attachment_clears, VectorView<Rect2i> p_rects) {
@@ -6098,12 +6438,12 @@ void RenderingDeviceDriverVulkan::command_render_clear_attachments(CommandBuffer
 		vk_rects[i].layerCount = 1;
 	}
 
-	vkCmdClearAttachments(command_buffer->vk_command_buffer, p_attachment_clears.size(), vk_clears, p_rects.size(), vk_rects);
+	device_functions.CmdClearAttachments(command_buffer->vk_command_buffer, p_attachment_clears.size(), vk_clears, p_rects.size(), vk_rects);
 }
 
 void RenderingDeviceDriverVulkan::command_bind_render_pipeline(CommandBufferID p_cmd_buffer, PipelineID p_pipeline) {
 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
-	vkCmdBindPipeline(command_buffer->vk_command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, (VkPipeline)p_pipeline.id);
+	device_functions.CmdBindPipeline(command_buffer->vk_command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, (VkPipeline)p_pipeline.id);
 }
 
 void RenderingDeviceDriverVulkan::command_bind_render_uniform_sets(CommandBufferID p_cmd_buffer, VectorView<UniformSetID> p_uniform_sets, ShaderID p_shader, uint32_t p_first_set_index, uint32_t p_set_count, uint32_t p_dynamic_offsets) {
@@ -6113,6 +6453,15 @@ void RenderingDeviceDriverVulkan::command_bind_render_uniform_sets(CommandBuffer
 
 	// RD validates the set range when building the list. Keep its small
 	// binding packet on the recording thread's stack, including on workers.
+	if (p_set_count == 1 && p_dynamic_offsets == 0) {
+		const UniformSetInfo *set = (const UniformSetInfo *)p_uniform_sets[0].id;
+		if (set->dynamic_buffers.is_empty()) {
+			const CommandBufferInfo *buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
+			const ShaderInfo *shader = (const ShaderInfo *)p_shader.id;
+			device_functions.CmdBindDescriptorSets(buffer->vk_command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, shader->vk_pipeline_layout, p_first_set_index, 1, &set->vk_descriptor_set, 0, nullptr);
+			return;
+		}
+	}
 	ERR_FAIL_COND(p_set_count > MAX_UNIFORM_SETS);
 	VkDescriptorSet sets[MAX_UNIFORM_SETS];
 
@@ -6138,23 +6487,23 @@ void RenderingDeviceDriverVulkan::command_bind_render_uniform_sets(CommandBuffer
 
 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
 	const ShaderInfo *shader_info = (const ShaderInfo *)p_shader.id;
-	vkCmdBindDescriptorSets(command_buffer->vk_command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, shader_info->vk_pipeline_layout, p_first_set_index, p_set_count, &sets[0], curr_dynamic_offset, dynamic_offsets);
+	device_functions.CmdBindDescriptorSets(command_buffer->vk_command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, shader_info->vk_pipeline_layout, p_first_set_index, p_set_count, &sets[0], curr_dynamic_offset, dynamic_offsets);
 }
 
 void RenderingDeviceDriverVulkan::command_render_draw(CommandBufferID p_cmd_buffer, uint32_t p_vertex_count, uint32_t p_instance_count, uint32_t p_base_vertex, uint32_t p_first_instance) {
 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
-	vkCmdDraw(command_buffer->vk_command_buffer, p_vertex_count, p_instance_count, p_base_vertex, p_first_instance);
+	device_functions.CmdDraw(command_buffer->vk_command_buffer, p_vertex_count, p_instance_count, p_base_vertex, p_first_instance);
 }
 
 void RenderingDeviceDriverVulkan::command_render_draw_indexed(CommandBufferID p_cmd_buffer, uint32_t p_index_count, uint32_t p_instance_count, uint32_t p_first_index, int32_t p_vertex_offset, uint32_t p_first_instance) {
 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
-	vkCmdDrawIndexed(command_buffer->vk_command_buffer, p_index_count, p_instance_count, p_first_index, p_vertex_offset, p_first_instance);
+	device_functions.CmdDrawIndexed(command_buffer->vk_command_buffer, p_index_count, p_instance_count, p_first_index, p_vertex_offset, p_first_instance);
 }
 
 void RenderingDeviceDriverVulkan::command_render_draw_indexed_indirect(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset, uint32_t p_draw_count, uint32_t p_stride) {
 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
 	const BufferInfo *buf_info = (const BufferInfo *)p_indirect_buffer.id;
-	vkCmdDrawIndexedIndirect(command_buffer->vk_command_buffer, buf_info->vk_buffer, p_offset, p_draw_count, p_stride);
+	device_functions.CmdDrawIndexedIndirect(command_buffer->vk_command_buffer, buf_info->vk_buffer, p_offset, p_draw_count, p_stride);
 }
 
 void RenderingDeviceDriverVulkan::command_render_draw_indexed_indirect_count(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset, BufferID p_count_buffer, uint64_t p_count_buffer_offset, uint32_t p_max_draw_count, uint32_t p_stride) {
@@ -6167,7 +6516,7 @@ void RenderingDeviceDriverVulkan::command_render_draw_indexed_indirect_count(Com
 void RenderingDeviceDriverVulkan::command_render_draw_indirect(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset, uint32_t p_draw_count, uint32_t p_stride) {
 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
 	const BufferInfo *buf_info = (const BufferInfo *)p_indirect_buffer.id;
-	vkCmdDrawIndirect(command_buffer->vk_command_buffer, buf_info->vk_buffer, p_offset, p_draw_count, p_stride);
+	device_functions.CmdDrawIndirect(command_buffer->vk_command_buffer, buf_info->vk_buffer, p_offset, p_draw_count, p_stride);
 }
 
 void RenderingDeviceDriverVulkan::command_render_draw_indirect_count(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset, BufferID p_count_buffer, uint64_t p_count_buffer_offset, uint32_t p_max_draw_count, uint32_t p_stride) {
@@ -6189,7 +6538,7 @@ void RenderingDeviceDriverVulkan::command_render_bind_vertex_buffers(CommandBuff
 		for (uint32_t i = 0; i < p_binding_count; i++) {
 			vk_buffers[i] = ((const BufferInfo *)p_buffers[i].id)->vk_buffer;
 		}
-		vkCmdBindVertexBuffers(command_buffer->vk_command_buffer, 0, p_binding_count, vk_buffers, p_offsets);
+		device_functions.CmdBindVertexBuffers(command_buffer->vk_command_buffer, 0, p_binding_count, vk_buffers, p_offsets);
 		return;
 	}
 
@@ -6206,23 +6555,23 @@ void RenderingDeviceDriverVulkan::command_render_bind_vertex_buffers(CommandBuff
 		vk_buffers[i] = buf_info->vk_buffer;
 		vk_offsets[i] = offset;
 	}
-	vkCmdBindVertexBuffers(command_buffer->vk_command_buffer, 0, p_binding_count, vk_buffers, vk_offsets);
+	device_functions.CmdBindVertexBuffers(command_buffer->vk_command_buffer, 0, p_binding_count, vk_buffers, vk_offsets);
 }
 
 void RenderingDeviceDriverVulkan::command_render_bind_index_buffer(CommandBufferID p_cmd_buffer, BufferID p_buffer, IndexBufferFormat p_format, uint64_t p_offset) {
 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
 	const BufferInfo *buf_info = (const BufferInfo *)p_buffer.id;
-	vkCmdBindIndexBuffer(command_buffer->vk_command_buffer, buf_info->vk_buffer, p_offset, p_format == INDEX_BUFFER_FORMAT_UINT16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+	device_functions.CmdBindIndexBuffer(command_buffer->vk_command_buffer, buf_info->vk_buffer, p_offset, p_format == INDEX_BUFFER_FORMAT_UINT16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
 }
 
 void RenderingDeviceDriverVulkan::command_render_set_blend_constants(CommandBufferID p_cmd_buffer, const Color &p_constants) {
 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
-	vkCmdSetBlendConstants(command_buffer->vk_command_buffer, p_constants.as_float4_buffer());
+	device_functions.CmdSetBlendConstants(command_buffer->vk_command_buffer, p_constants.as_float4_buffer());
 }
 
 void RenderingDeviceDriverVulkan::command_render_set_line_width(CommandBufferID p_cmd_buffer, float p_width) {
 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
-	vkCmdSetLineWidth(command_buffer->vk_command_buffer, p_width);
+	device_functions.CmdSetLineWidth(command_buffer->vk_command_buffer, p_width);
 }
 
 // ----- PIPELINE -----
@@ -6970,14 +7319,14 @@ void RenderingDeviceDriverVulkan::command_build_tlas(CommandBufferID p_cmd_buffe
 
 void RenderingDeviceDriverVulkan::command_bind_raytracing_pipeline(CommandBufferID p_cmd_buffer, RaytracingPipelineID p_pipeline) {
 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
-	vkCmdBindPipeline(command_buffer->vk_command_buffer, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, (VkPipeline)p_pipeline.id);
+	device_functions.CmdBindPipeline(command_buffer->vk_command_buffer, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, (VkPipeline)p_pipeline.id);
 }
 
 void RenderingDeviceDriverVulkan::command_bind_raytracing_uniform_set(CommandBufferID p_cmd_buffer, UniformSetID p_uniform_set, ShaderID p_shader, uint32_t p_set_index) {
 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
 	const ShaderInfo *shader_info = (const ShaderInfo *)p_shader.id;
 	const UniformSetInfo *usi = (const UniformSetInfo *)p_uniform_set.id;
-	vkCmdBindDescriptorSets(command_buffer->vk_command_buffer, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, shader_info->vk_pipeline_layout, p_set_index, 1, &usi->vk_descriptor_set, 0, nullptr);
+	device_functions.CmdBindDescriptorSets(command_buffer->vk_command_buffer, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, shader_info->vk_pipeline_layout, p_set_index, 1, &usi->vk_descriptor_set, 0, nullptr);
 }
 
 void RenderingDeviceDriverVulkan::command_trace_rays(CommandBufferID p_cmd_buffer, const ShaderBindingTable &p_raygen_sbt, const ShaderBindingTable &p_miss_sbt, const ShaderBindingTable &p_hit_sbt, uint32_t p_width, uint32_t p_height, uint32_t p_depth) {
@@ -7124,7 +7473,7 @@ bool RenderingDeviceDriverVulkan::raytracing_pipeline_get_shader_group_handles(R
 
 void RenderingDeviceDriverVulkan::command_bind_compute_pipeline(CommandBufferID p_cmd_buffer, PipelineID p_pipeline) {
 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
-	vkCmdBindPipeline(command_buffer->vk_command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, (VkPipeline)p_pipeline.id);
+	device_functions.CmdBindPipeline(command_buffer->vk_command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, (VkPipeline)p_pipeline.id);
 }
 
 void RenderingDeviceDriverVulkan::command_bind_compute_uniform_sets(CommandBufferID p_cmd_buffer, VectorView<UniformSetID> p_uniform_sets, ShaderID p_shader, uint32_t p_first_set_index, uint32_t p_set_count, uint32_t p_dynamic_offsets) {
@@ -7134,6 +7483,15 @@ void RenderingDeviceDriverVulkan::command_bind_compute_uniform_sets(CommandBuffe
 
 	// RD validates the set range when building the list. Keep its small
 	// binding packet on the recording thread's stack, including on workers.
+	if (p_set_count == 1 && p_dynamic_offsets == 0) {
+		const UniformSetInfo *set = (const UniformSetInfo *)p_uniform_sets[0].id;
+		if (set->dynamic_buffers.is_empty()) {
+			const CommandBufferInfo *buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
+			const ShaderInfo *shader = (const ShaderInfo *)p_shader.id;
+			device_functions.CmdBindDescriptorSets(buffer->vk_command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, shader->vk_pipeline_layout, p_first_set_index, 1, &set->vk_descriptor_set, 0, nullptr);
+			return;
+		}
+	}
 	ERR_FAIL_COND(p_set_count > MAX_UNIFORM_SETS);
 	VkDescriptorSet sets[MAX_UNIFORM_SETS];
 
@@ -7159,18 +7517,18 @@ void RenderingDeviceDriverVulkan::command_bind_compute_uniform_sets(CommandBuffe
 
 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
 	const ShaderInfo *shader_info = (const ShaderInfo *)p_shader.id;
-	vkCmdBindDescriptorSets(command_buffer->vk_command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, shader_info->vk_pipeline_layout, p_first_set_index, p_set_count, &sets[0], curr_dynamic_offset, dynamic_offsets);
+	device_functions.CmdBindDescriptorSets(command_buffer->vk_command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, shader_info->vk_pipeline_layout, p_first_set_index, p_set_count, &sets[0], curr_dynamic_offset, dynamic_offsets);
 }
 
 void RenderingDeviceDriverVulkan::command_compute_dispatch(CommandBufferID p_cmd_buffer, uint32_t p_x_groups, uint32_t p_y_groups, uint32_t p_z_groups) {
 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
-	vkCmdDispatch(command_buffer->vk_command_buffer, p_x_groups, p_y_groups, p_z_groups);
+	device_functions.CmdDispatch(command_buffer->vk_command_buffer, p_x_groups, p_y_groups, p_z_groups);
 }
 
 void RenderingDeviceDriverVulkan::command_compute_dispatch_indirect(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset) {
 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
 	const BufferInfo *buf_info = (const BufferInfo *)p_indirect_buffer.id;
-	vkCmdDispatchIndirect(command_buffer->vk_command_buffer, buf_info->vk_buffer, p_offset);
+	device_functions.CmdDispatchIndirect(command_buffer->vk_command_buffer, buf_info->vk_buffer, p_offset);
 }
 
 // ----- PIPELINE -----
@@ -7235,7 +7593,27 @@ void RenderingDeviceDriverVulkan::timestamp_query_pool_free(QueryPoolID p_pool_i
 }
 
 void RenderingDeviceDriverVulkan::timestamp_query_pool_get_results(QueryPoolID p_pool_id, uint32_t p_query_count, uint64_t *r_results) {
-	vkGetQueryPoolResults(vk_device, (VkQueryPool)p_pool_id.id, 0, p_query_count, sizeof(uint64_t) * p_query_count, r_results, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+	const VkResult status = vkGetQueryPoolResults(vk_device, (VkQueryPool)p_pool_id.id, 0, p_query_count, sizeof(uint64_t) * p_query_count, r_results, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+	if (timeline.calibrate && status == VK_SUCCESS && p_query_count >= 2) {
+		const uint64_t *id = timeline.query_frames.getptr(p_pool_id.id);
+		if (!id) {
+			return;
+		}
+		if (!timeline.cpu_anchor_us || timeline.frame % 120 == 0) {
+			_calibrate_timeline();
+		}
+		if (timeline.cpu_anchor_us && r_results[p_query_count - 1] >= r_results[0]) {
+			auto to_us = [&](uint64_t p_tick) {
+				const int64_t delta = int64_t(p_tick - timeline.gpu_anchor);
+				return timeline.cpu_anchor_us + int64_t(double(delta) * physical_device_properties.limits.timestampPeriod / 1000.0);
+			};
+			const int64_t first = to_us(r_results[0]);
+			const int64_t last = to_us(r_results[p_query_count - 1]);
+			if (first > 0 && last >= first) {
+				timeline.add(8, *id, first, last, timeline.deviation_ns);
+			}
+		}
+	}
 }
 
 uint64_t RenderingDeviceDriverVulkan::timestamp_query_result_to_time(uint64_t p_result) {
@@ -7274,12 +7652,15 @@ uint64_t RenderingDeviceDriverVulkan::timestamp_query_result_to_time(uint64_t p_
 
 void RenderingDeviceDriverVulkan::command_timestamp_query_pool_reset(CommandBufferID p_cmd_buffer, QueryPoolID p_pool_id, uint32_t p_query_count) {
 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
-	vkCmdResetQueryPool(command_buffer->vk_command_buffer, (VkQueryPool)p_pool_id.id, 0, p_query_count);
+	device_functions.CmdResetQueryPool(command_buffer->vk_command_buffer, (VkQueryPool)p_pool_id.id, 0, p_query_count);
 }
 
 void RenderingDeviceDriverVulkan::command_timestamp_write(CommandBufferID p_cmd_buffer, QueryPoolID p_pool_id, uint32_t p_index) {
 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
-	vkCmdWriteTimestamp(command_buffer->vk_command_buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, (VkQueryPool)p_pool_id.id, p_index);
+	if (timeline.calibrate && p_index == 0) {
+		timeline.query_frames[p_pool_id.id] = timeline.frame;
+	}
+	device_functions.CmdWriteTimestamp(command_buffer->vk_command_buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, (VkQueryPool)p_pool_id.id, p_index);
 }
 
 /****************/
@@ -7376,7 +7757,7 @@ void RenderingDeviceDriverVulkan::command_insert_breadcrumb(CommandBufferID p_cm
 				VK_ACCESS_HOST_READ_BIT |
 				VK_ACCESS_HOST_WRITE_BIT;
 
-		vkCmdPipelineBarrier(
+		device_functions.CmdPipelineBarrier(
 				command_buffer->vk_command_buffer,
 				VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
 				VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
@@ -7385,8 +7766,8 @@ void RenderingDeviceDriverVulkan::command_insert_breadcrumb(CommandBufferID p_cm
 
 	// We write to a circular buffer. If you're getting barrier sync errors here,
 	// increase the value of BREADCRUMB_BUFFER_ENTRIES.
-	vkCmdFillBuffer(command_buffer->vk_command_buffer, ((BufferInfo *)breadcrumb_buffer.id)->vk_buffer, breadcrumb_offset, sizeof(uint32_t), breadcrumb_id++);
-	vkCmdFillBuffer(command_buffer->vk_command_buffer, ((BufferInfo *)breadcrumb_buffer.id)->vk_buffer, breadcrumb_offset + sizeof(uint32_t), sizeof(uint32_t), p_data);
+	device_functions.CmdFillBuffer(command_buffer->vk_command_buffer, ((BufferInfo *)breadcrumb_buffer.id)->vk_buffer, breadcrumb_offset, sizeof(uint32_t), breadcrumb_id++);
+	device_functions.CmdFillBuffer(command_buffer->vk_command_buffer, ((BufferInfo *)breadcrumb_buffer.id)->vk_buffer, breadcrumb_offset + sizeof(uint32_t), sizeof(uint32_t), p_data);
 	breadcrumb_offset += sizeof(uint32_t) * 2u;
 	if (breadcrumb_offset >= BREADCRUMB_BUFFER_ENTRIES * sizeof(uint32_t) * 2u) {
 		breadcrumb_offset = 0u;
@@ -7613,8 +7994,66 @@ inline String RenderingDeviceDriverVulkan::get_vulkan_result(VkResult err) {
 /**** SUBMISSION ****/
 /********************/
 
+void RenderingDeviceDriverVulkan::Timeline::flush() {
+	if (output.is_valid() && !events.is_empty()) {
+		static_assert(sizeof(Event) == 40);
+		output->store_buffer(reinterpret_cast<const uint8_t *>(events.ptr()), sizeof(Event) * events.size());
+		events.clear();
+	}
+}
+
+void RenderingDeviceDriverVulkan::Timeline::add(uint64_t p_kind, uint64_t p_frame, uint64_t p_begin, uint64_t p_end, uint64_t p_detail) {
+	events.push_back({ p_kind, p_frame, p_begin, p_end, p_detail });
+	if (events.size() >= 4096) {
+		flush();
+	}
+}
+
+void RenderingDeviceDriverVulkan::_calibrate_timeline() {
+#ifdef WINDOWS_ENABLED
+	VkCalibratedTimestampInfoEXT info[2] = {};
+	info[0].sType = info[1].sType = VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_EXT;
+	info[0].timeDomain = VK_TIME_DOMAIN_DEVICE_EXT;
+	info[1].timeDomain = VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_EXT;
+	LARGE_INTEGER frequency, before, after;
+	QueryPerformanceFrequency(&frequency);
+	uint64_t best = UINT64_MAX;
+	for (int i = 0; i < 3; i++) {
+		uint64_t stamps[2] = {}, deviation = 0;
+		if (timeline.calibrate(vk_device, 2, info, stamps, &deviation) != VK_SUCCESS) {
+			continue;
+		}
+		QueryPerformanceCounter(&before);
+		const int64_t now = OS::get_singleton()->get_ticks_usec();
+		QueryPerformanceCounter(&after);
+		const int64_t span = after.QuadPart - before.QuadPart;
+		const uint64_t error = deviation + span * 1000000000ULL / frequency.QuadPart + 1000;
+		if (error < best) {
+			best = error;
+			timeline.gpu_anchor = stamps[0];
+			timeline.cpu_anchor_us = now + (int64_t(stamps[1]) - before.QuadPart - span / 2) * 1000000 / frequency.QuadPart;
+			timeline.deviation_ns = error;
+		}
+	}
+	if (best == UINT64_MAX) {
+		timeline.cpu_anchor_us = 0;
+	}
+#endif
+}
+
 void RenderingDeviceDriverVulkan::begin_segment(uint32_t p_frame_index, uint32_t p_frames_drawn) {
-	_release_present();
+	timeline.frame = p_frames_drawn;
+	static const bool trace = OS::get_singleton()->get_environment("GODOT_PACING_TRACE") == "1";
+	trace_primary_begin = (trace || timeline.output.is_valid()) ? this : nullptr;
+	if (timeline.output.is_valid()) {
+		const RecycleTiming &t = current_recycle_timing;
+		timeline.add(13, p_frames_drawn, t.start, t.recycled);
+		timeline.add(14, p_frames_drawn, t.recycled, t.command_end, t.command_cycles);
+		timeline.add(15, p_frames_drawn, t.command_end, t.report_end);
+		timeline.add(16, p_frames_drawn, t.report_end, t.descriptor_end, t.descriptor_cycles);
+	}
+	// Release the remaining worker stages after the new primary begins.
+	present_after_begin = present_job.deferred ? this : nullptr;
 }
 
 void RenderingDeviceDriverVulkan::end_segment() {
@@ -7951,6 +8390,17 @@ RenderingDeviceDriverVulkan::RenderingDeviceDriverVulkan(RenderingContextDriverV
 }
 
 RenderingDeviceDriverVulkan::~RenderingDeviceDriverVulkan() {
+#ifdef WINDOWS_ENABLED
+	if (timeline.sampler.is_started()) {
+		timeline.stop_sampling.set();
+		timeline.sampler.wait_to_finish();
+	}
+#endif
+	if (timeline.output.is_valid()) {
+		_drain_present();
+		timeline.flush();
+		timeline.output.unref();
+	}
 	if (present_job.thread.is_started()) {
 		_drain_present();
 		present_job.stop = true;

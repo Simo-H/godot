@@ -29,6 +29,7 @@
 /**************************************************************************/
 
 #include "rendering_device.h"
+#include "record_timing.h"
 #include "rendering_device.compat.inc"
 
 #include "core/config/engine.h"
@@ -48,6 +49,10 @@
 
 #ifdef MODULE_GLSLANG_ENABLED
 #include "modules/glslang/shader_compile.h"
+#endif
+
+#if defined(WINDOWS_ENABLED) && !defined(TOOLS_ENABLED)
+#include <windows.h>
 #endif
 
 #define FORCE_SEPARATE_PRESENT_QUEUE 0
@@ -6244,70 +6249,45 @@ void RenderingDevice::draw_list_draw(DrawListID p_list, bool p_use_indices, uint
 		}
 	}
 #endif
-	thread_local LocalVector<RDD::UniformSetID> valid_descriptor_ids;
-	valid_descriptor_ids.clear();
-	valid_descriptor_ids.resize(draw_list.state.set_count);
-	uint32_t valid_set_count = 0;
-	uint32_t first_set_index = 0;
-	uint32_t last_set_index = 0;
-	bool found_first_set = false;
-
-	for (uint32_t i = 0; i < draw_list.state.set_count; i++) {
-		if (draw_list.state.sets[i].pipeline_expected_format == 0) {
-			continue; // Nothing expected by this pipeline.
-		}
-
-		if (!draw_list.state.sets[i].bound && !found_first_set) {
-			first_set_index = i;
-			found_first_set = true;
-		}
-		// Prepare descriptor sets if the API doesn't use pipeline barriers.
-		if (!driver->api_trait_get(RDD::API_TRAIT_HONORS_PIPELINE_BARRIERS)) {
-			draw_graph.add_draw_list_uniform_set_prepare_for_use(draw_list.state.pipeline_shader_driver_id, draw_list.state.sets[i].uniform_set_driver_id, i);
-		}
-	}
-
-	// Bind descriptor sets.
-	for (uint32_t i = first_set_index; i < draw_list.state.set_count; i++) {
-		if (draw_list.state.sets[i].pipeline_expected_format == 0) {
-			continue; // Nothing expected by this pipeline.
-		}
-
-		if (!draw_list.state.sets[i].bound) {
-			// Batch contiguous descriptor sets in a single call.
-			if (descriptor_set_batching) {
-				// All good, see if this requires re-binding.
-				if (i - last_set_index > 1) {
-					// If the descriptor sets are not contiguous, bind the previous ones and start a new batch.
-					draw_graph.add_draw_list_bind_uniform_sets(draw_list.state.pipeline_shader_driver_id, valid_descriptor_ids, first_set_index, valid_set_count);
-
-					first_set_index = i;
-					valid_set_count = 1;
-					valid_descriptor_ids[0] = draw_list.state.sets[i].uniform_set_driver_id;
-				} else {
-					// Otherwise, keep storing in the current batch.
-					valid_descriptor_ids[valid_set_count] = draw_list.state.sets[i].uniform_set_driver_id;
-					valid_set_count++;
-				}
-
-				UniformSet *uniform_set = uniform_set_owner.get_or_null(draw_list.state.sets[i].uniform_set);
-				ERR_FAIL_NULL(uniform_set);
-				_uniform_set_update_shared(uniform_set);
-				_uniform_set_update_clears(uniform_set);
-
-				draw_graph.add_draw_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
-				draw_list.state.sets[i].bound = true;
-
-				last_set_index = i;
-			} else {
-				draw_graph.add_draw_list_bind_uniform_set(draw_list.state.pipeline_shader_driver_id, draw_list.state.sets[i].uniform_set_driver_id, i);
+	// Vulkan tracks usages through barriers. Other APIs need every prepare
+	// command before the first binding, even for already bound sets.
+	const uint32_t count = draw_list.state.set_count;
+	ERR_FAIL_COND(count > MAX_UNIFORM_SETS);
+	if (count && !driver->api_trait_get(RDD::API_TRAIT_HONORS_PIPELINE_BARRIERS)) {
+		for (uint32_t i = 0; i < count; i++) {
+			if (draw_list.state.sets[i].pipeline_expected_format) {
+				draw_graph.add_draw_list_uniform_set_prepare_for_use(draw_list.state.pipeline_shader_driver_id, draw_list.state.sets[i].uniform_set_driver_id, i);
 			}
 		}
 	}
 
-	// Bind the remaining batch.
-	if (descriptor_set_batching && valid_set_count > 0) {
-		draw_graph.add_draw_list_bind_uniform_sets(draw_list.state.pipeline_shader_driver_id, valid_descriptor_ids, first_set_index, valid_set_count);
+	RDD::UniformSetID ids[MAX_UNIFORM_SETS];
+	// Emit exactly one packet per contiguous dirty range. Starting with
+	// set 2 or higher used to emit a zero-length packet before the real one.
+	for (uint32_t i = 0; i < count;) {
+		const auto &set = draw_list.state.sets[i];
+		if (set.bound || !set.pipeline_expected_format) {
+			i++;
+			continue;
+		}
+		if (!descriptor_set_batching) {
+			draw_graph.add_draw_list_bind_uniform_set(draw_list.state.pipeline_shader_driver_id, set.uniform_set_driver_id, i);
+			i++;
+			continue;
+		}
+		const uint32_t first = i;
+		do {
+			auto &dirty = draw_list.state.sets[i];
+			ids[i - first] = dirty.uniform_set_driver_id;
+			UniformSet *uniform_set = uniform_set_owner.get_or_null(dirty.uniform_set);
+			ERR_FAIL_NULL(uniform_set);
+			_uniform_set_update_shared(uniform_set);
+			_uniform_set_update_clears(uniform_set);
+			draw_graph.add_draw_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
+			dirty.bound = true;
+			i++;
+		} while (i < count && draw_list.state.sets[i].pipeline_expected_format && !draw_list.state.sets[i].bound);
+		draw_graph.add_draw_list_bind_uniform_sets(draw_list.state.pipeline_shader_driver_id, VectorView(ids, i - first), first, i - first);
 	}
 
 	if (p_use_indices) {
@@ -7062,70 +7042,42 @@ void RenderingDevice::compute_list_dispatch(ComputeListID p_list, uint32_t p_x_g
 		}
 	}
 #endif
-	thread_local LocalVector<RDD::UniformSetID> valid_descriptor_ids;
-	valid_descriptor_ids.clear();
-	valid_descriptor_ids.resize(compute_list.state.set_count);
+	const uint32_t count = compute_list.state.set_count;
+	ERR_FAIL_COND(count > MAX_UNIFORM_SETS);
+	if (count && !driver->api_trait_get(RDD::API_TRAIT_HONORS_PIPELINE_BARRIERS)) {
+		for (uint32_t i = 0; i < count; i++) {
+			if (compute_list.state.sets[i].pipeline_expected_format) {
+				draw_graph.add_compute_list_uniform_set_prepare_for_use(compute_list.state.pipeline_shader_driver_id, compute_list.state.sets[i].uniform_set_driver_id, i);
+			}
+		}
+	}
 
-	uint32_t valid_set_count = 0;
-	uint32_t first_set_index = 0;
-	uint32_t last_set_index = 0;
-	bool found_first_set = false;
-
-	for (uint32_t i = 0; i < compute_list.state.set_count; i++) {
-		if (compute_list.state.sets[i].pipeline_expected_format == 0) {
-			// Nothing expected by this pipeline.
+	RDD::UniformSetID ids[MAX_UNIFORM_SETS];
+	for (uint32_t i = 0; i < count;) {
+		const auto &set = compute_list.state.sets[i];
+		if (set.bound || !set.pipeline_expected_format) {
+			i++;
 			continue;
 		}
-
-		if (!compute_list.state.sets[i].bound && !found_first_set) {
-			first_set_index = i;
-			found_first_set = true;
-		}
-		// Prepare descriptor sets if the API doesn't use pipeline barriers.
-		if (!driver->api_trait_get(RDD::API_TRAIT_HONORS_PIPELINE_BARRIERS)) {
-			draw_graph.add_compute_list_uniform_set_prepare_for_use(compute_list.state.pipeline_shader_driver_id, compute_list.state.sets[i].uniform_set_driver_id, i);
-		}
-	}
-
-	// Bind descriptor sets.
-	for (uint32_t i = first_set_index; i < compute_list.state.set_count; i++) {
-		if (compute_list.state.sets[i].pipeline_expected_format == 0) {
-			continue; // Nothing expected by this pipeline.
-		}
-
-		if (!compute_list.state.sets[i].bound) {
-			// Descriptor set batching
+		const uint32_t first = i;
+		do {
+			auto &dirty = compute_list.state.sets[i];
 			if (descriptor_set_batching) {
-				// All good, see if this requires re-binding.
-				if (i - last_set_index > 1) {
-					// If the descriptor sets are not contiguous, bind the previous ones and start a new batch.
-					draw_graph.add_compute_list_bind_uniform_sets(compute_list.state.pipeline_shader_driver_id, valid_descriptor_ids, first_set_index, valid_set_count);
-
-					first_set_index = i;
-					valid_set_count = 1;
-					valid_descriptor_ids[0] = compute_list.state.sets[i].uniform_set_driver_id;
-				} else {
-					// Otherwise, keep storing in the current batch.
-					valid_descriptor_ids[valid_set_count] = compute_list.state.sets[i].uniform_set_driver_id;
-					valid_set_count++;
-				}
-
-				last_set_index = i;
+				ids[i - first] = dirty.uniform_set_driver_id;
 			} else {
-				draw_graph.add_compute_list_bind_uniform_set(compute_list.state.pipeline_shader_driver_id, compute_list.state.sets[i].uniform_set_driver_id, i);
+				draw_graph.add_compute_list_bind_uniform_set(compute_list.state.pipeline_shader_driver_id, dirty.uniform_set_driver_id, i);
 			}
-			UniformSet *uniform_set = uniform_set_owner.get_or_null(compute_list.state.sets[i].uniform_set);
+			UniformSet *uniform_set = uniform_set_owner.get_or_null(dirty.uniform_set);
+			ERR_FAIL_NULL(uniform_set);
 			_uniform_set_update_shared(uniform_set);
 			_uniform_set_update_clears(uniform_set);
-
 			draw_graph.add_compute_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
-			compute_list.state.sets[i].bound = true;
+			dirty.bound = true;
+			i++;
+		} while (i < count && compute_list.state.sets[i].pipeline_expected_format && !compute_list.state.sets[i].bound);
+		if (descriptor_set_batching) {
+			draw_graph.add_compute_list_bind_uniform_sets(compute_list.state.pipeline_shader_driver_id, VectorView(ids, i - first), first, i - first);
 		}
-	}
-
-	// Bind the remaining batch.
-	if (valid_set_count > 0) {
-		draw_graph.add_compute_list_bind_uniform_sets(compute_list.state.pipeline_shader_driver_id, valid_descriptor_ids, first_set_index, valid_set_count);
 	}
 	draw_graph.add_compute_list_dispatch(p_x_groups, p_y_groups, p_z_groups);
 	compute_list.state.dispatch_count++;
@@ -8406,27 +8358,51 @@ uint64_t RenderingDevice::get_memory_usage(MemoryType p_type) const {
 	}
 }
 
+static uint64_t recycle_thread_cycles() {
+#if defined(WINDOWS_ENABLED) && !defined(TOOLS_ENABLED)
+	ULONG64 cycles = 0;
+	return QueryThreadCycleTime(GetCurrentThread(), &cycles) ? cycles : 0;
+#else
+	return 0;
+#endif
+}
+
 void RenderingDevice::_begin_frame(bool p_presented) {
 	GodotProfileZoneGroupedFirst(_profile_zone, "_stall_for_frame");
 	// Before writing to this frame, wait for it to be finished.
-	static const bool trace = OS::get_singleton()->get_environment("GODOT_PACING_TRACE") == "1";
+	static const bool trace = OS::get_singleton()->get_environment("GODOT_PACING_TRACE") == "1" || OS::get_singleton()->get_environment("GODOT_TIMELINE_TRACE") == "1";
 	const uint64_t start = trace ? OS::get_singleton()->get_ticks_usec() : 0;
 	_stall_for_frame(frame);
 	const uint64_t recycled = trace ? OS::get_singleton()->get_ticks_usec() : 0;
 
+	const uint64_t command_cycles = trace ? recycle_thread_cycles() : 0;
 	if (command_pool_reset_enabled) {
 		GodotProfileZoneGrouped(_profile_zone, "driver->command_pool_reset");
 		bool reset = driver->command_pool_reset(frames[frame].command_pool);
 		ERR_FAIL_COND(!reset);
 	}
 
+	const uint64_t command_end = trace ? OS::get_singleton()->get_ticks_usec() : 0;
+	const uint64_t command_after = trace ? recycle_thread_cycles() : 0;
+	uint64_t report_end = command_end;
+	uint64_t descriptor_cycles = 0;
 	if (p_presented) {
 		GodotProfileZoneGrouped(_profile_zone, "update_perf_report");
 		update_perf_report();
+		if (trace) {
+			descriptor_cycles = recycle_thread_cycles();
+			report_end = OS::get_singleton()->get_ticks_usec();
+		}
 		driver->linear_uniform_set_pools_reset(frame);
 	}
 
 	const uint64_t reset = trace ? OS::get_singleton()->get_ticks_usec() : 0;
+	if (trace) {
+		const uint64_t after = p_presented ? recycle_thread_cycles() : 0;
+		current_recycle_timing = { start, recycled, command_end, report_end, reset,
+			command_cycles && command_after >= command_cycles ? command_after - command_cycles : 0,
+			descriptor_cycles && after >= descriptor_cycles ? after - descriptor_cycles : 0 };
+	}
 	// Begin recording on the frame's command buffers.
 	GodotProfileZoneGrouped(_profile_zone, "driver->begin_segment");
 	driver->begin_segment(frame, frames_drawn++);
@@ -8442,6 +8418,9 @@ void RenderingDevice::_begin_frame(bool p_presented) {
 	_free_pending_resources(frame);
 	if (trace) {
 		const uint64_t now = OS::get_singleton()->get_ticks_usec();
+		if (reset - recycled >= 1000) {
+			print_line(vformat("Device pool phases draw=%d end_us=%d command_us=%d command_cycles=%d report_us=%d descriptors_us=%d descriptor_cycles=%d", frames_drawn - 1, reset, command_end - recycled, current_recycle_timing.command_cycles, report_end - command_end, reset - report_end, current_recycle_timing.descriptor_cycles));
+		}
 		if (now - start >= 8000) {
 			print_line(vformat("Device recycle draw=%d end_us=%d fence_download_us=%d pools_us=%d begin_free_us=%d", frames_drawn, now, recycled - start, reset - recycled, now - reset));
 		}
@@ -8484,8 +8463,21 @@ void RenderingDevice::_end_frame() {
 	}
 
 	// The command buffer must be copied into a stack variable as the driver workarounds can change the command buffer in use.
-	static const bool trace_record = OS::get_singleton()->get_environment("GODOT_PACING_TRACE") == "1";
+	static const bool trace_record = OS::get_singleton()->get_environment("GODOT_PACING_TRACE") == "1" || OS::get_singleton()->get_environment("GODOT_TIMELINE_TRACE") == "1";
 	const uint64_t record_start = trace_record ? OS::get_singleton()->get_ticks_usec() : 0;
+#if defined(WINDOWS_ENABLED) && !defined(TOOLS_ENABLED)
+	// The render pump shares a worker thread. Limit the priority change to
+	// recording, never to GPU waits, unrelated worker tasks or local devices.
+	static const bool boost_record = OS::get_singleton()->get_current_rendering_driver_name() == "vulkan" &&
+			OS::get_singleton()->get_environment("GODOT_VULKAN_RECORD_PRIORITY") != "0";
+	const bool boosted = boost_record && is_main_instance && !Thread::is_main_thread() &&
+			GetThreadPriority(GetCurrentThread()) == THREAD_PRIORITY_NORMAL &&
+			SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+	ULONG64 cycles = 0;
+	if (trace_record) {
+		QueryThreadCycleTime(GetCurrentThread(), &cycles);
+	}
+#endif
 	RDD::CommandBufferID command_buffer = frames[frame].command_buffer;
 	GodotProfileZoneGroupedFirst(_profile_zone, "_submit_transfer_workers");
 	_submit_transfer_workers(command_buffer);
@@ -8508,9 +8500,22 @@ void RenderingDevice::_end_frame() {
 	driver->command_buffer_end(command_buffer);
 	GodotProfileZoneGrouped(_profile_zone, "driver->end_segment");
 	driver->end_segment();
+#if defined(WINDOWS_ENABLED) && !defined(TOOLS_ENABLED)
+	if (boosted) {
+		SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+	}
+#endif
 	if (trace_record) {
 		const uint64_t end = OS::get_singleton()->get_ticks_usec();
 		static thread_local uint64_t peak = 0, transfers = 0, graph = 0, close = 0, count = 0, sum = 0;
+		current_record_timing = { record_start, graph_start, close_start, end };
+#if defined(WINDOWS_ENABLED) && !defined(TOOLS_ENABLED)
+		if (end - record_start >= 4000) {
+			ULONG64 after = 0;
+			QueryThreadCycleTime(GetCurrentThread(), &after);
+			print_line(vformat("Device recording spike end_us=%d elapsed_us=%d cycles=%d boosted=%d", end, end - record_start, cycles && after > cycles ? after - cycles : 0, int(boosted)));
+		}
+#endif
 		sum += end - record_start;
 		peak = MAX(peak, end - record_start);
 		transfers = MAX(transfers, graph_start - record_start);

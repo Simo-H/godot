@@ -1405,11 +1405,16 @@ bool ClusterRendererRD::resize_live_faces(uint32_t p_size) {
 }
 
 bool ClusterRendererRD::initialize(Vector2i p_resolution) {
-	ERR_FAIL_COND_V(ready || startup_phase != 0, false);
+	ERR_FAIL_COND_V(ready || startup_phase != 0 || allocation_step != 0, false);
 	if (!join_visibility() || !allocate_scene(p_resolution)) {
 		if (!resources.is_empty()) {
 			release();
 		}
+		return false;
+	}
+	stream();
+	if (!allocate_instances()) {
+		release();
 		return false;
 	}
 	for (int phase = 1; phase <= 6; phase++) {
@@ -1468,7 +1473,20 @@ int ClusterRendererRD::initialize_step(Vector2i p_resolution) {
 	}
 	static const bool timing = OS::get_singleton()->get_environment("GODOT_CLUSTER_STARTUP_TIMING") == "1";
 	const uint64_t start = timing ? OS::get_singleton()->get_ticks_usec() : 0;
-	bool ok = startup_phase == 0 ? allocate_scene(p_resolution) : initialize_pass(startup_phase);
+	// Separate the large triangle upload, streaming transfer and instance
+	// construction. The synchronous API still completes all three in order.
+	bool ok = true;
+	if (startup_phase != 0) {
+		ok = initialize_pass(startup_phase);
+	} else if (allocation_step == 0) {
+		ok = allocate_scene(p_resolution);
+	} else if (width != p_resolution.x || height != p_resolution.y) {
+		ok = false;
+	} else if (allocation_step == 1) {
+		stream();
+	} else {
+		ok = allocate_instances();
+	}
 	if (ok && startup_phase == 0 && !lighting.bytecode.is_empty() && !lighting_build.thread.is_started()) {
 		ok = compile_pass(lighting, ClusterShaders::trace);
 		if (ok) {
@@ -1481,6 +1499,13 @@ int ClusterRendererRD::initialize_step(Vector2i p_resolution) {
 		}
 		startup_phase = -1;
 		return -1;
+	}
+	if (!startup_phase && allocation_step < 2) {
+		if (timing) {
+			print_line(vformat("Cluster allocation step %d: %d us", allocation_step, OS::get_singleton()->get_ticks_usec() - start));
+		}
+		++allocation_step;
+		return 0;
 	}
 	if (timing) {
 		print_line(vformat("Cluster startup phase %d: %d us", startup_phase, OS::get_singleton()->get_ticks_usec() - start));
@@ -1558,6 +1583,12 @@ bool ClusterRendererRD::allocate_scene(Vector2i p_resolution) {
 #endif
 	ERR_FAIL_COND_V(roots > raster_limit || uint64_t(leaves.size()) + proxies.size() > raster_limit, false);
 	capacity = total ? MIN(MAX(roots, budget), uint32_t(MIN(total, uint64_t(raster_limit)))) : 1u;
+	// Reserve a few physical holes for disk-backed replacements. Keep the
+	// logical cut at the configured budget, including under memory pressure.
+	// The estimate above allows 180 bytes per face (132 plus this slack).
+	if (primary_count && disk && bones.is_empty() && capacity > roots && capacity < total && !pressure) {
+		capacity += MIN(MIN(capacity / 16, 32768u), raster_limit - capacity);
+	}
 	upload_batches = skipped_stream_scans = 0;
 	// Allocate a square radiance chart per leaf triangle. Increase density on
 	// larger textured surfaces. For large scenes use one sample per
@@ -1686,7 +1717,14 @@ bool ClusterRendererRD::allocate_scene(Vector2i p_resolution) {
 		bind_rays = keep(rd->storage_buffer_create(fixed.size() * sizeof(Triangle), fixed.span().reinterpret<uint8_t>()));
 		palette = keep(rd->storage_buffer_create(bones.size() * sizeof(Bone), bones.to_byte_array()));
 	}
-	stream();
+	return true;
+}
+
+bool ClusterRendererRD::allocate_instances() {
+	RD *rd = RD::get_singleton();
+	const auto build_input = RD::BUFFER_CREATION_DEVICE_ADDRESS_BIT | RD::BUFFER_CREATION_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT;
+	// Empty scenes allocate a single placeholder triangle in allocate_scene.
+	const int fixed_size = MAX(fixed_faces, 1u);
 
 	// Addresses above capacity refer to an immutable (triangle, instance) pair.
 	// Store the first packed draw ID in a header. No per-face aliases
@@ -1733,8 +1771,8 @@ bool ClusterRendererRD::allocate_scene(Vector2i p_resolution) {
 	// indices let all surfaces and independent poses share one index buffer.
 	static_assert(sizeof(Triangle) == 8 * sizeof(F4));
 	Vector<uint32_t> indices;
-	indices.resize(fixed.size() * 3);
-	for (int i = 0; i < fixed.size(); i++) {
+	indices.resize(fixed_size * 3);
+	for (int i = 0; i < fixed_size; i++) {
 		for (int j = 0; j < 3; j++) {
 			indices.write[3 * i + j] = 8 * i + j;
 		}
@@ -1757,7 +1795,7 @@ bool ClusterRendererRD::allocate_scene(Vector2i p_resolution) {
 		memset(masks.ptrw() + live_masks, 0, 9 * patches.size() * sizeof(float));
 	}
 	mask_buffer = keep(rd->storage_buffer_create(masks.size() * sizeof(float), masks.span().reinterpret<uint8_t>()));
-	geom.vertex_count = fixed.size() * 8;
+	geom.vertex_count = fixed_size * 8;
 	geom.vertex_stride = sizeof(F4);
 	geom.vertex_format = RD::DATA_FORMAT_R32G32B32_SFLOAT;
 	geom.vertex_buffer = triangles;
@@ -2432,11 +2470,14 @@ void ClusterRendererRD::stream_rays(Vector<uint8_t> &r_keep) {
 			continue;
 		}
 		Vector<Triangle> detail;
+		detail.resize(cut_sizes[id]);
+		uint32_t cursor = 0;
 		for (int page : ray_cuts[id]) {
-			int start = detail.size();
-			detail.resize(start + table[page].count);
-			memcpy(detail.ptrw() + start, archive[page].raw.ptr(), table[page].count * sizeof(Triangle));
+			ERR_FAIL_COND(table[page].count > cut_sizes[id] - cursor);
+			memcpy(detail.ptrw() + cursor, archive[page].raw.ptr(), table[page].count * sizeof(Triangle));
+			cursor += table[page].count;
 		}
+		ERR_FAIL_COND(cursor != cut_sizes[id]);
 		const uint32_t base = requested_cuts[ray_slots.size() + i];
 		ERR_FAIL_COND(base >= ray_allocated || detail.size() > ray_allocated - base);
 		ERR_FAIL_COND(rd->buffer_update(ray_detail, base * sizeof(Triangle), detail.size() * sizeof(Triangle), detail.ptr()) != OK);
@@ -2560,7 +2601,8 @@ void ClusterRendererRD::stream() {
 			continue;
 		}
 		uint32_t pair_count = table[p.left].count + table[p.right].count;
-		if (used + pending + pair_count > (pressure ? capacity / 2 : capacity)) {
+		const uint32_t limit = MIN(capacity, budget);
+		if (used + pending + pair_count > (pressure ? limit / 2 : limit)) {
 			continue;
 		}
 		if (disk) {
@@ -2748,7 +2790,16 @@ void ClusterRendererRD::stream() {
 	}
 	// Merge adjacent replacements in the new cut
 	// without reuploading unchanged pages or staging the whole pool.
-	Vector<Triangle> batch;
+	// Best-fit allocation produces contiguous ranges in address order,
+	// not in traversal order. Record one transfer for adjacent dirty pages.
+	Vector<uint64_t> replacements;
+	for (int i : queue) {
+		if (offsets[i] != UINT32_MAX) {
+			replacements.push_back((uint64_t(offsets[i]) << 32) | uint32_t(i));
+		}
+	}
+	replacements.sort();
+	LocalVector<Triangle> batch;
 	uint32_t start = 0;
 	auto flush = [&]() {
 		if (!batch.is_empty()) {
@@ -2757,10 +2808,8 @@ void ClusterRendererRD::stream() {
 			batch.clear();
 		}
 	};
-	for (int i : queue) {
-		if (offsets[i] == UINT32_MAX) {
-			continue;
-		}
+	for (uint64_t item : replacements) {
+		const int i = int(uint32_t(item));
 		const Cluster &page = table[i];
 		if (page.first != start + batch.size() || batch.size() + page.count > 2048) {
 			flush();
@@ -2772,10 +2821,10 @@ void ClusterRendererRD::stream() {
 				static_cast<const void *>((page.source & 0x80000000u ? proxies.ptr() : leaves.ptr()) + (page.source & 0x7fffffffu));
 		const int offset = batch.size();
 		batch.resize(offset + page.count);
-		memcpy(batch.ptrw() + offset, source, page.count * sizeof(Triangle));
+		memcpy(batch.ptr() + offset, source, page.count * sizeof(Triangle));
 	}
 	flush();
-	const uint32_t cold_limit = pressure ? capacity / 4 : capacity;
+	const uint32_t cold_limit = pressure ? MIN(capacity, budget) / 4 : MIN(capacity, budget);
 	if (cached_faces > cold_limit) {
 		cold_pages.sort();
 		for (int i = cold_pages.size() - 1; cached_faces > cold_limit && i >= 0; --i) {
@@ -3778,6 +3827,7 @@ PackedInt32Array ClusterRendererRD::counters() {
 void ClusterRendererRD::release() {
 	join_visibility();
 	startup_phase = 0;
+	allocation_step = 0;
 	finish_archive();
 	startup_blas.clear();
 	lighting_build.discard();

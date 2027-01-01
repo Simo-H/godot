@@ -58,6 +58,7 @@
 #include "core/os/time.h"
 #include "core/profiling/profiling.h"
 #include "core/register_core_types.h"
+#include "core/string/trace_print_buffer.h"
 #include "core/string/translation_server.h"
 #include "core/variant/variant_parser.h"
 #include "core/version.h"
@@ -992,6 +993,7 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 
 	OS::get_singleton()->initialize();
 
+	begin_trace_print_buffer();
 	CoreGlobals::print_ready = true;
 
 #if !defined(OVERRIDE_PATH_ENABLED) && !defined(TOOLS_ENABLED)
@@ -5354,6 +5356,7 @@ void Main::cleanup(bool p_force) {
 	}
 
 	// Printing in the usual way can become problematic during/after cleanup.
+	flush_trace_print_buffer();
 	CoreGlobals::print_ready = false;
 
 #ifdef DEBUG_ENABLED
