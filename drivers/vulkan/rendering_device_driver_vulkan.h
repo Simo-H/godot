@@ -38,6 +38,7 @@
 #include "drivers/vulkan/rendering_context_driver_vulkan.h"
 #include "drivers/vulkan/rendering_shader_container_vulkan.h"
 #include "servers/rendering/rendering_device_driver.h"
+#include "servers/rendering/record_timing.h"
 
 #ifdef DEBUG_ENABLED
 #ifndef _MSC_VER
@@ -112,6 +113,41 @@ class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
 	};
 
 	struct DeviceFunctions {
+		PFN_vkQueueSubmit QueueSubmit = vkQueueSubmit;
+		PFN_vkBeginCommandBuffer BeginCommandBuffer = vkBeginCommandBuffer;
+		PFN_vkEndCommandBuffer EndCommandBuffer = vkEndCommandBuffer;
+		PFN_vkResetCommandPool ResetCommandPool = vkResetCommandPool;
+		PFN_vkCmdDispatchIndirect CmdDispatchIndirect = vkCmdDispatchIndirect;
+		PFN_vkCmdDrawIndirect CmdDrawIndirect = vkCmdDrawIndirect;
+		PFN_vkCmdDrawIndexedIndirect CmdDrawIndexedIndirect = vkCmdDrawIndexedIndirect;
+		PFN_vkCmdBeginRenderPass CmdBeginRenderPass = vkCmdBeginRenderPass;
+		PFN_vkCmdEndRenderPass CmdEndRenderPass = vkCmdEndRenderPass;
+		PFN_vkCmdFillBuffer CmdFillBuffer = vkCmdFillBuffer;
+		PFN_vkCmdCopyBuffer CmdCopyBuffer = vkCmdCopyBuffer;
+		PFN_vkCmdCopyBufferToImage CmdCopyBufferToImage = vkCmdCopyBufferToImage;
+		PFN_vkCmdCopyImageToBuffer CmdCopyImageToBuffer = vkCmdCopyImageToBuffer;
+		PFN_vkCmdBindPipeline CmdBindPipeline = vkCmdBindPipeline;
+		PFN_vkCmdBindDescriptorSets CmdBindDescriptorSets = vkCmdBindDescriptorSets;
+		PFN_vkCmdBindIndexBuffer CmdBindIndexBuffer = vkCmdBindIndexBuffer;
+		PFN_vkCmdBindVertexBuffers CmdBindVertexBuffers = vkCmdBindVertexBuffers;
+		PFN_vkCmdPushConstants CmdPushConstants = vkCmdPushConstants;
+		PFN_vkCmdDraw CmdDraw = vkCmdDraw;
+		PFN_vkCmdDrawIndexed CmdDrawIndexed = vkCmdDrawIndexed;
+		PFN_vkCmdDispatch CmdDispatch = vkCmdDispatch;
+		PFN_vkCmdPipelineBarrier CmdPipelineBarrier = vkCmdPipelineBarrier;
+		PFN_vkCmdSetViewport CmdSetViewport = vkCmdSetViewport;
+		PFN_vkCmdSetScissor CmdSetScissor = vkCmdSetScissor;
+		PFN_vkCmdExecuteCommands CmdExecuteCommands = vkCmdExecuteCommands;
+		PFN_vkCmdCopyImage CmdCopyImage = vkCmdCopyImage;
+		PFN_vkCmdResolveImage CmdResolveImage = vkCmdResolveImage;
+		PFN_vkCmdClearColorImage CmdClearColorImage = vkCmdClearColorImage;
+		PFN_vkCmdClearDepthStencilImage CmdClearDepthStencilImage = vkCmdClearDepthStencilImage;
+		PFN_vkCmdNextSubpass CmdNextSubpass = vkCmdNextSubpass;
+		PFN_vkCmdClearAttachments CmdClearAttachments = vkCmdClearAttachments;
+		PFN_vkCmdSetBlendConstants CmdSetBlendConstants = vkCmdSetBlendConstants;
+		PFN_vkCmdSetLineWidth CmdSetLineWidth = vkCmdSetLineWidth;
+		PFN_vkCmdResetQueryPool CmdResetQueryPool = vkCmdResetQueryPool;
+		PFN_vkCmdWriteTimestamp CmdWriteTimestamp = vkCmdWriteTimestamp;
 		PFN_vkCreateSwapchainKHR CreateSwapchainKHR = nullptr;
 		PFN_vkDestroySwapchainKHR DestroySwapchainKHR = nullptr;
 		PFN_vkGetSwapchainImagesKHR GetSwapchainImagesKHR = nullptr;
@@ -146,6 +182,33 @@ class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
 	RenderingContextDriverVulkan *context_driver = nullptr;
 	RenderingContextDriver::Device context_device = {};
 	uint32_t frame_count = 1;
+
+	// Raw timestamps are collected only when explicitly requested. Reuse the
+	// normal viewport queries after their fence instead of a blocking readback.
+#if defined(WINDOWS_ENABLED) && defined(_MSC_VER) && __has_include(<d3dkmthk.h>)
+	static void _sample_windows_gpu(void *p_data);
+#endif
+	struct Timeline {
+#ifdef WINDOWS_ENABLED
+		Thread sampler;
+		SafeFlag stop_sampling;
+		uint64_t adapter_luid = 0;
+#endif
+		struct Event {
+			uint64_t kind, frame, begin_us, end_us, detail;
+		};
+		Ref<FileAccess> output;
+		LocalVector<Event> events;
+		HashMap<uint64_t, uint64_t> query_frames;
+		uint64_t frame = 0;
+		uint64_t gpu_anchor = 0;
+		int64_t cpu_anchor_us = 0;
+		uint64_t deviation_ns = 0;
+		PFN_vkGetCalibratedTimestampsEXT calibrate = nullptr;
+		void add(uint64_t p_kind, uint64_t p_frame, uint64_t p_begin, uint64_t p_end, uint64_t p_detail = 0);
+		void flush();
+	} timeline;
+	void _calibrate_timeline();
 	VkPhysicalDevice physical_device = VK_NULL_HANDLE;
 	VkPhysicalDeviceProperties physical_device_properties = {};
 	VkPhysicalDeviceFeatures physical_device_features = {};
@@ -392,14 +455,28 @@ private:
 		uint32_t queue_index = 0;
 	};
 
-	VkResult _submit(CommandQueue *p_queue, const VkSubmitInfo &p_info, VkFence p_fence, uint32_t p_presents);
+	struct ApiTiming {
+		uint64_t start = 0;
+		uint64_t end = 0;
+		uint64_t cycles = 0;
+	};
+	static thread_local ApiTiming last_close;
+	VkResult _submit(CommandQueue *p_queue, const VkSubmitInfo &p_info, VkFence p_fence, uint32_t p_presents, ApiTiming *r_api = nullptr);
 
 	// A single packet owns all Vulkan input arrays until both calls return.
 	// Only the render thread changes queue, fence and swap-chain bookkeeping.
 	struct PresentJob {
+		RecordTiming record;
+		ApiTiming submit_call, present_call, close_call;
+		bool capture = false;
+		uint64_t trace_frame = 0;
+		uint64_t present_start_us = 0;
 		Thread thread;
-		Semaphore start, present_ready, done;
+		Semaphore start, submitted, present_ready, done;
+		bool overlap_fence = false; // Immutable while the worker owns the submission.
+		uint64_t submit_tail_us = 0;
 		bool deferred = false; // Owned by the render thread.
+		bool submit_after_recycle = false; // Consumed by the frame owner or the early drain path.
 		bool paired = false; // Immutable from start.post() to done.wait().
 		uint64_t posted_us = 0;
 		uint64_t dispatch_us = 0;
@@ -439,6 +516,7 @@ private:
 
 	struct CommandPool {
 		VkCommandPool vk_command_pool = VK_NULL_HANDLE;
+		bool reset_on_begin = false;
 		CommandBufferType buffer_type = COMMAND_BUFFER_TYPE_PRIMARY;
 		LocalVector<CommandBufferInfo *> command_buffers_created;
 	};
@@ -478,6 +556,7 @@ private:
 		uint32_t reserved_semaphore = UINT_MAX;
 		CommandQueue *reserved_queue = nullptr;
 		uint32_t reserve_hits = 0, reserve_misses = 0;
+		uint32_t reserve_cooldown = 0;
 		VkSwapchainKHR vk_swapchain = VK_NULL_HANDLE;
 		RenderingContextDriver::SurfaceID surface = RenderingContextDriver::SurfaceID();
 		VkFormat format = VK_FORMAT_UNDEFINED;

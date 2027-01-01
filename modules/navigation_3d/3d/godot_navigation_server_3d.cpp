@@ -81,7 +81,12 @@ using namespace NavigationDefaults3D;
 	} \
 	void GodotNavigationServer3D::MERGE(_cmd_, F_NAME)(T_0 D_0, T_1 D_1)
 
-GodotNavigationServer3D::GodotNavigationServer3D() {}
+GodotNavigationServer3D::GodotNavigationServer3D() {
+#ifndef PHYSICS_3D_DISABLED
+	// Opt-in capability for clients with older managed bindings.
+	set_meta("_supports_static_tile_query", true);
+#endif
+}
 
 GodotNavigationServer3D::~GodotNavigationServer3D() {
 	flush_queries();

@@ -2848,7 +2848,7 @@ void RenderingDeviceGraph::end(bool p_reorder_commands, bool p_full_barriers, RD
 		peak_wait = MAX(peak_wait, waited - ordered);
 		peak_emit = MAX(peak_emit, end - waited);
 		if (++count == 120 || end - start >= 4000) {
-			print_line(vformat("Graph record frames=%d commands=%d total_us=%d order_us=%d secondary_us=%d emit_us=%d", count, command_count, peak, peak_order, peak_wait, peak_emit));
+			print_line(vformat("Graph record frames=%d commands=%d total_us=%d order_us=%d secondary_us=%d emit_us=%d end_us=%d", count, command_count, peak, peak_order, peak_wait, peak_emit, end));
 			peak = peak_order = peak_wait = peak_emit = count = 0;
 		}
 	}

@@ -389,9 +389,11 @@ class ClusterRendererRD : public RefCounted {
 	bool join_visibility();
 	bool packed_visibility = false;
 	int startup_phase = 0;
+	int allocation_step = 0;
 	Vector<RID> startup_blas;
 	RID startup_aliases, startup_depth, startup_diffuse, startup_specular;
 	bool allocate_scene(Vector2i p_resolution);
+	bool allocate_instances();
 	bool initialize_pass(int p_phase);
 	RID keep(RID p_id);
 	bool compile_pass(Pass &p_pass, const char *p_code, const char *p_fragment = nullptr, bool p_orm = false, bool p_normal = false);
